@@ -29,21 +29,29 @@
     - Failed queries are distinguished from genuinely empty results.
     - Report is air-gapped: no CDN / Chart.js dependency.
     - Every dataset is also written as CSV for Excel / ticketing.
+    - OU inventory reads LDAP gpLink and does not resolve LinkedGroupPolicyObjects
+      (deleted GPOs previously aborted the whole OU query).
+    - Multi-domain forests: pick a domain interactively, or pass -DomainName /
+      -ListDomains. Queries are pinned to a DC in that domain.
+    - File servers are detected from CIFS SPNs, UNC home/profile/script paths,
+      DFS namespace hosts, published printers, and name/OU hints.
 
     Categories
     ----------
     Domain & forest, FSMO, DCs, sites/subnets/site links, users, computers,
-    groups & privileged members, trusts, GPOs, DNS, DHCP, AD CS, AD FS,
-    Entra Connect, NPS, replication, SYSVOL, SPN/delegation, OUs, password
-    policy / FGPP, recycle bin, RID pool, schema, application partitions,
-    Exchange / SCCM / DFS / print queues / SCPs, gMSA, BitLocker, LAPS,
-    foreign security principals, logon scripts / profiles / home dirs.
+    file servers / UNC dependencies, groups & privileged members, trusts, GPOs,
+    DNS, DHCP, AD CS, AD FS, Entra Connect, NPS, replication, SYSVOL,
+    SPN/delegation, OUs, password policy / FGPP, recycle bin, RID pool, schema,
+    application partitions, Exchange / SCCM / DFS / print queues / SCPs, gMSA,
+    BitLocker, LAPS, foreign security principals, logon scripts / profiles /
+    home dirs.
 
 .PARAMETER DomainController
-    Target a specific DC for LDAP queries. Default: DC locator.
+    Target a specific DC for LDAP queries. Default: a DC in the selected domain.
 
 .PARAMETER DomainName
-    FQDN of the domain (used as -Server when DomainController is omitted).
+    DNS or NetBIOS name of the domain to assess. If omitted and the forest has
+    more than one domain, you are prompted to pick (unless -NonInteractive).
 
 .PARAMETER Credential
     Alternate credentials. Example: -Credential (Get-Credential)
@@ -70,8 +78,22 @@
 .PARAMETER SkipCsv
     Do not write per-category CSV files.
 
+.PARAMETER ListDomains
+    Print every domain in the forest and exit (no report). Use this when you
+    are not sure which FQDN to pass to -DomainName.
+
+.PARAMETER NonInteractive
+    Never prompt. If -DomainName / -DomainController are omitted, assess the
+    current logon domain even when the forest contains others.
+
 .EXAMPLE
     .\Invoke-DomainRetirementAssessment.ps1
+
+.EXAMPLE
+    .\Invoke-DomainRetirementAssessment.ps1 -ListDomains
+
+.EXAMPLE
+    .\Invoke-DomainRetirementAssessment.ps1 -DomainName child.contoso.com
 
 .EXAMPLE
     .\Invoke-DomainRetirementAssessment.ps1 -DomainController dc01.legacy.corp -Credential (Get-Credential)
@@ -98,12 +120,14 @@ param(
     [int]    $MaxHtmlRows      = 3000,
     [switch] $DemoMode,
     [switch] $NoLaunch,
-    [switch] $SkipCsv
+    [switch] $SkipCsv,
+    [switch] $ListDomains,
+    [switch] $NonInteractive
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.0.0'
+$script:AssessmentVersion = '3.1.0'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -296,6 +320,209 @@ function Join-StringList {
     $list = ConvertTo-StringList $Value
     if ($list.Count -eq 0) { return '' }
     return [string]::Join($Separator, $list.ToArray())
+}
+
+function Get-GpLinkCount {
+    param($GpLink)
+    $s = [string]$GpLink
+    if ([string]::IsNullOrWhiteSpace($s) -or $s -eq 'N/A') { return 0 }
+    return [regex]::Matches($s, '\{[A-Fa-f0-9\-]{36}\}').Count
+}
+
+function Get-HostLookupKey {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $n = $Name.Trim().TrimStart('\').TrimEnd('.').TrimEnd('$')
+    if ($n.StartsWith('\\')) { $n = $n.TrimStart('\') }
+    $n = $n.Split('\')[0].Split('/')[0].Split(':')[0]
+    if ([string]::IsNullOrWhiteSpace($n) -or $n -eq 'N/A') { return '' }
+    return $n.ToLowerInvariant()
+}
+
+function Get-HostShortName {
+    param([string]$Key)
+    if ([string]::IsNullOrWhiteSpace($Key)) { return '' }
+    return $Key.Split('.')[0]
+}
+
+function ConvertFrom-UncPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $p = $Path.Trim()
+    if ($p -notmatch '^\\\\[^\\]') { return $null }
+    $rest = $p.Substring(2)
+    $parts = $rest -split '\\'
+    if ($parts.Count -lt 1 -or [string]::IsNullOrWhiteSpace($parts[0])) { return $null }
+    [PSCustomObject]@{
+        Server = $parts[0]
+        Share  = $(if ($parts.Count -gt 1) { $parts[1] } else { '' })
+        Path   = $p
+    }
+}
+
+function Test-SysvolShareName {
+    param([string]$Share)
+    if ([string]::IsNullOrWhiteSpace($Share)) { return $false }
+    return [bool]($Share -match '^(?i)(sysvol|netlogon)$')
+}
+
+function Get-MatchingForestDomain {
+    param(
+        [string]$InputName,
+        $DomainList
+    )
+    if ([string]::IsNullOrWhiteSpace($InputName)) { return $null }
+    $list = ConvertTo-StringList $DomainList
+    foreach ($d in $list) {
+        if ($d -ieq $InputName) { return $d }
+    }
+    foreach ($d in $list) {
+        $short = $d.Split('.')[0]
+        if ($short -ieq $InputName) { return $d }
+    }
+    return $null
+}
+
+function Resolve-AssessmentTarget {
+    $hint = @{}
+    if ($script:AdServerParam.ContainsKey('Server')) { $hint['Server'] = $script:AdServerParam['Server'] }
+    if ($script:AdServerParam.ContainsKey('Credential')) { $hint['Credential'] = $script:AdServerParam['Credential'] }
+
+    $forestObj = $null
+    try { $forestObj = Get-ADForest @hint -ErrorAction Stop }
+    catch {
+        try { $forestObj = Get-ADForest -ErrorAction Stop }
+        catch { Write-Warning "Could not enumerate forest domains: $($_.Exception.Message)" }
+    }
+
+    $domains = New-Object 'System.Collections.Generic.List[string]'
+    $forestName = ''
+    if ($forestObj) {
+        $forestName = Get-PropText $forestObj 'Name' ''
+        foreach ($d in (ConvertTo-StringList (Get-Safe $forestObj 'Domains'))) {
+            if (-not [string]::IsNullOrWhiteSpace($d)) { [void]$domains.Add($d) }
+        }
+    }
+    $script:ForestDomainList = $domains
+
+    if ($ListDomains) {
+        Write-Host ''
+        Write-Host "Forest : $(if ($forestName) { $forestName } else { '(unknown)' })" -ForegroundColor Cyan
+        if ($domains.Count -eq 0) {
+            Write-Host 'No domains discovered. Check RSAT, credentials, and DC connectivity.' -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "Domains ($($domains.Count)):" -ForegroundColor Cyan
+            $i = 1
+            foreach ($d in $domains) {
+                Write-Host ("  [{0}] {1}" -f $i, $d) -ForegroundColor White
+                $i++
+            }
+        }
+        Write-Host ''
+        Write-Host 'Re-run with -DomainName <fqdn> (or omit -ListDomains to pick interactively).' -ForegroundColor Yellow
+        return 'LIST'
+    }
+
+    $chosenDomain = $null
+    $chosenDc = $null
+
+    if ($DomainController) {
+        $chosenDc = $DomainController
+        try {
+            $dcObj = Get-ADDomainController -Identity $DomainController @hint -ErrorAction Stop
+            $chosenDomain = Get-PropText $dcObj 'Domain' ''
+            if ($chosenDomain -eq 'N/A') { $chosenDomain = $null }
+        }
+        catch { }
+        if (-not $chosenDomain) {
+            $m = Get-MatchingForestDomain -InputName $DomainName -DomainList $domains
+            if ($m) { $chosenDomain = $m }
+        }
+    }
+
+    if (-not $chosenDomain -and $DomainName) {
+        $m = Get-MatchingForestDomain -InputName $DomainName -DomainList $domains
+        $chosenDomain = $(if ($m) { $m } else { $DomainName })
+    }
+
+    if (-not $chosenDomain -and $domains.Count -eq 1) {
+        $chosenDomain = $domains[0]
+    }
+
+    $shouldPrompt = (-not $chosenDomain) -and ($domains.Count -gt 1) -and (-not $NonInteractive)
+    $interactive = $true
+    try { $interactive = [Environment]::UserInteractive } catch { }
+    if ($shouldPrompt -and $interactive) {
+        Write-Host ''
+        Write-Host "Forest '$forestName' contains $($domains.Count) domains." -ForegroundColor Yellow
+        Write-Host 'Select the domain you plan to retire:' -ForegroundColor Yellow
+        $i = 1
+        foreach ($d in $domains) {
+            Write-Host ("  [{0}] {1}" -f $i, $d) -ForegroundColor White
+            $i++
+        }
+        Write-Host '  [Enter] current logon domain' -ForegroundColor DarkGray
+        $raw = Read-Host 'Domain number or DNS name'
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $raw = $raw.Trim()
+            $asInt = 0
+            if ([int]::TryParse($raw, [ref]$asInt) -and $asInt -ge 1 -and $asInt -le $domains.Count) {
+                $chosenDomain = $domains[$asInt - 1]
+            }
+            else {
+                $m = Get-MatchingForestDomain -InputName $raw -DomainList $domains
+                $chosenDomain = $(if ($m) { $m } else { $raw })
+            }
+        }
+    }
+    elseif ($shouldPrompt -and -not $interactive) {
+        Write-Host 'Multiple forest domains found; session is non-interactive. Assessing the current logon domain. Pass -DomainName to target another.' -ForegroundColor Yellow
+    }
+
+    if (-not $chosenDomain) {
+        try {
+            $cur = Get-ADDomain @hint -ErrorAction Stop
+            $chosenDomain = Get-PropText $cur 'DNSRoot'
+        }
+        catch {
+            throw "Unable to determine the target domain. Pass -DomainName or -DomainController. $($_.Exception.Message)"
+        }
+    }
+
+    if (-not $chosenDc) {
+        $domSplat = @{}
+        if ($hint.ContainsKey('Credential')) { $domSplat['Credential'] = $hint['Credential'] }
+        try {
+            $domObj = Get-ADDomain -Identity $chosenDomain @domSplat -ErrorAction Stop
+            $chosenDc = Get-PropText $domObj 'PDCEmulator'
+            $dns = Get-PropText $domObj 'DNSRoot'
+            if ($dns -and $dns -ne 'N/A') { $chosenDomain = $dns }
+        }
+        catch {
+            try {
+                $found = Get-ADDomainController -Discover -DomainName $chosenDomain -ErrorAction Stop
+                $chosenDc = Get-PropText $found 'HostName'
+                if (-not $chosenDc -or $chosenDc -eq 'N/A') { $chosenDc = Get-PropText $found 'Name' }
+            }
+            catch {
+                $chosenDc = $chosenDomain
+            }
+        }
+    }
+
+    $script:ChosenDomain = $chosenDomain
+    $script:ChosenDC = $chosenDc
+    $script:AdServerParam = @{}
+    if ($chosenDc) { $script:AdServerParam['Server'] = $chosenDc }
+    if ($Credential) { $script:AdServerParam['Credential'] = $Credential }
+
+    Write-Host "Assessing  : $chosenDomain" -ForegroundColor Green
+    Write-Host "Query DC   : $chosenDc" -ForegroundColor Green
+    if ($domains.Count -gt 1) {
+        Write-Host "Forest     : $(Join-StringList $domains ', ')" -ForegroundColor Yellow
+    }
+    return 'OK'
 }
 
 $script:ErrorLog = New-Object 'System.Collections.Generic.List[PSCustomObject]'
@@ -575,6 +802,23 @@ if ($DomainController) { $script:AdServerParam['Server'] = $DomainController }
 elseif ($DomainName)   { $script:AdServerParam['Server'] = $DomainName }
 if ($Credential)       { $script:AdServerParam['Credential'] = $Credential }
 
+$script:ChosenDomain = $DomainName
+$script:ChosenDC = $DomainController
+$script:ForestDomainList = New-Object 'System.Collections.Generic.List[string]'
+
+if ($DemoMode) {
+    $script:ChosenDomain = 'legacy.corp'
+    $script:ChosenDC = 'demo'
+}
+else {
+    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+        throw "The ActiveDirectory module is not installed. Install RSAT (Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0) or run with -DemoMode."
+    }
+    Import-Module ActiveDirectory -ErrorAction Stop
+    $targetResult = Resolve-AssessmentTarget
+    if ($targetResult -eq 'LIST') { return }
+}
+
 $DateStamp  = Get-Date -Format 'yyyyMMdd_HHmmss'
 $ReportRoot = Join-Path $OutputPath $DateStamp
 New-Item -Path $ReportRoot -ItemType Directory -Force | Out-Null
@@ -585,12 +829,12 @@ $AssessmentDate = Get-Date -Format 'dddd, MMMM dd, yyyy  HH:mm:ss'
 
 Write-Host ''
 Write-Host '╔══════════════════════════════════════════════════════════╗' -ForegroundColor Cyan
-Write-Host '║  Legacy Domain Retirement Assessment  v3.0               ║' -ForegroundColor Cyan
+Write-Host '║  Legacy Domain Retirement Assessment  v3.1               ║' -ForegroundColor Cyan
 Write-Host '╚══════════════════════════════════════════════════════════╝' -ForegroundColor Cyan
 Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
-if ($DomainController) { Write-Host "Target DC   : $DomainController" -ForegroundColor Yellow }
-if ($DomainName)       { Write-Host "Domain      : $DomainName" -ForegroundColor Yellow }
+if ($script:ChosenDC)  { Write-Host "Target DC   : $($script:ChosenDC)" -ForegroundColor Yellow }
+if ($script:ChosenDomain) { Write-Host "Domain      : $($script:ChosenDomain)" -ForegroundColor Yellow }
 if ($Credential)       { Write-Host "Credential  : $($Credential.UserName)" -ForegroundColor Yellow }
 if ($AccurateLastLogon){ Write-Host 'LastLogon   : Per-DC lastLogon (accurate, slower)' -ForegroundColor Yellow }
 Write-Host "StaleDays   : $StaleDays" -ForegroundColor Yellow
@@ -639,9 +883,9 @@ function Get-DemoData {
 
     $users = @(
         [PSCustomObject]@{ Name='Alice Smith'; SamAccountName='asmith'; Enabled=$true; LastLogonDate=$now.AddDays(-1); Mail='alice@legacy.corp'; PasswordLastSet=$now.AddDays(-40); DistinguishedName="CN=Alice Smith,OU=Users,$domainDn"; UserPrincipalName='alice@legacy.corp'; Description='Finance'; PasswordNeverExpires=$false; adminCount=0; ScriptPath='finance.bat'; HomeDirectory='\\fs01\users\asmith'; ProfilePath=''; SIDHistory=@("$sidPrefix-1111"); UserAccountControl=512; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@("CN=Finance,OU=Groups,$domainDn"); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=400; Department='Finance'; Title='Analyst'; ObjectClass='user'; WhenCreated=$now.AddYears(-6) }
-        [PSCustomObject]@{ Name='Bob Admin'; SamAccountName='badmin'; Enabled=$true; LastLogonDate=$now.AddDays(-2); Mail='bob@legacy.corp'; PasswordLastSet=$now.AddDays(-10); DistinguishedName="CN=Bob Admin,OU=IT,$domainDn"; UserPrincipalName='bob@legacy.corp'; Description='Domain admin'; PasswordNeverExpires=$true; adminCount=1; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=66048; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@("CN=Domain Admins,CN=Users,$domainDn"); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=900; Department='IT'; Title='Admin'; ObjectClass='user'; WhenCreated=$now.AddYears(-8) }
+        [PSCustomObject]@{ Name='Bob Admin'; SamAccountName='badmin'; Enabled=$true; LastLogonDate=$now.AddDays(-2); Mail='bob@legacy.corp'; PasswordLastSet=$now.AddDays(-10); DistinguishedName="CN=Bob Admin,OU=IT,$domainDn"; UserPrincipalName='bob@legacy.corp'; Description='Domain admin'; PasswordNeverExpires=$true; adminCount=1; ScriptPath=''; HomeDirectory=''; ProfilePath='\\fs01\profiles\badmin'; SIDHistory=@(); UserAccountControl=66048; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@("CN=Domain Admins,CN=Users,$domainDn"); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=900; Department='IT'; Title='Admin'; ObjectClass='user'; WhenCreated=$now.AddYears(-8) }
         [PSCustomObject]@{ Name='SQL Service'; SamAccountName='svc-sql'; Enabled=$true; LastLogonDate=$now.AddDays(-5); Mail=''; PasswordLastSet=$now.AddDays(-300); DistinguishedName="CN=SQL Service,OU=Service Accounts,$domainDn"; UserPrincipalName='svc-sql@legacy.corp'; Description='SQL Server service account'; PasswordNeverExpires=$true; adminCount=0; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=66048; primaryGroupID=513; ServicePrincipalNames=@('MSSQLSvc/sql01.legacy.corp:1433'); MemberOf=@("CN=SQL Admins,OU=Groups,$domainDn"); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=20; Department='IT'; Title='Service'; ObjectClass='user'; WhenCreated=$now.AddYears(-5) }
-        [PSCustomObject]@{ Name='Old Vendor'; SamAccountName='jvendor'; Enabled=$true; LastLogonDate=$now.AddDays(-400); Mail=''; PasswordLastSet=$now.AddDays(-400); DistinguishedName="CN=Old Vendor,OU=Users,$domainDn"; UserPrincipalName='jvendor@legacy.corp'; Description='Former contractor'; PasswordNeverExpires=$false; adminCount=0; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=512; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@(); AccountExpirationDate=$now.AddDays(-30); PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$true; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=3; Department=''; Title=''; ObjectClass='user'; WhenCreated=$now.AddYears(-9) }
+        [PSCustomObject]@{ Name='Old Vendor'; SamAccountName='jvendor'; Enabled=$true; LastLogonDate=$now.AddDays(-400); Mail=''; PasswordLastSet=$now.AddDays(-400); DistinguishedName="CN=Old Vendor,OU=Users,$domainDn"; UserPrincipalName='jvendor@legacy.corp'; Description='Former contractor'; PasswordNeverExpires=$false; adminCount=0; ScriptPath=''; HomeDirectory='\\nas01.storage.local\archive\jvendor'; ProfilePath=''; SIDHistory=@(); UserAccountControl=512; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@(); AccountExpirationDate=$now.AddDays(-30); PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$true; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=3; Department=''; Title=''; ObjectClass='user'; WhenCreated=$now.AddYears(-9) }
         [PSCustomObject]@{ Name='Never Logged On'; SamAccountName='newhire'; Enabled=$true; LastLogonDate=$null; Mail='new@legacy.corp'; PasswordLastSet=$null; DistinguishedName="CN=Never Logged On,OU=Users,$domainDn"; UserPrincipalName='new@legacy.corp'; Description='Created for onboarding'; PasswordNeverExpires=$false; adminCount=0; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=544; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@(); AccountExpirationDate=$null; PasswordNotRequired=$true; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=0; Department='HR'; Title=''; ObjectClass='user'; WhenCreated=$now.AddDays(-10) }
         [PSCustomObject]@{ Name='Disabled User'; SamAccountName='duser'; Enabled=$false; LastLogonDate=$now.AddDays(-800); Mail=''; PasswordLastSet=$now.AddDays(-800); DistinguishedName="CN=Disabled User,OU=Disabled,$domainDn"; UserPrincipalName='duser@legacy.corp'; Description='Left company'; PasswordNeverExpires=$false; adminCount=0; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=514; primaryGroupID=513; ServicePrincipalNames=@(); MemberOf=@(); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=12; Department=''; Title=''; ObjectClass='user'; WhenCreated=$now.AddYears(-10) }
         [PSCustomObject]@{ Name='KRBTGT'; SamAccountName='krbtgt'; Enabled=$false; LastLogonDate=$null; Mail=''; PasswordLastSet=$now.AddDays(-900); DistinguishedName="CN=krbtgt,CN=Users,$domainDn"; UserPrincipalName=''; Description='Key Distribution Center Service Account'; PasswordNeverExpires=$true; adminCount=1; ScriptPath=''; HomeDirectory=''; ProfilePath=''; SIDHistory=@(); UserAccountControl=528; primaryGroupID=513; ServicePrincipalNames=@('kadmin/changepw'); MemberOf=@(); AccountExpirationDate=$null; PasswordNotRequired=$false; AllowReversiblePasswordEncryption=$false; DoesNotRequirePreAuth=$false; LockedOut=$false; SmartcardLogonRequired=$false; logonCount=0; Department=''; Title=''; ObjectClass='user'; WhenCreated=$now.AddYears(-12) }
@@ -649,6 +893,7 @@ function Get-DemoData {
 
     $computers = @(
         [PSCustomObject]@{ Name='APP01'; DNSHostName='app01.legacy.corp'; Enabled=$true; LastLogonDate=$now.AddDays(-3); PasswordLastSet=$now.AddDays(-12); OperatingSystem='Windows Server 2019 Standard'; OperatingSystemVersion='10.0 (17763)'; IPv4Address='10.10.10.40'; DistinguishedName="CN=APP01,OU=Servers,$domainDn"; Description='Line of business app'; ServicePrincipalNames=@('HOST/APP01','TERMSRV/APP01'); MemberOf=@("CN=App Servers,OU=Groups,$domainDn"); primaryGroupID=515; UserAccountControl=4096; SIDHistory=@(); msDS_ExternalDirectoryObjectId=''; WhenCreated=$now.AddYears(-4) }
+        [PSCustomObject]@{ Name='FS01'; DNSHostName='fs01.legacy.corp'; Enabled=$true; LastLogonDate=$now.AddDays(-1); PasswordLastSet=$now.AddDays(-7); OperatingSystem='Windows Server 2019 Standard'; OperatingSystemVersion='10.0 (17763)'; IPv4Address='10.10.10.80'; DistinguishedName="CN=FS01,OU=Servers,$domainDn"; Description='File server'; ServicePrincipalNames=@('HOST/FS01','CIFS/FS01','CIFS/fs01.legacy.corp'); MemberOf=@(); primaryGroupID=515; UserAccountControl=4096; SIDHistory=@(); msDS_ExternalDirectoryObjectId=''; WhenCreated=$now.AddYears(-6) }
         [PSCustomObject]@{ Name='WKS-OLD'; DNSHostName='wks-old.legacy.corp'; Enabled=$true; LastLogonDate=$null; PasswordLastSet=$now.AddDays(-400); OperatingSystem='Windows 7 Professional'; OperatingSystemVersion='6.1 (7601)'; IPv4Address=''; DistinguishedName="CN=WKS-OLD,OU=Workstations,$domainDn"; Description='Stale workstation'; ServicePrincipalNames=@('HOST/WKS-OLD'); MemberOf=@(); primaryGroupID=515; UserAccountControl=4096; SIDHistory=@(); msDS_ExternalDirectoryObjectId=''; WhenCreated=$now.AddYears(-8) }
         [PSCustomObject]@{ Name='SQL01'; DNSHostName='sql01.legacy.corp'; Enabled=$true; LastLogonDate=$now.AddDays(-1); PasswordLastSet=$now.AddDays(-8); OperatingSystem='Windows Server 2016 Standard'; OperatingSystemVersion='10.0 (14393)'; IPv4Address='10.10.10.50'; DistinguishedName="CN=SQL01,OU=Servers,$domainDn"; Description='SQL Server'; ServicePrincipalNames=@('MSSQLSvc/sql01.legacy.corp:1433','HOST/SQL01'); MemberOf=@(); primaryGroupID=515; UserAccountControl=528384; SIDHistory=@(); msDS_ExternalDirectoryObjectId=''; WhenCreated=$now.AddYears(-5) }
         [PSCustomObject]@{ Name='NPS01'; DNSHostName='nps01.legacy.corp'; Enabled=$true; LastLogonDate=$now.AddDays(-2); PasswordLastSet=$now.AddDays(-15); OperatingSystem='Windows Server 2019 Standard'; OperatingSystemVersion='10.0 (17763)'; IPv4Address='10.10.10.60'; DistinguishedName="CN=NPS01,OU=Servers,$domainDn"; Description='Network Policy Server'; ServicePrincipalNames=@('HOST/NPS01'); MemberOf=@("CN=RAS and IAS Servers,CN=Users,$domainDn"); primaryGroupID=515; UserAccountControl=4096; SIDHistory=@(); msDS_ExternalDirectoryObjectId=''; WhenCreated=$now.AddYears(-3) }
@@ -710,7 +955,7 @@ function Get-DemoData {
         AppPartitions       = @("DC=DomainDnsZones,$domainDn")
         ExchangeServers     = @()
         SccmContainers      = @()
-        DfsNamespaces       = @([PSCustomObject]@{ Name='legacy.corp'; DistinguishedName="CN=legacy.corp,CN=Dfs-Configuration,CN=System,$domainDn" })
+        DfsNamespaces       = @([PSCustomObject]@{ Name='legacy.corp'; Servers='\\fs01.legacy.corp'; DistinguishedName="CN=legacy.corp,CN=Dfs-Configuration,CN=System,$domainDn" })
         PrintQueues         = @([PSCustomObject]@{ Name='Accounts-MFP'; DistinguishedName="CN=Accounts-MFP,CN=APP01,OU=Servers,$domainDn"; driverName='HP Universal' })
         ServiceConnections  = @([PSCustomObject]@{ Name='ADFS'; serviceClassName='ADFS'; serviceBindingInformation='https://adfs.legacy.corp/adfs/ls'; DistinguishedName="CN=ADFS,CN=Device Registration Services,CN=Services,CN=Configuration,DC=corp,DC=local"; keywords='https://schemas.microsoft.com/ws/2008/06/identity/offering/federation' })
         Gmsa                = @([PSCustomObject]@{ Name='gmsa-iis'; SamAccountName='gmsa-iis$'; DistinguishedName="CN=gmsa-iis,CN=Managed Service Accounts,$domainDn"; DNSHostName='gmsa-iis.legacy.corp'; Enabled=$true })
@@ -776,6 +1021,11 @@ $AppPartitions = @()
 $ExchangeServers = @()
 $SccmContainers = @()
 $DfsNamespaces = @()
+$FileServerRows = @()
+$UncDependencyRows = @()
+$MemberFileServers = @()
+$ExternalFileHosts = @()
+$FileUncRows = @()
 $PrintQueues = @()
 $ServiceConnections = @()
 $Gmsa = @()
@@ -864,14 +1114,14 @@ if ($DemoMode) {
     $OptionalFeatures   = @($demo.OptionalFeatures)
     $AuthSilos          = @($demo.AuthSilos)
     $KrbtgtPasswordAgeDays = $demo.KrbtgtPasswordAgeDays
+    $script:ChosenDomain = Get-PropText $Domain 'DNSRoot' 'legacy.corp'
+    $script:ChosenDC = 'demo'
+    foreach ($d in (ConvertTo-StringList (Get-Safe $Forest 'Domains'))) {
+        if (-not [string]::IsNullOrWhiteSpace($d)) { [void]$script:ForestDomainList.Add($d) }
+    }
     Write-QueryNote 'Demo' 'Report built from synthetic data. Connect to a domain without -DemoMode for a live assessment.'
 }
 else {
-    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-        throw "The ActiveDirectory module is not installed. Install RSAT (Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0) or run with -DemoMode."
-    }
-    Import-Module ActiveDirectory -ErrorAction Stop
-
     Write-Host '[1/24] Domain, forest, RootDSE...' -ForegroundColor White
     $Domain = Invoke-AdCmd '1/24 Domain' 'Get-ADDomain' { param($p) Get-ADDomain @p -ErrorAction Stop } $null
     $Forest = Invoke-AdCmd '1/24 Forest' 'Get-ADForest' { param($p) Get-ADForest @p -ErrorAction Stop } $null
@@ -1000,7 +1250,9 @@ else {
         try {
             $p = $script:AdServerParam
             $LinkedObjects += @(Get-ADObject -Identity $DomainNC -Properties gpLink @p -ErrorAction SilentlyContinue)
-            $LinkedObjects += @(Get-ADOrganizationalUnit -Filter * -Properties gpLink @p -ErrorAction SilentlyContinue)
+            if ($DomainNC -and $DomainNC -ne 'N/A') {
+                $LinkedObjects += @(Get-ADObject -SearchBase $DomainNC -LDAPFilter '(objectClass=organizationalUnit)' -Properties gpLink @p -ErrorAction SilentlyContinue)
+            }
             if ($ConfigNC -and $ConfigNC -ne 'N/A') {
                 $LinkedObjects += @(Get-ADObject -SearchBase $ConfigNC -LDAPFilter '(objectClass=site)' -Properties gpLink @p -ErrorAction SilentlyContinue)
             }
@@ -1394,9 +1646,35 @@ else {
     catch { Write-QueryNote 'RBCD' 'msDS-AllowedToActOnBehalfOfOtherIdentity query failed (attribute may not exist at this FL).' }
 
     Write-Host '[17/24] Organizational units...' -ForegroundColor White
-    $OUs = @(Invoke-AdCmd '17/24 OUs' 'Get-ADOrganizationalUnit' {
-        param($p) Get-ADOrganizationalUnit -Filter * -Properties Description, ProtectedFromAccidentalDeletion, LinkedGroupPolicyObjects, ManagedBy, gpLink @p -ErrorAction Stop
-    })
+    $OUs = @()
+    if ($DomainNC -and $DomainNC -ne 'N/A') {
+        # LinkedGroupPolicyObjects resolves each gpLink GUID. A deleted GPO makes
+        # Get-ADOrganizationalUnit -Filter * throw ADIdentityNotFoundException for
+        # the whole pipeline. Count links from the raw gpLink attribute instead.
+        try {
+            $p = $script:AdServerParam
+            $OUs = @(Get-ADObject -SearchBase $DomainNC -LDAPFilter '(objectClass=organizationalUnit)' `
+                -Properties Description, ManagedBy, gpLink, whenCreated, ProtectedFromAccidentalDeletion @p -ErrorAction Stop)
+        }
+        catch {
+            try {
+                $p = $script:AdServerParam
+                $OUs = @(Get-ADObject -SearchBase $DomainNC -LDAPFilter '(objectClass=organizationalUnit)' `
+                    -Properties Description, ManagedBy, gpLink, whenCreated @p -ErrorAction Stop)
+            }
+            catch {
+                try {
+                    $p = $script:AdServerParam
+                    $OUs = @(Get-ADOrganizationalUnit -SearchBase $DomainNC -Filter * `
+                        -Properties Description, ProtectedFromAccidentalDeletion, ManagedBy, gpLink @p -ErrorAction Stop)
+                }
+                catch { Write-ErrorEntry '17/24 OUs' 'Get-ADOrganizationalUnit' $_ }
+            }
+        }
+    }
+    else {
+        Write-QueryNote 'OUs' 'Skipped: domain distinguished name was not available.'
+    }
 
     Write-Host '[18/24] Password policy, FGPP, recycle bin, tombstone...' -ForegroundColor White
     try {
@@ -1709,6 +1987,8 @@ $ComputerRows = @($AllComputers | ForEach-Object {
         DistinguishedName = Get-Safe $_ 'DistinguishedName'
         OU                = Get-OuFromDn (Get-Safe $_ 'DistinguishedName')
         ObjectClass       = 'computer'
+        HasCifsSpn        = [bool]((Join-StringList $spns) -match '(^|;)\s*CIFS/')
+        IsFileServer      = $false
     }
 })
 
@@ -1737,6 +2017,241 @@ $ServerComputers   = @($ComputerRows | Where-Object { $_.IsServer -and -not $_.I
 $OsSummary = @($ComputerRows | Where-Object { $_.OperatingSystem } | Group-Object OperatingSystem | ForEach-Object {
     [PSCustomObject]@{ Name = $_.Name; Count = $_.Count }
 } | Sort-Object Count -Descending)
+
+# File servers: CIFS SPNs, UNC home/profile/script paths, DFS hosts, printers, name hints
+$script:FileServerMap = @{}
+$script:HostAlias = @{}
+$UncDependencyRows = New-Object 'System.Collections.Generic.List[object]'
+$domainDnsKey = Get-HostLookupKey (Get-PropText $Domain 'DNSRoot' '')
+$domainNbKey = Get-HostLookupKey (Get-PropText $Domain 'NetBIOSName' '')
+
+function Register-FileServerHost {
+    param([string]$Name, [string]$Canonical = '')
+    $key = Get-HostLookupKey $Name
+    if (-not $key) { return $null }
+    $canon = if ($Canonical) { Get-HostLookupKey $Canonical } else { $null }
+    if (-not $canon) {
+        if ($script:HostAlias.ContainsKey($key)) { $canon = $script:HostAlias[$key] }
+        else {
+            $short = Get-HostShortName $key
+            if ($short -and $script:HostAlias.ContainsKey($short)) { $canon = $script:HostAlias[$short] }
+            else { $canon = $key }
+        }
+    }
+    $script:HostAlias[$key] = $canon
+    $short = Get-HostShortName $key
+    if ($short) { $script:HostAlias[$short] = $canon }
+    $cshort = Get-HostShortName $canon
+    if ($cshort) { $script:HostAlias[$cshort] = $canon }
+    return $canon
+}
+
+function Get-FileServerEntry {
+    param([string]$Name)
+    $canon = Register-FileServerHost $Name
+    if (-not $canon) { return $null }
+    if (-not $script:FileServerMap.ContainsKey($canon)) {
+        $script:FileServerMap[$canon] = @{
+            Key               = $canon
+            Name              = $Name
+            DNSHostName       = ''
+            InAD              = $false
+            IsDC              = $false
+            OperatingSystem   = ''
+            Activity          = ''
+            IPv4Address       = ''
+            DistinguishedName = ''
+            HasCifsSpn        = $false
+            NameHint          = $false
+            HomeDirUsers      = 0
+            ProfileUsers      = 0
+            ScriptUsers       = 0
+            PrintQueues       = 0
+            DfsNames          = New-Object 'System.Collections.Generic.List[string]'
+            Shares            = New-Object 'System.Collections.Generic.List[string]'
+            Sources           = New-Object 'System.Collections.Generic.List[string]'
+        }
+    }
+    return $script:FileServerMap[$canon]
+}
+
+function Add-FileServerSource {
+    param($Entry, [string]$Source)
+    if ($null -eq $Entry) { return }
+    if ($Entry.Sources -notcontains $Source) { [void]$Entry.Sources.Add($Source) }
+}
+
+function Test-DomainDfsHost {
+    param([string]$Name)
+    $k = Get-HostLookupKey $Name
+    if (-not $k) { return $false }
+    $short = Get-HostShortName $k
+    if ($domainDnsKey -and ($k -eq $domainDnsKey -or $short -eq $domainDnsKey)) { return $true }
+    if ($domainNbKey -and ($k -eq $domainNbKey -or $short -eq $domainNbKey)) { return $true }
+    return $false
+}
+
+function Merge-ComputerOntoFileServer {
+    param($Entry, $Comp)
+    if ($null -eq $Entry -or $null -eq $Comp) { return }
+    $Entry.InAD = $true
+    $Entry.Name = $Comp.Name
+    $Entry.DNSHostName = $Comp.DNSHostName
+    $Entry.IsDC = [bool]$Comp.IsDC
+    $Entry.OperatingSystem = $Comp.OperatingSystem
+    $Entry.Activity = $Comp.Activity
+    $Entry.IPv4Address = $Comp.IPv4Address
+    $Entry.DistinguishedName = $Comp.DistinguishedName
+    if ($Comp.HasCifsSpn) { $Entry.HasCifsSpn = $true }
+}
+
+$CompByHostKey = @{}
+foreach ($c in $ComputerRows) {
+    foreach ($n in @($c.DNSHostName, $c.Name)) {
+        $k = Get-HostLookupKey $n
+        if (-not $k) { continue }
+        $CompByHostKey[$k] = $c
+        $short = Get-HostShortName $k
+        if ($short) { $CompByHostKey[$short] = $c }
+        $dns = [string]$c.DNSHostName
+        if ($dns) { [void](Register-FileServerHost $n $dns) }
+        else { [void](Register-FileServerHost $n) }
+    }
+}
+
+function Find-ComputerForHost {
+    param([string]$Name)
+    $k = Get-HostLookupKey $Name
+    if (-not $k) { return $null }
+    if ($CompByHostKey.ContainsKey($k)) { return $CompByHostKey[$k] }
+    $short = Get-HostShortName $k
+    if ($short -and $CompByHostKey.ContainsKey($short)) { return $CompByHostKey[$short] }
+    return $null
+}
+
+foreach ($c in $ComputerRows) {
+    $hintText = '{0} {1} {2}' -f [string]$c.Name, [string]$c.Description, [string]$c.OU
+    $nameHint = [bool]($hintText -match '(?i)file\s*server|fileserver|file-server|\bNAS\b|dfs.?n|file.?share')
+    if ($c.HasCifsSpn -or $nameHint) {
+        $hostName = if ($c.DNSHostName) { [string]$c.DNSHostName } else { [string]$c.Name }
+        $entry = Get-FileServerEntry $hostName
+        Merge-ComputerOntoFileServer $entry $c
+        $entry.NameHint = $nameHint
+        if ($c.HasCifsSpn) { Add-FileServerSource $entry 'CIFS SPN' }
+        if ($nameHint) { Add-FileServerSource $entry 'Name/description/OU' }
+    }
+}
+
+function Add-UncDependency {
+    param($User, [string]$Kind, $Path)
+    $unc = ConvertFrom-UncPath ([string]$Path)
+    if ($null -eq $unc) { return }
+    $targetType = 'File server UNC'
+    if (Test-DomainDfsHost $unc.Server) { $targetType = 'Domain DFS namespace' }
+    elseif (Test-SysvolShareName $unc.Share) { $targetType = 'SYSVOL/NETLOGON' }
+    [void]$UncDependencyRows.Add([PSCustomObject]@{
+        Name           = $User.Name
+        SamAccountName = $User.SamAccountName
+        Kind           = $Kind
+        Server         = $unc.Server
+        Share          = $unc.Share
+        Path           = $unc.Path
+        TargetType     = $targetType
+        DistinguishedName = $User.DistinguishedName
+    })
+    if ($targetType -ne 'File server UNC') { return }
+    $entry = Get-FileServerEntry $unc.Server
+    Merge-ComputerOntoFileServer $entry (Find-ComputerForHost $unc.Server)
+    if ($unc.Share -and $entry.Shares -notcontains $unc.Share) { [void]$entry.Shares.Add($unc.Share) }
+    switch ($Kind) {
+        'HomeDirectory' { $entry.HomeDirUsers++; Add-FileServerSource $entry 'HomeDirectory' }
+        'ProfilePath'   { $entry.ProfileUsers++; Add-FileServerSource $entry 'ProfilePath' }
+        'ScriptPath'    { $entry.ScriptUsers++; Add-FileServerSource $entry 'Logon script UNC' }
+    }
+}
+
+foreach ($u in $UserRows) {
+    Add-UncDependency $u 'HomeDirectory' $u.HomeDirectory
+    Add-UncDependency $u 'ProfilePath' $u.ProfilePath
+    Add-UncDependency $u 'ScriptPath' $u.ScriptPath
+}
+
+foreach ($ns in $DfsNamespaces) {
+    foreach ($s in (ConvertTo-StringList (Get-Safe $ns 'Servers'))) {
+        $unc = ConvertFrom-UncPath $s
+        $hostName = if ($unc) { $unc.Server } else { $s.Trim().TrimStart('\') }
+        if ([string]::IsNullOrWhiteSpace($hostName) -or (Test-DomainDfsHost $hostName)) { continue }
+        $entry = Get-FileServerEntry $hostName
+        Merge-ComputerOntoFileServer $entry (Find-ComputerForHost $hostName)
+        $nsName = Get-PropText $ns 'Name' ''
+        if ($nsName -and $nsName -ne 'N/A' -and $entry.DfsNames -notcontains $nsName) { [void]$entry.DfsNames.Add($nsName) }
+        Add-FileServerSource $entry 'DFS namespace'
+    }
+}
+
+foreach ($pq in $PrintQueues) {
+    $svr = Get-PropText $pq 'Server' ''
+    if ($svr -eq 'N/A' -or [string]::IsNullOrWhiteSpace($svr)) {
+        $unc = ConvertFrom-UncPath (Get-PropText $pq 'UNC' '')
+        if ($unc) { $svr = $unc.Server }
+    }
+    if ([string]::IsNullOrWhiteSpace($svr) -or $svr -eq 'N/A') { continue }
+    if (Test-DomainDfsHost $svr) { continue }
+    $entry = Get-FileServerEntry $svr
+    Merge-ComputerOntoFileServer $entry (Find-ComputerForHost $svr)
+    $entry.PrintQueues++
+    Add-FileServerSource $entry 'Published printer'
+}
+
+$FileServerRows = @($script:FileServerMap.Values | ForEach-Object {
+    $homeN = [int]$_.HomeDirUsers
+    $profN = [int]$_.ProfileUsers
+    $dfsN = $_.DfsNames.Count
+    $src = Join-StringList $_.Sources
+    $dcOnly = [bool]$_.IsDC -and $homeN -eq 0 -and $profN -eq 0 -and $dfsN -eq 0
+    if ($dcOnly) { return }
+    $class = 'File server'
+    if (-not $_.InAD) { $class = 'UNC host (not a computer in this domain)' }
+    elseif ($_.IsDC) { $class = 'DC hosting user files' }
+    [PSCustomObject]@{
+        Name              = $_.Name
+        DNSHostName       = $_.DNSHostName
+        Classification    = $class
+        InAD              = $_.InAD
+        IsDC              = $_.IsDC
+        OperatingSystem   = $_.OperatingSystem
+        Activity          = $_.Activity
+        IPv4Address       = $_.IPv4Address
+        HasCifsSpn        = $_.HasCifsSpn
+        HomeDirUsers      = $homeN
+        ProfileUsers      = $profN
+        ScriptUsers       = [int]$_.ScriptUsers
+        PrintQueues       = [int]$_.PrintQueues
+        DfsNamespaces     = Join-StringList $_.DfsNames
+        Shares            = Join-StringList $_.Shares
+        Sources           = $src
+        DistinguishedName = $_.DistinguishedName
+    }
+} | Sort-Object Classification, Name)
+
+foreach ($c in $ComputerRows) {
+    $k = Get-HostLookupKey $(if ($c.DNSHostName) { [string]$c.DNSHostName } else { [string]$c.Name })
+    $isFs = $false
+    if ($k) {
+        $canon = $k
+        if ($script:HostAlias.ContainsKey($k)) { $canon = $script:HostAlias[$k] }
+        elseif ($script:HostAlias.ContainsKey((Get-HostShortName $k))) { $canon = $script:HostAlias[(Get-HostShortName $k)] }
+        if ($script:FileServerMap.ContainsKey($canon)) {
+            $e = $script:FileServerMap[$canon]
+            $isFs = -not ([bool]$e.IsDC -and [int]$e.HomeDirUsers -eq 0 -and [int]$e.ProfileUsers -eq 0 -and $e.DfsNames.Count -eq 0)
+        }
+    }
+    $c.IsFileServer = [bool]$isFs
+}
+
+$MemberFileServers = @($FileServerRows | Where-Object { $_.Classification -eq 'File server' -or $_.Classification -eq 'DC hosting user files' })
+$ExternalFileHosts = @($FileServerRows | Where-Object { $_.Classification -like 'UNC host*' })
+$FileUncRows = @($UncDependencyRows | Where-Object { $_.TargetType -eq 'File server UNC' })
 
 # Group membership index (reverse memberOf + primaryGroupID) — no Get-ADGroupMember per group
 $GroupRidMap = @{}
@@ -2163,7 +2678,11 @@ $OuRows = @($OUs | ForEach-Object {
         Description       = Get-PropText $_ 'Description' ''
         ProtectedFromAccidentalDeletion = Get-PropText $_ 'ProtectedFromAccidentalDeletion' ''
         DirectUserOrComputerCount = $childHint
-        GpoLinks          = (ConvertTo-StringList (Get-Safe $_ 'LinkedGroupPolicyObjects')).Count
+        GpoLinks          = $(
+            $gpCount = Get-GpLinkCount (Get-Safe $_ 'gpLink')
+            if ($gpCount -eq 0) { $gpCount = (ConvertTo-StringList (Get-Safe $_ 'LinkedGroupPolicyObjects')).Count }
+            $gpCount
+        )
         ManagedBy         = Get-PropText $_ 'ManagedBy' ''
         DistinguishedName = $dn
     }
@@ -2213,6 +2732,12 @@ if ($ActiveComputers.Count -gt 0) {
 }
 if ($ServerComputers.Count -gt 0) {
     Add-Blocker 'Member Servers' 'Critical' $ServerComputers.Count "$($ServerComputers.Count) non-DC server-class computer object(s) in this domain." 'Inventory workloads (SQL, file, print, IIS, app). These are usually the last objects that still need the domain.'
+}
+if ($MemberFileServers.Count -gt 0) {
+    Add-Blocker 'File Servers' 'Critical' $MemberFileServers.Count "$($MemberFileServers.Count) file server(s) in this domain (CIFS SPN, UNC home/profile/script, DFS host, or name/OU hint). $($FileUncRows.Count) user UNC path(s) still point at them." 'Migrate shares (robocopy / DFS replication), rewrite homeDirectory / profilePath / logon scripts, update drive-map GPOs, then re-ACL in the target domain. NAS devices that bind to this domain must be re-joined too.'
+}
+if ($ExternalFileHosts.Count -gt 0) {
+    Add-Blocker 'External UNC Hosts' 'High' $ExternalFileHosts.Count "$($ExternalFileHosts.Count) UNC host(s) referenced by user home/profile/script paths that are not computer objects in this domain (NAS, workgroup, or another forest)." 'Confirm whether those devices authenticate against this domain. If they do, re-bind them before DC demotion or home drives go dark.'
 }
 if ($Trusts.Count -gt 0) {
     Add-Blocker 'Domain Trusts' 'Critical' $Trusts.Count "$($Trusts.Count) trust(s) remain. Inbound trusts mean others still consume this domain; outbound means this domain still consumes others. FSPs: $FspCount." 'Map every cross-domain group, SQL linked server, file-share ACL, and LDAP bind that uses the trust. Remove from both sides only after cutover.'
@@ -2372,6 +2897,8 @@ Export-AssessmentCsv 'Users-LogonScripts' $LogonScriptUsers
 Export-AssessmentCsv 'Computers' $ComputerRows
 Export-AssessmentCsv 'Computers-Active' $ActiveComputers
 Export-AssessmentCsv 'Computers-Stale' $StaleComputers
+Export-AssessmentCsv 'FileServers' $FileServerRows
+Export-AssessmentCsv 'UncDependencies' $UncDependencyRows
 Export-AssessmentCsv 'Groups' $GroupRows
 Export-AssessmentCsv 'Groups-Nested' $NestedGroups
 Export-AssessmentCsv 'Groups-PrivilegedMembers' $PrivilegedMembers
@@ -2417,6 +2944,8 @@ $summary = [PSCustomObject]@{
     ServiceAccounts    = $SvcAccounts.Count
     Computers          = $ComputerRows.Count
     ActiveComputers    = $ActiveComputers.Count
+    FileServers        = $FileServerRows.Count
+    UncDependencies    = $UncDependencyRows.Count
     Groups             = $GroupRows.Count
     Trusts             = $TrustRows.Count
     GPOs               = $GPOs.Count
@@ -2654,6 +3183,9 @@ $ActCmpTable    = ConvertTo-HtmlTable 'tblActCmp'   $ActiveComputers @('Name','D
 $StaleCmpTable  = ConvertTo-HtmlTable 'tblStaleCmp' $StaleComputers @('Name','DNSHostName','Enabled','LastLogonDisplay','OperatingSystem','DistinguishedName') 'csv/Computers-Stale.csv'
 $OsTable        = ConvertTo-HtmlTable 'tblOS'       $OsSummary @('Name','Count')
 $SrvTable       = ConvertTo-HtmlTable 'tblSrv'      $ServerComputers @('Name','DNSHostName','OperatingSystem','LastLogonDisplay','Description','DistinguishedName')
+$FileSrvTable   = ConvertTo-HtmlTable 'tblFileSrv'  $FileServerRows @('Name','DNSHostName','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources','DistinguishedName') 'csv/FileServers.csv' 'File server'
+$FileSrvTabTable = ConvertTo-HtmlTable 'tblFileSrvTab' $FileServerRows @('Name','DNSHostName','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources') 'csv/FileServers.csv' 'File server'
+$UncDepTable    = ConvertTo-HtmlTable 'tblUncDep'   $UncDependencyRows @('Name','SamAccountName','Kind','Server','Share','TargetType','Path') 'csv/UncDependencies.csv'
 $GroupsTable    = ConvertTo-HtmlTable 'tblGroups'   $GroupRows @('Name','SamAccountName','GroupCategory','GroupScope','MemberCount','NestedIn','Description','DistinguishedName') 'csv/Groups.csv' 'Groups'
 $NestedTable    = ConvertTo-HtmlTable 'tblNested'   $NestedGroups @('NestedGroup','ChildScope','ChildCategory','ParentGroup','NestedDN','ParentDN') 'csv/Groups-Nested.csv'
 $PrivTable      = ConvertTo-HtmlTable 'tblPriv'     $PrivilegedMembers @('Group','Name','SamAccountName','ObjectClass','NestedDepth','DistinguishedName') 'csv/Groups-PrivilegedMembers.csv'
@@ -2700,6 +3232,9 @@ $StorageKey = 'drAssessment_' + ($DomainDisplayName -replace '[^a-zA-Z0-9]', '_'
 
 $pp = $PasswordPolicy
 $DomainInfoMap = [ordered]@{
+    'Assessed Domain'       = $(if ($script:ChosenDomain) { $script:ChosenDomain } else { Get-PropText $Domain 'DNSRoot' })
+    'Query DC'              = $(if ($script:ChosenDC) { $script:ChosenDC } else { Get-PropText $Domain 'PDCEmulator' })
+    'Forest Domains'        = $(if ($script:ForestDomainList.Count -gt 0) { Join-StringList $script:ForestDomainList ', ' } else { Get-PropText $Forest 'Domains' })
     'DNS Root'              = Get-PropText $Domain 'DNSRoot'
     'NetBIOS Name'          = Get-PropText $Domain 'NetBIOSName'
     'Domain SID'            = Get-PropText $Domain 'DomainSID'
@@ -2768,6 +3303,7 @@ $MetricsHtml = @(
     (New-MetricCard 'gMSA / sMSA' $Gmsa.Count "$($KdsRootKeys.Count) KDS key(s)")
     (New-MetricCard 'SID History Users' $UsersWithSIDHistory.Count 'Previous migration leftover')
     (New-MetricCard 'AD FS Objects' ([Math]::Max($AdfsObjects.Count, $AdfsSpnComputers.Count)) 'Federation / DRS')
+    (New-MetricCard 'File Servers' $FileServerRows.Count "$($FileUncRows.Count) user UNC path(s)" $(if ($MemberFileServers.Count -gt 0) { 'crit' } else { 'ok' }))
 ) -join "`n"
 
 $NavHtml = @"
@@ -2778,6 +3314,7 @@ $(New-NavItem 'fsmo' '&#x265B;' 'FSMO Roles' ([int]$FsmoRows.Count))
 $(New-NavItem 'dcs' '&#x1F5A5;' 'Domain Controllers' ([int]$DcRows.Count))
 $(New-NavItem 'users' '&#x1F464;' 'Users' ([int]$UserRows.Count))
 $(New-NavItem 'computers' '&#x1F4BB;' 'Computers' ([int]$ComputerRows.Count))
+$(New-NavItem 'fileservers' '&#x1F4BE;' 'File Servers' ([int]$FileServerRows.Count) 'nav-badge-warn')
 $(New-NavItem 'groups' '&#x1F465;' 'Groups' ([int]$GroupRows.Count))
 $(New-NavItem 'trusts' '&#x1F517;' 'Trusts' ([int]$TrustRows.Count) 'nav-badge-warn')
 $(New-NavItem 'gpos' '&#x1F4CB;' 'Group Policies' ([int]$GPOs.Count))
@@ -3091,13 +3628,24 @@ $Css
     <button class="tab-btn" onclick="showTab(this,'tabActiveComps')">Active ($($ActiveComputers.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabStaleComps')">Stale ($($StaleComputers.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabServers')">Servers ($($ServerComputers.Count))</button>
+    <button class="tab-btn" onclick="showTab(this,'tabFileSrv')">File servers ($($FileServerRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabOS')">By OS</button>
   </div>
   <div id="tabAllComps" class="tab-panel active">$CompsTable</div>
   <div id="tabActiveComps" class="tab-panel">$(New-AlertBox 'crit' 'Re-join these computers to the target domain. ActivitySource tells you whether the signal was a logon or a machine-password rotation.')$ActCmpTable</div>
   <div id="tabStaleComps" class="tab-panel">$StaleCmpTable</div>
   <div id="tabServers" class="tab-panel">$(New-AlertBox 'crit' 'Member servers usually host the workloads that still need this domain.')$SrvTable</div>
+  <div id="tabFileSrv" class="tab-panel">$(New-AlertBox 'crit' 'CIFS SPNs, UNC homes/profiles, DFS hosts, and name/OU hints. Domain controllers that only serve SYSVOL/NETLOGON are omitted.')$FileSrvTabTable</div>
   <div id="tabOS" class="tab-panel">$OsTable</div>
+</section>
+
+<section id="fileservers" class="section">
+  <div class="page-title">File Servers &amp; UNC Dependencies</div>
+  <div class="page-sub">$($FileServerRows.Count) host(s) &mdash; $($MemberFileServers.Count) in this domain, $($ExternalFileHosts.Count) external/NAS. $($UncDependencyRows.Count) user home / profile / logon-script UNC path(s). Domain DFS roots that use the domain DNS name are listed as namespace UNCs, not as a fake server.</div>
+  $(if ($FileServerRows.Count -gt 0) { New-AlertBox 'crit' 'Home directories, roaming profiles, and DFS namespaces keep working only while these hosts (and this domain) exist. Migrate data and rewrite the AD attributes before demotion.' } else { New-AlertBox 'ok' 'No CIFS SPNs, UNC home/profile/script paths, DFS hosts, or file-server name hints were found.' })
+  <div class="card"><div class="card-title">Detected file servers ($($FileServerRows.Count))</div>$FileSrvTable</div>
+  <div class="card"><div class="card-title">User UNC paths ($($UncDependencyRows.Count))</div>$UncDepTable</div>
+  <div class="card"><div class="card-title">DFS namespaces ($($DfsNamespaces.Count))</div>$DfsTable</div>
 </section>
 
 <section id="groups" class="section">
@@ -3229,6 +3777,8 @@ $Css
       <div class="guidance-item"><div class="guidance-label">Stale vs never vs active</div><div class="guidance-body">LastLogonDate is lastLogonTimestamp (replicated, 9–14 day lag). Computers also use PasswordLastSet. Use <code>-AccurateLastLogon</code> to query lastLogon on every DC.</div></div>
       <div class="guidance-item"><div class="guidance-label">Empty privileged groups</div><div class="guidance-body">Earlier builds looked up &quot;Domain Admins&quot; by English name. This build uses well-known SIDs so localized AD still populates the table.</div></div>
       <div class="guidance-item"><div class="guidance-label">Group counts stuck at 0</div><div class="guidance-body">The member attribute omits primary-group members and truncates at 1500. Counts now come from memberOf + primaryGroupID.</div></div>
+      <div class="guidance-item"><div class="guidance-label">OU Directory object not found</div><div class="guidance-body">Get-ADOrganizationalUnit -Properties LinkedGroupPolicyObjects resolves each GPO GUID and aborts the whole OU list if one GPO was deleted. This build reads OUs via LDAP and counts gpLink instead.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Wrong domain in a forest</div><div class="guidance-body">Pass <code>-DomainName child.contoso.com</code>, or run with no domain argument to pick from a numbered list. <code>-ListDomains</code> prints every forest domain and exits.</div></div>
     </div>
   </div>
 </section>
@@ -3252,7 +3802,8 @@ if ($script:ErrorLog.Count -gt 0) {
     $errLines = New-Object System.Collections.Generic.List[string]
     [void]$errLines.Add('Domain Retirement Assessment — Error Log')
     [void]$errLines.Add("Generated : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
-    [void]$errLines.Add("Target    : $(if ($DomainController) { $DomainController } elseif ($DomainName) { $DomainName } elseif ($DemoMode) { 'DEMO' } else { '(default discovery)' })")
+    [void]$errLines.Add("Target    : $(if ($script:ChosenDomain) { $script:ChosenDomain } elseif ($DomainController) { $DomainController } elseif ($DomainName) { $DomainName } elseif ($DemoMode) { 'DEMO' } else { '(default discovery)' })")
+    if ($script:ChosenDC) { [void]$errLines.Add("Query DC  : $($script:ChosenDC)") }
     [void]$errLines.Add("Errors    : $($script:ErrorLog.Count)")
     [void]$errLines.Add(('=' * 80))
     foreach ($e in $script:ErrorLog) {
