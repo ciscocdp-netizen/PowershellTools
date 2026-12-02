@@ -215,6 +215,7 @@ $script:VisibleColumns = [System.Collections.Generic.List[string]]::new()
 $script:LoadedProperties = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $script:CurrentObjType = "Users"
 $script:IsRunning      = $false
+$script:SchemaAttrSummary = ""
 # Entra / Microsoft Graph session (set by Sign in; used by all Invoke-GraphGet calls)
 $script:EntraAccessToken = $null
 $script:EntraTokenExpires = [datetime]::MinValue
@@ -401,12 +402,18 @@ function Build-GroupMembershipLdapClause {
         [Parameter(Mandatory)][object[]]$Groups,
         [bool]$WantMemberOf
     )
-    if (-not $Groups -or $Groups.Count -eq 0) { return $null }
-    $parts = foreach ($g in $Groups) {
-        $dnEsc = Escape-LdapFilterValue ([string]$g.DistinguishedName)
-        "(memberOf:1.2.840.113556.1.4.1941:=$dnEsc)"
-    }
-    $union = if (@($parts).Count -eq 1) { $parts[0] } else { "(|$($parts -join ''))" }
+    if (-not $Groups -or @($Groups).Count -eq 0) { return $null }
+    # Force array: a single foreach result is a [string], and $parts[0] would be '('
+    $parts = @(
+        foreach ($g in @($Groups)) {
+            $dn = [string]$g.DistinguishedName
+            if (-not $dn) { continue }
+            $dnEsc = Escape-LdapFilterValue $dn
+            "(memberOf:1.2.840.113556.1.4.1941:=$dnEsc)"
+        }
+    )
+    if ($parts.Count -eq 0) { return $null }
+    $union = if ($parts.Count -eq 1) { $parts[0] } else { "(|$($parts -join ''))" }
     if ($WantMemberOf) { return $union }
     return "(!$union)"
 }
@@ -641,6 +648,7 @@ $Split.SplitterWidth    = 6
 $Split.BackColor        = $Theme.Window
 $Form.Controls.Add($Split)
 $Split.BringToFront()
+$StatusStrip.BringToFront()
 
 # IMPORTANT: Do NOT set Panel1MinSize / Panel2MinSize / SplitterDistance here.
 # Before the control is laid out its Width is the tiny default (~150), so the
@@ -680,8 +688,14 @@ $LeftTable.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System
 $LeftScroll.Controls.Add($LeftTable)
 # Keep inner table width matched to the scroll viewport so children stretch
 $LeftScroll.Add_SizeChanged({
-    $w = $LeftScroll.ClientSize.Width - $LeftScroll.Padding.Horizontal
-    if ($w -gt 0) { $LeftTable.Width = $w }
+    $pad = $LeftScroll.Padding.Horizontal
+    $sb = 0
+    # Reserve vertical scrollbar width so controls don't spill under it
+    if ($LeftScroll.VerticalScroll.Visible -or $LeftTable.PreferredSize.Height -gt $LeftScroll.ClientSize.Height) {
+        $sb = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+    }
+    $w = $LeftScroll.ClientSize.Width - $pad - $sb
+    if ($w -gt 80) { $LeftTable.Width = $w }
 })
 
 function Add-LeftRow ([System.Windows.Forms.Control]$ctrl, [int]$topPad = 0, [int]$botPad = 8) {
@@ -835,7 +849,7 @@ $gbLogic.Controls.AddRange(@($rdoAND,$rdoOR))
 # ---------------------------------------------------------------------------
 # 6. GROUP MEMBERSHIP
 # ---------------------------------------------------------------------------
-$gbGroup = New-GroupBox "Group Membership (nested / LDAP)" 190
+$gbGroup = New-GroupBox "Group Membership (nested / LDAP)" 200
 Add-LeftRow $gbGroup
 
 $rdoMemberOf = New-Object System.Windows.Forms.RadioButton
@@ -851,26 +865,33 @@ $rdoNoGroup.Text = "No group filter"; $rdoNoGroup.AutoSize = $true
 $rdoNoGroup.Location = New-Object System.Drawing.Point(220,22); $rdoNoGroup.BackColor = $Theme.Card
 
 $txtGroupSearch = New-Object System.Windows.Forms.TextBox
-$txtGroupSearch.Location = New-Object System.Drawing.Point(12,50); $txtGroupSearch.Width = 258
-$txtGroupSearch.Anchor = "Left,Right,Top"; $txtGroupSearch.Text = "Search groups..."
+$txtGroupSearch.Location = New-Object System.Drawing.Point(12,50); $txtGroupSearch.Width = 230
+$txtGroupSearch.Anchor = "Left,Top"; $txtGroupSearch.Text = "Search groups..."
 $txtGroupSearch.ForeColor = $Theme.TextMuted; $txtGroupSearch.BorderStyle = "FixedSingle"
 
 $btnGroupSearch = New-Object System.Windows.Forms.Button
 $btnGroupSearch.Text = "Search"; $btnGroupSearch.Width = 78; $btnGroupSearch.Height = 24
-$btnGroupSearch.Location = New-Object System.Drawing.Point(276,49); $btnGroupSearch.Anchor = "Right,Top"
+$btnGroupSearch.Location = New-Object System.Drawing.Point(250,49); $btnGroupSearch.Anchor = "Top,Right"
 Set-SecondaryButtonStyle $btnGroupSearch
 
 $lstGroups = New-Object System.Windows.Forms.CheckedListBox
-$lstGroups.Location = New-Object System.Drawing.Point(12,80); $lstGroups.Width = 342; $lstGroups.Height = 78
+$lstGroups.Location = New-Object System.Drawing.Point(12,80); $lstGroups.Width = 316; $lstGroups.Height = 86
 $lstGroups.Anchor = "Left,Right,Top"; $lstGroups.CheckOnClick = $true; $lstGroups.Font = $fntSmall
 $lstGroups.BorderStyle = "FixedSingle"
 
 $lnkClear = New-Object System.Windows.Forms.LinkLabel
 $lnkClear.Text = "Clear selection"; $lnkClear.AutoSize = $true
-$lnkClear.Location = New-Object System.Drawing.Point(12,164); $lnkClear.BackColor = $Theme.Card
+$lnkClear.Location = New-Object System.Drawing.Point(12,172); $lnkClear.BackColor = $Theme.Card
 $lnkClear.LinkColor = $Theme.Accent
 
 $gbGroup.Controls.AddRange(@($rdoMemberOf,$rdoNotMember,$rdoNoGroup,$txtGroupSearch,$btnGroupSearch,$lstGroups,$lnkClear))
+$gbGroup.Add_SizeChanged({
+    $inner = $gbGroup.ClientSize.Width - 24
+    if ($inner -lt 120) { return }
+    $btnGroupSearch.Left = $gbGroup.ClientSize.Width - $btnGroupSearch.Width - 12
+    $txtGroupSearch.Width = [Math]::Max(80, $btnGroupSearch.Left - $txtGroupSearch.Left - 8)
+    $lstGroups.Width = [Math]::Max(80, $inner)
+})
 foreach ($r in @($rdoMemberOf,$rdoNotMember,$rdoNoGroup)) {
     $r.Add_CheckedChanged({ Update-FilterPreview })
 }
@@ -890,7 +911,7 @@ $lstGroups.Add_ItemCheck({
 # ---------------------------------------------------------------------------
 # 7. ENTRA ID (Microsoft Graph enrichment — Users only)
 # ---------------------------------------------------------------------------
-$gbEntra = New-GroupBox "Entra ID" 168
+$gbEntra = New-GroupBox "Entra ID" 190
 Add-LeftRow $gbEntra
 
 $btnEntraConnect = New-Object System.Windows.Forms.Button
@@ -906,45 +927,59 @@ Set-SecondaryButtonStyle $btnEntraDisconnect
 $lblEntraStatus = New-Object System.Windows.Forms.Label
 $lblEntraStatus.Text = "Not signed in"; $lblEntraStatus.AutoSize = $true; $lblEntraStatus.Font = $fntSmall
 $lblEntraStatus.ForeColor = $Theme.TextMuted; $lblEntraStatus.BackColor = $Theme.Card
-$lblEntraStatus.Location = New-Object System.Drawing.Point(258,28)
+$lblEntraStatus.Location = New-Object System.Drawing.Point(12,54)
+$lblEntraStatus.Anchor = "Left,Top"
 
 $chkEntraEnrich = New-Object System.Windows.Forms.CheckBox
 $chkEntraEnrich.Text = "Enrich Users after AD query"; $chkEntraEnrich.AutoSize = $true
-$chkEntraEnrich.Location = New-Object System.Drawing.Point(12,58); $chkEntraEnrich.BackColor = $Theme.Card
+$chkEntraEnrich.Location = New-Object System.Drawing.Point(12,76); $chkEntraEnrich.BackColor = $Theme.Card
 $chkEntraEnrich.Checked = $false
+
+$flowEntraOpts = New-Object System.Windows.Forms.FlowLayoutPanel
+$flowEntraOpts.Location = New-Object System.Drawing.Point(8,100)
+$flowEntraOpts.Size = New-Object System.Drawing.Size(320, 28)
+$flowEntraOpts.Anchor = "Left,Right,Top"
+$flowEntraOpts.BackColor = $Theme.Card
+$flowEntraOpts.WrapContents = $true
+$flowEntraOpts.AutoSize = $false
+$flowEntraOpts.Padding = New-Object System.Windows.Forms.Padding(0)
 
 $chkEntraRoles = New-Object System.Windows.Forms.CheckBox
 $chkEntraRoles.Text = "Roles"; $chkEntraRoles.AutoSize = $true; $chkEntraRoles.Checked = $true
-$chkEntraRoles.Location = New-Object System.Drawing.Point(12,84); $chkEntraRoles.BackColor = $Theme.Card
+$chkEntraRoles.BackColor = $Theme.Card; $chkEntraRoles.Margin = New-Object System.Windows.Forms.Padding(4,2,8,2)
 
 $chkEntraDevices = New-Object System.Windows.Forms.CheckBox
 $chkEntraDevices.Text = "Devices"; $chkEntraDevices.AutoSize = $true; $chkEntraDevices.Checked = $true
-$chkEntraDevices.Location = New-Object System.Drawing.Point(80,84); $chkEntraDevices.BackColor = $Theme.Card
+$chkEntraDevices.BackColor = $Theme.Card; $chkEntraDevices.Margin = New-Object System.Windows.Forms.Padding(4,2,8,2)
 
 $chkEntraAuth = New-Object System.Windows.Forms.CheckBox
 $chkEntraAuth.Text = "Auth methods"; $chkEntraAuth.AutoSize = $true; $chkEntraAuth.Checked = $true
-$chkEntraAuth.Location = New-Object System.Drawing.Point(160,84); $chkEntraAuth.BackColor = $Theme.Card
+$chkEntraAuth.BackColor = $Theme.Card; $chkEntraAuth.Margin = New-Object System.Windows.Forms.Padding(4,2,8,2)
 
 $chkEntraFailSignIn = New-Object System.Windows.Forms.CheckBox
 $chkEntraFailSignIn.Text = "Last failed sign-in"; $chkEntraFailSignIn.AutoSize = $true
 $chkEntraFailSignIn.Checked = $true
-$chkEntraFailSignIn.Location = New-Object System.Drawing.Point(270,84); $chkEntraFailSignIn.BackColor = $Theme.Card
+$chkEntraFailSignIn.BackColor = $Theme.Card; $chkEntraFailSignIn.Margin = New-Object System.Windows.Forms.Padding(4,2,8,2)
+
+$flowEntraOpts.Controls.AddRange(@($chkEntraRoles,$chkEntraDevices,$chkEntraAuth,$chkEntraFailSignIn))
 
 $btnEntraEnrichNow = New-Object System.Windows.Forms.Button
 $btnEntraEnrichNow.Text = "Enrich Current Results"; $btnEntraEnrichNow.Width = 160; $btnEntraEnrichNow.Height = 26
-$btnEntraEnrichNow.Location = New-Object System.Drawing.Point(12,112)
+$btnEntraEnrichNow.Location = New-Object System.Drawing.Point(12,134)
 Set-SecondaryButtonStyle $btnEntraEnrichNow
 
 $lnkEntraAdvanced = New-Object System.Windows.Forms.LinkLabel
 $lnkEntraAdvanced.Text = "Advanced sign-in options"; $lnkEntraAdvanced.AutoSize = $true
-$lnkEntraAdvanced.Location = New-Object System.Drawing.Point(180,118); $lnkEntraAdvanced.BackColor = $Theme.Card
+$lnkEntraAdvanced.Location = New-Object System.Drawing.Point(180,140); $lnkEntraAdvanced.BackColor = $Theme.Card
 $lnkEntraAdvanced.LinkColor = $Theme.Accent
 
 $gbEntra.Controls.AddRange(@(
     $btnEntraConnect,$btnEntraDisconnect,$lblEntraStatus,$chkEntraEnrich,
-    $chkEntraRoles,$chkEntraDevices,$chkEntraAuth,$chkEntraFailSignIn,
-    $btnEntraEnrichNow,$lnkEntraAdvanced
+    $flowEntraOpts,$btnEntraEnrichNow,$lnkEntraAdvanced
 ))
+$gbEntra.Add_SizeChanged({
+    $flowEntraOpts.Width = [Math]::Max(100, $gbEntra.ClientSize.Width - 24)
+})
 
 # Hidden advanced settings (used by Advanced dialog / fallbacks)
 $script:EntraTenantPlaceholder = ""
@@ -1812,18 +1847,24 @@ function Populate-Grid {
     $Grid.SuspendLayout()
     $Grid.Columns.Clear()
     $Grid.Rows.Clear()
-    if (-not $Data -or $Data.Count -eq 0) { $Grid.ResumeLayout(); return }
 
     $wideAttrs   = @("DistinguishedName","CanonicalName","HomeDirectory","ScriptPath","ProfilePath","Description","DisplayName","Mail","EmailAddress","EntraAssignedRoles","EntraDevices","EntraAuthMethods","EntraLastSignInErrorLocation","EntraLastSignInErrorApp")
     $narrowAttrs = @("Enabled","PasswordNeverExpires","PasswordNotRequired","LockedOut","SmartcardLogonRequired","TrustedForDelegation","SID","ObjectGUID","objectClass","objectCategory","AdminCount","EntraLastSignInErrorCode","EntraLastSignInErrorIP")
 
     foreach ($col in $script:VisibleColumns) {
         $gc = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
-        $gc.Name = $col; $gc.HeaderText = $col; $gc.SortMode = "Automatic"; $gc.MinimumWidth = 50
+        $gc.Name = $col
+        $gc.HeaderText = Get-AttrDisplayLabel $col
+        $gc.SortMode = "Automatic"; $gc.MinimumWidth = 50
         if ($wideAttrs -contains $col -or $col -match "DN$|Path$|Directory$|Address$") { $gc.Width = 280 }
         elseif ($narrowAttrs -contains $col -or $col -match "^(Enabled|Locked|Password|Smart|Trusted|Admin)") { $gc.Width = 80 }
         else { $gc.Width = 160 }
         [void]$Grid.Columns.Add($gc)
+    }
+
+    if (-not $Data -or @($Data).Count -eq 0) {
+        $Grid.ResumeLayout()
+        return
     }
 
     foreach ($obj in $Data) {
@@ -3202,7 +3243,10 @@ function Update-ResultsWithProperties {
     $missing = @($adNeeded | Where-Object { -not $script:LoadedProperties.Contains($_) })
     $entraMissing = @($entraNeeded | Where-Object { -not $script:LoadedProperties.Contains($_) })
 
-    if ($missing.Count -eq 0 -and $entraMissing.Count -eq 0) { return }
+    if ($missing.Count -eq 0 -and $entraMissing.Count -eq 0) {
+        # Columns already loaded — caller still refreshes the grid
+        return
+    }
 
     if ($missing.Count -gt 0) {
         $fetchSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -3230,7 +3274,13 @@ function Update-ResultsWithProperties {
             default     { { param($dn,$p) Get-ADObject   -Identity $dn -Properties $p -ErrorAction Stop } }
         }
 
-        Start-Progress "Fetching $($missing.Count) attribute(s) for $($script:Results.Count) object(s)..."
+        $total = $script:Results.Count
+        Update-EnrichProgress -Current 0 -Total $total -Detail "loading columns..."
+        # Reuse continuous progress for column fetch
+        $sProgress.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+        $sProgress.Maximum = [Math]::Max(1, $total)
+        $sProgress.Visible = $true
+        $sLive.Visible = $true
         $Form.Refresh()
 
         $newResults = [System.Collections.Generic.List[object]]::new()
@@ -3259,8 +3309,11 @@ function Update-ResultsWithProperties {
                 $errors++
             }
             $fetched++
-            if ($fetched % 25 -eq 0) {
-                Update-Progress "Fetching attributes: $fetched / $($script:Results.Count)..."
+            if ($fetched % 10 -eq 0 -or $fetched -eq $total) {
+                $sProgress.Value = [Math]::Min($fetched, $total)
+                $sLive.Text = "Loading columns ($fetched / $total)..."
+                $StatusStrip.Refresh()
+                [System.Windows.Forms.Application]::DoEvents()
             }
         }
 
@@ -3268,7 +3321,9 @@ function Update-ResultsWithProperties {
         foreach ($p in $fetchAttrs) { if ($p) { [void]$script:LoadedProperties.Add($p) } }
         Stop-Progress
         if ($errors -gt 0) {
-            Set-Status "Columns updated ($errors object(s) failed to refresh)"
+            Set-Status "Columns updated ($errors object(s) failed to refresh)" $script:Results.Count
+        } else {
+            Set-Status "Columns updated — $($missing.Count) attribute(s) loaded" $script:Results.Count
         }
     }
 
@@ -3283,18 +3338,27 @@ function Update-ResultsWithProperties {
 }
 
 $btnColumns.Add_Click({
-    $allCols = @($ATTR[$script:CurrentObjType].Values)
+    $attrMap = $ATTR[$script:CurrentObjType]
+    $labels = @($attrMap.Keys)
 
     $colForm = New-Object System.Windows.Forms.Form
-    $colForm.Text = "Choose Columns"; $colForm.Size = New-Object System.Drawing.Size(320,440)
+    $colForm.Text = "Choose Columns"; $colForm.Size = New-Object System.Drawing.Size(360,480)
+    $colForm.MinimumSize = New-Object System.Drawing.Size(300,360)
     $colForm.StartPosition = "CenterParent"; $colForm.Font = $fntNormal
     $colForm.FormBorderStyle = "Sizable"; $colForm.MaximizeBox = $true; $colForm.BackColor = $Theme.Card
 
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Dock = "Top"; $hint.Height = 28; $hint.Padding = New-Object System.Windows.Forms.Padding(8,6,8,0)
+    $hint.Text = "Checked columns are fetched from AD and shown in Results."
+    $hint.ForeColor = $Theme.TextMuted
+
     $clb = New-Object System.Windows.Forms.CheckedListBox
     $clb.Dock = "Fill"; $clb.CheckOnClick = $true; $clb.BorderStyle = "None"
-    foreach ($c in $allCols) {
-        $idx = $clb.Items.Add($c)
-        if ($script:VisibleColumns -contains $c) { $clb.SetItemChecked($idx,$true) }
+    $clb.IntegralHeight = $false
+    foreach ($label in $labels) {
+        $ldap = [string]$attrMap[$label]
+        $idx = $clb.Items.Add($label)
+        if ($script:VisibleColumns -contains $ldap) { $clb.SetItemChecked($idx,$true) }
     }
 
     $pnlBtn = New-Object System.Windows.Forms.Panel
@@ -3311,13 +3375,21 @@ $btnColumns.Add_Click({
     Set-SecondaryButtonStyle $btnCancel
 
     $pnlBtn.Controls.AddRange(@($btnApply,$btnCancel))
-    $colForm.Controls.AddRange(@($clb,$pnlBtn))
+    $colForm.Controls.Add($clb)
+    $colForm.Controls.Add($pnlBtn)
+    $colForm.Controls.Add($hint)
     $colForm.AcceptButton = $btnApply; $colForm.CancelButton = $btnCancel
 
     if ($colForm.ShowDialog($Form) -eq "OK") {
         $script:VisibleColumns.Clear()
         for ($i = 0; $i -lt $clb.Items.Count; $i++) {
-            if ($clb.GetItemChecked($i)) { $script:VisibleColumns.Add($clb.Items[$i].ToString()) }
+            if (-not $clb.GetItemChecked($i)) { continue }
+            $label = [string]$clb.Items[$i]
+            $ldap = [string]$attrMap[$label]
+            if ($ldap) { $script:VisibleColumns.Add($ldap) }
+        }
+        if ($script:VisibleColumns.Count -eq 0) {
+            foreach ($col in $DEFAULT_COLS[$script:CurrentObjType]) { $script:VisibleColumns.Add($col) }
         }
         if ($script:Results.Count -gt 0) {
             try {
@@ -3327,6 +3399,9 @@ $btnColumns.Add_Click({
                     [System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
             }
             Apply-ResultsSearch
+        } else {
+            # No results yet — still rebuild empty grid headers so preview columns are ready
+            Populate-Grid @()
         }
     }
 })
@@ -3355,30 +3430,50 @@ $mSelectAll.Add_Click({ $Grid.SelectAll() })
 # ===========================================================================
 function Load-SchemaAttributes {
     $schemaDN = $null
-    try { $schemaDN = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext } catch { return }
+    try {
+        $schemaDN = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
+    } catch {
+        $sState.Text = "Schema load skipped (no AD RootDSE)"
+        return $false
+    }
 
     $sState.Text = "Loading schema: reading attributeSchema objects..."
     $Form.Refresh()
+    [System.Windows.Forms.Application]::DoEvents()
 
     $attrIndex = @{}  # cn / ldapDisplayName -> lDAPDisplayName
     try {
         Get-ADObject -SearchBase $schemaDN -LDAPFilter "(objectClass=attributeSchema)" `
             -Properties cn,lDAPDisplayName -ResultSetSize $null -ErrorAction Stop |
         ForEach-Object {
-            if ($_.lDAPDisplayName) {
-                $attrIndex[$_.lDAPDisplayName] = $_.lDAPDisplayName
-                if ($_.cn) { $attrIndex[$_.cn] = $_.lDAPDisplayName }
+            $ldap = Get-ObjectPropValue -Object $_ -Name 'lDAPDisplayName'
+            if ($ldap) {
+                $attrIndex[[string]$ldap] = [string]$ldap
+                $cn = Get-ObjectPropValue -Object $_ -Name 'cn'
+                if ($cn) { $attrIndex[[string]$cn] = [string]$ldap }
             }
         }
-    } catch { return }
+    } catch {
+        $sState.Text = "Schema load failed (attributeSchema)"
+        return $false
+    }
 
+    # Index classSchema by BOTH lDAPDisplayName and cn — subClassOf/aux often use cn
     $classIndex = @{}
     try {
         Get-ADObject -SearchBase $schemaDN -LDAPFilter "(objectClass=classSchema)" `
             -Properties cn,lDAPDisplayName,subClassOf,auxiliaryClass,systemAuxiliaryClass,mustContain,mayContain,systemMustContain,systemMayContain `
             -ResultSetSize $null -ErrorAction Stop |
-        ForEach-Object { $classIndex[$_.lDAPDisplayName] = $_ }
-    } catch { return }
+        ForEach-Object {
+            $ldap = Get-ObjectPropValue -Object $_ -Name 'lDAPDisplayName'
+            $cn = Get-ObjectPropValue -Object $_ -Name 'cn'
+            if ($ldap) { $classIndex[[string]$ldap] = $_ }
+            if ($cn)   { $classIndex[[string]$cn] = $_ }
+        }
+    } catch {
+        $sState.Text = "Schema load failed (classSchema)"
+        return $false
+    }
 
     function Get-AllAttrsForClass ([string]$className) {
         $collected = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -3386,32 +3481,44 @@ function Load-SchemaAttributes {
         $visited   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $toVisit.Enqueue($className)
         while ($toVisit.Count -gt 0) {
-            $cn = $toVisit.Dequeue()
-            if (-not $visited.Add($cn)) { continue }
-            $classDef = $classIndex[$cn]
+            $key = $toVisit.Dequeue()
+            if (-not $visited.Add($key)) { continue }
+            if (-not $classIndex.ContainsKey($key)) { continue }
+            $classDef = $classIndex[$key]
             if (-not $classDef) { continue }
-            $attrCNs  = @()
-            $attrCNs += @($classDef.mustContain); $attrCNs += @($classDef.mayContain)
-            $attrCNs += @($classDef.systemMustContain); $attrCNs += @($classDef.systemMayContain)
+
+            $attrCNs = @()
+            foreach ($propName in @('mustContain','mayContain','systemMustContain','systemMayContain')) {
+                $vals = Get-ObjectPropValue -Object $classDef -Name $propName
+                if ($null -ne $vals) { $attrCNs += @($vals) }
+            }
             foreach ($aCN in $attrCNs) {
                 if (-not $aCN) { continue }
-                $ldapName = if ($attrIndex.ContainsKey($aCN)) { $attrIndex[$aCN] } else { $aCN }
+                $ldapName = if ($attrIndex.ContainsKey([string]$aCN)) { $attrIndex[[string]$aCN] } else { [string]$aCN }
                 [void]$collected.Add($ldapName)
             }
-            if ($classDef.subClassOf -and $classDef.subClassOf -ne $cn) { $toVisit.Enqueue($classDef.subClassOf) }
-            foreach ($aux in @($classDef.auxiliaryClass) + @($classDef.systemAuxiliaryClass)) {
-                if ($aux) { $toVisit.Enqueue($aux) }
+
+            $parent = Get-ObjectPropValue -Object $classDef -Name 'subClassOf'
+            if ($parent -and [string]$parent -ne $key) { $toVisit.Enqueue([string]$parent) }
+
+            foreach ($auxProp in @('auxiliaryClass','systemAuxiliaryClass')) {
+                $auxVals = Get-ObjectPropValue -Object $classDef -Name $auxProp
+                foreach ($aux in @($auxVals)) {
+                    if ($aux) { $toVisit.Enqueue([string]$aux) }
+                }
             }
         }
         return $collected
     }
     function ConvertTo-Label ([string]$ldapName) {
         $s = [System.Text.RegularExpressions.Regex]::Replace($ldapName,'(?<=[a-z])(?=[A-Z0-9])',' ')
+        if (-not $s) { return $ldapName }
         return $s.Substring(0,1).ToUpper() + $s.Substring(1)
     }
     function Merge-AttrDict ([string]$objType, [string]$className) {
         $sState.Text = "Loading schema: merging $objType attributes..."
         $Form.Refresh()
+        [System.Windows.Forms.Application]::DoEvents()
 
         # Start from curated friendly attributes (preserve labels + computed props)
         $merged = [ordered]@{}
@@ -3439,11 +3546,27 @@ function Load-SchemaAttributes {
             $merged["OU / Distinguished Name"] = "DistinguishedName"
         }
         $ATTR[$objType] = $merged
+        return $merged.Count
     }
-    Merge-AttrDict "Users"     "user"
-    Merge-AttrDict "Computers" "computer"
-    Merge-AttrDict "Groups"    "group"
-    Merge-AttrDict "OUs"       "organizationalUnit"
+
+    $counts = @()
+    $counts += "Users=$(Merge-AttrDict 'Users' 'user')"
+    $counts += "Computers=$(Merge-AttrDict 'Computers' 'computer')"
+    $counts += "Groups=$(Merge-AttrDict 'Groups' 'group')"
+    $counts += "OUs=$(Merge-AttrDict 'OUs' 'organizationalUnit')"
+    $script:SchemaAttrSummary = ($counts -join ', ')
+    return $true
+}
+
+function Get-AttrDisplayLabel ([string]$LdapName) {
+    if (-not $LdapName) { return $LdapName }
+    $map = $ATTR[$script:CurrentObjType]
+    if ($map) {
+        foreach ($k in $map.Keys) {
+            if ([string]::Equals([string]$map[$k], $LdapName, 'OrdinalIgnoreCase')) { return [string]$k }
+        }
+    }
+    return $LdapName
 }
 
 # ===========================================================================
@@ -3462,22 +3585,36 @@ $Form.Add_Shown({
     Rebuild-FilterContainer
     $Form.Refresh()
 
-    # Defer AD schema merge + tenant hint so the window is interactive immediately
+    # Defer AD schema merge so the window is interactive immediately
     $script:StartupTimer = New-Object System.Windows.Forms.Timer
     $script:StartupTimer.Interval = 75
     $script:StartupTimer.Add_Tick({
         $script:StartupTimer.Stop()
         try { $script:StartupTimer.Dispose() } catch { }
         $script:StartupTimer = $null
+        $loaded = $false
         try {
-            Load-SchemaAttributes
-        } catch { }
-        # Do NOT default Entra tenant from Get-ADDomain DNSRoot — on-prem AD DNS
-        # (e.g. omi.com) is often not a valid Entra tenant and causes AADSTS90002.
+            $loaded = [bool](Load-SchemaAttributes)
+        } catch {
+            $sState.Text = "Schema load error"
+            $loaded = $false
+        }
+        if ($loaded) {
+            # Rebuild filter attribute dropdowns with the full schema list
+            try {
+                Sync-FilterModel
+                Rebuild-FilterContainer
+                Update-FilterPreview
+            } catch { }
+            $sState.Text = "Ready — schema loaded ($script:SchemaAttrSummary)"
+        } elseif ($sState.Text -eq "Ready" -or [string]::IsNullOrWhiteSpace($sState.Text)) {
+            $sState.Text = "Ready (curated attributes only)"
+        }
         # Only attach if Graph/Az cmds are already loaded in this process (no Import-Module)
         try { [void](Attach-EntraExistingSession) } catch { }
         Update-EntraStatusLabel
-        $sState.Text = "Ready"
+        $StatusStrip.Refresh()
+        [System.Windows.Forms.Application]::DoEvents()
     })
     $script:StartupTimer.Start()
 })
