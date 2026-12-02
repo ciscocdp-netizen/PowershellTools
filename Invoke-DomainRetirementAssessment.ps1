@@ -38,6 +38,8 @@
     - User/computer property lists retry without schema-optional attributes
       (legacy LAPS, Windows LAPS, hybrid join) so a missing attribute no longer
       blanks the whole inventory.
+    - HTML table sort uses data-sort keys so LastLogonDisplay is ordered as
+      dates (Never/empty last). parseFloat was treating 2026-12-01 as 2026.
 
     Categories
     ----------
@@ -130,7 +132,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.1.1'
+$script:AssessmentVersion = '3.1.2'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -186,6 +188,28 @@ function Format-DisplayValue {
         catch { }
     }
     return $s
+}
+
+function Get-HtmlSortValue {
+    param($Value, [string]$Text)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [DateTime]) {
+        if ($Value.Year -lt 1980) { return '' }
+        return $Value.ToString('yyyy-MM-ddTHH:mm:ss')
+    }
+    if ($Value -is [bool]) { return $(if ($Value) { '1' } else { '0' }) }
+    if ($Value -is [byte] -or $Value -is [int16] -or $Value -is [uint16] -or
+        $Value -is [int] -or $Value -is [uint32] -or $Value -is [long] -or $Value -is [uint64] -or
+        $Value -is [double] -or $Value -is [decimal] -or $Value -is [float] -or $Value -is [single]) {
+        return ([double]$Value).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $t = if ($null -eq $Text) { '' } else { $Text.Trim() }
+    if ([string]::IsNullOrWhiteSpace($t) -or $t -eq 'Never' -or $t -eq 'N/A') { return '' }
+    if ($t -match '^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$') {
+        return ($t -replace ' ', 'T')
+    }
+    if ($t -match '^[+-]?\d+(\.\d+)?$') { return $t }
+    return $t
 }
 
 function Get-PropText {
@@ -729,7 +753,8 @@ function ConvertTo-HtmlTable {
             $val = Get-Safe $row $prop
             $text = Format-DisplayValue $val
             $encoded = ConvertTo-HtmlEncoded $text
-            [void]$sb.Append("<td title='$encoded'>$encoded</td>")
+            $sortEnc = ConvertTo-HtmlEncoded (Get-HtmlSortValue $val $text)
+            [void]$sb.Append("<td title='$encoded' data-sort='$sortEnc'>$encoded</td>")
         }
         [void]$sb.Append('</tr>')
     }
@@ -914,7 +939,7 @@ $AssessmentDate = Get-Date -Format 'dddd, MMMM dd, yyyy  HH:mm:ss'
 
 Write-Host ''
 Write-Host '╔══════════════════════════════════════════════════════════╗' -ForegroundColor Cyan
-Write-Host '║  Legacy Domain Retirement Assessment  v3.1.1              ║' -ForegroundColor Cyan
+Write-Host '║  Legacy Domain Retirement Assessment  v3.1.2              ║' -ForegroundColor Cyan
 Write-Host '╚══════════════════════════════════════════════════════════╝' -ForegroundColor Cyan
 Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
@@ -3505,35 +3530,88 @@ function showSection(id) {
 document.querySelectorAll(".nav-link").forEach(function(l){
   l.addEventListener("click", function(e){ e.preventDefault(); showSection(l.getAttribute("data-section")); });
 });
+function parseQueryDate(q) {
+  q = (q || "").trim();
+  if (/^\d{4}(-\d{2}(-\d{2})?)?$/.test(q)) return q;
+  var mdy = q.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/);
+  if (mdy) {
+    var y = mdy[3].length === 2 ? ("20" + mdy[3]) : mdy[3];
+    return y + "-" + ("0" + mdy[1]).slice(-2) + "-" + ("0" + mdy[2]).slice(-2);
+  }
+  return "";
+}
+function cellSortKey(cell) {
+  var text = ((cell && cell.textContent) || "").trim();
+  var attr = cell ? cell.getAttribute("data-sort") : null;
+  var raw = (attr !== null && attr !== "") ? attr : text;
+  if (!raw || /^(never|n\/a)$/i.test(text) || /^(never|n\/a)$/i.test(raw)) {
+    return { kind: "empty", n: NaN, s: "" };
+  }
+  var iso = String(raw).match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?))?/);
+  if (iso && (attr !== null && attr !== "" || iso[0].length === String(raw).length)) {
+    var time = iso[2] || "00:00:00";
+    if (time.length === 5) time += ":00";
+    var parsed = Date.parse(iso[1] + "T" + time);
+    if (!isNaN(parsed)) return { kind: "date", n: parsed, s: raw };
+  }
+  var numSrc = String(raw).replace(/,/g, "");
+  if (/^[+-]?\d+(\.\d+)?$/.test(numSrc)) {
+    var n = parseFloat(numSrc);
+    if (!isNaN(n)) return { kind: "num", n: n, s: raw };
+  }
+  return { kind: "str", n: NaN, s: String(raw).toLowerCase() };
+}
 function sortTable(tableId, th) {
   var table = document.getElementById(tableId);
   if (!table) return;
   var ths = Array.prototype.slice.call(th.parentElement.cells);
   var col = ths.indexOf(th);
   var asc = th.getAttribute("data-asc") !== "true";
+  ths.forEach(function(t){
+    if (t !== th) t.removeAttribute("data-asc");
+    var s = t.querySelector(".sort-arrow");
+    if (s) s.textContent = "\u21D5";
+  });
   th.setAttribute("data-asc", asc ? "true" : "false");
-  ths.forEach(function(t){ var s = t.querySelector(".sort-arrow"); if (s) s.textContent = "\u21D5"; });
   var sa = th.querySelector(".sort-arrow");
   if (sa) sa.textContent = asc ? "\u2191" : "\u2193";
   var rows = Array.prototype.slice.call(table.tBodies[0].rows);
   rows.sort(function(a, b){
-    var va = (a.cells[col] && a.cells[col].textContent || "").trim();
-    var vb = (b.cells[col] && b.cells[col].textContent || "").trim();
-    var na = parseFloat(va), nb = parseFloat(vb);
-    if (!isNaN(na) && !isNaN(nb) && va !== "" && vb !== "") return asc ? na - nb : nb - na;
-    if (va < vb) return asc ? -1 : 1;
-    if (va > vb) return asc ? 1 : -1;
+    var ka = cellSortKey(a.cells[col]);
+    var kb = cellSortKey(b.cells[col]);
+    if (ka.kind === "empty" && kb.kind === "empty") return 0;
+    if (ka.kind === "empty") return 1;
+    if (kb.kind === "empty") return -1;
+    if ((ka.kind === "date" || ka.kind === "num") && ka.kind === kb.kind) {
+      var d = ka.n - kb.n;
+      if (d === 0) return 0;
+      return asc ? d : -d;
+    }
+    if (ka.s < kb.s) return asc ? -1 : 1;
+    if (ka.s > kb.s) return asc ? 1 : -1;
     return 0;
   });
   rows.forEach(function(r){ table.tBodies[0].appendChild(r); });
 }
+function cellMatchesFilter(cell, q, iso) {
+  var text = ((cell && cell.textContent) || "").toLowerCase();
+  if (text.indexOf(q) !== -1) return true;
+  var sort = ((cell && cell.getAttribute("data-sort")) || "").toLowerCase();
+  if (sort && sort.indexOf(q) !== -1) return true;
+  if (iso) {
+    if (text.indexOf(iso) !== -1) return true;
+    if (sort.indexOf(iso) !== -1) return true;
+  }
+  return false;
+}
 function filterTable(tableId, query) {
   var table = document.getElementById(tableId);
   if (!table) return;
-  var q = (query || "").toLowerCase();
+  var q = (query || "").toLowerCase().trim();
+  var iso = parseQueryDate(q).toLowerCase();
   var visible = 0;
   Array.prototype.slice.call(table.tBodies[0].rows).forEach(function(r){
-    var match = Array.prototype.slice.call(r.cells).some(function(c){ return c.textContent.toLowerCase().indexOf(q) !== -1; });
+    var match = !q || Array.prototype.slice.call(r.cells).some(function(c){ return cellMatchesFilter(c, q, iso); });
     r.style.display = match ? "" : "none";
     if (match) visible++;
   });
