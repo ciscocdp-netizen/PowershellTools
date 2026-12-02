@@ -40,6 +40,8 @@
       blanks the whole inventory.
     - HTML table sort uses data-sort keys so LastLogonDisplay is ordered as
       dates (Never/empty last). parseFloat was treating 2026-12-01 as 2026.
+    - Computer inventory does not request IPv4Address. That property is not in
+      LDAP; Get-ADComputer DNS-resolves every host and hangs on stale names.
 
     Categories
     ----------
@@ -132,7 +134,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.1.2'
+$script:AssessmentVersion = '3.1.3'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -612,6 +614,26 @@ function Invoke-AdCmd {
     }
 }
 
+function Write-AdCount {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline)]$InputObject,
+        [string]$Noun = 'objects',
+        [int]$Every = 250
+    )
+    begin { $n = 0 }
+    process {
+        $n++
+        if ($Every -gt 0 -and ($n % $Every) -eq 0) {
+            Write-Host "      ... $n $Noun" -ForegroundColor DarkGray
+        }
+        $InputObject
+    }
+    end {
+        Write-Host "      ... $n $Noun total" -ForegroundColor DarkGray
+    }
+}
+
 function Get-InvalidAdPropertyName {
     param($Err)
     $ex = $null
@@ -939,7 +961,7 @@ $AssessmentDate = Get-Date -Format 'dddd, MMMM dd, yyyy  HH:mm:ss'
 
 Write-Host ''
 Write-Host '╔══════════════════════════════════════════════════════════╗' -ForegroundColor Cyan
-Write-Host '║  Legacy Domain Retirement Assessment  v3.1.2              ║' -ForegroundColor Cyan
+Write-Host '║  Legacy Domain Retirement Assessment  v3.1.3              ║' -ForegroundColor Cyan
 Write-Host '╚══════════════════════════════════════════════════════════╝' -ForegroundColor Cyan
 Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
@@ -1161,7 +1183,7 @@ $UserProps = @(
 )
 $ComputerProps = @(
     'Enabled','LastLogonDate','lastLogonTimestamp','OperatingSystem','OperatingSystemVersion',
-    'IPv4Address','WhenCreated','WhenChanged','Description','ServicePrincipalNames',
+    'WhenCreated','WhenChanged','Description','ServicePrincipalNames',
     'DNSHostName','Location','PasswordLastSet','MemberOf','primaryGroupID','UserAccountControl',
     'SIDHistory','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo',
     'msDS-ExternalDirectoryObjectId','ms-Mcs-AdmPwdExpirationTime','msLAPS-PasswordExpirationTime'
@@ -1303,13 +1325,17 @@ else {
 
     Write-Host '[5/24] Users...' -ForegroundColor White
     $AllUsers = @(Invoke-AdQueryWithPropertyFallback '5/24 Users' 'Get-ADUser' {
-        param($p, $props) Get-ADUser -Filter * -Properties $props @p -ErrorAction Stop
+        param($p, $props)
+        Get-ADUser -Filter * -Properties $props -ResultPageSize 500 @p -ErrorAction Stop | Write-AdCount -Noun 'users'
     } $UserProps)
 
     Write-Host '[6/24] Computers...' -ForegroundColor White
+    Write-Host '      LDAP only. IPv4Address is skipped (it DNS-resolves every host and stalls on stale names).' -ForegroundColor DarkGray
     $AllComputers = @(Invoke-AdQueryWithPropertyFallback '6/24 Computers' 'Get-ADComputer' {
-        param($p, $props) Get-ADComputer -Filter * -Properties $props @p -ErrorAction Stop
+        param($p, $props)
+        Get-ADComputer -Filter * -Properties $props -ResultPageSize 500 @p -ErrorAction Stop | Write-AdCount -Noun 'computers'
     } $ComputerProps)
+    Write-QueryNote 'Computers' 'IPv4Address was not requested. Get-ADComputer resolves that property via DNS for every computer; stale workstations commonly hang this step for hours.'
 
     if ($AccurateLastLogon -and $DCs.Count -gt 0) {
         Write-Host '      Querying lastLogon on every DC (AccurateLastLogon)...' -ForegroundColor DarkGray
@@ -3798,7 +3824,7 @@ $Css
 
 <section id="computers" class="section">
   <div class="page-title">Computer Accounts</div>
-  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet (machine passwords rotate ~30 days on healthy PCs).</div>
+  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet (machine passwords rotate ~30 days on healthy PCs). IPv4 is not queried here; Get-ADComputer would DNS-resolve every host and stall on stale names.</div>
   <div class="tab-bar">
     <button class="tab-btn active" onclick="showTab(this,'tabAllComps')">All ($($ComputerRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabActiveComps')">Active ($($ActiveComputers.Count))</button>
@@ -3956,6 +3982,7 @@ $Css
       <div class="guidance-item"><div class="guidance-label">OU Directory object not found</div><div class="guidance-body">Get-ADOrganizationalUnit -Properties LinkedGroupPolicyObjects resolves each GPO GUID and aborts the whole OU list if one GPO was deleted. This build reads OUs via LDAP and counts gpLink instead.</div></div>
       <div class="guidance-item"><div class="guidance-label">Wrong domain in a forest</div><div class="guidance-body">Pass <code>-DomainName child.contoso.com</code>, or run with no domain argument to pick from a numbered list. <code>-ListDomains</code> prints every forest domain and exits.</div></div>
       <div class="guidance-item"><div class="guidance-label">Invalid computer/user properties</div><div class="guidance-body">Attributes such as <code>ms-Mcs-AdmPwdExpirationTime</code> (legacy LAPS) are not in every forest. The user and computer queries now drop unknown attributes and continue instead of returning an empty inventory.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Stuck on [6/24] Computers</div><div class="guidance-body"><code>IPv4Address</code> is not stored in AD. Requesting it makes Get-ADComputer DNS-lookup every computer; stale names time out for seconds each. This build reads computers over LDAP only and prints a count as pages arrive.</div></div>
     </div>
   </div>
 </section>
