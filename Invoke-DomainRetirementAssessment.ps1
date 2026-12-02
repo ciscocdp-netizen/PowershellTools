@@ -35,6 +35,9 @@
       -ListDomains. Queries are pinned to a DC in that domain.
     - File servers are detected from CIFS SPNs, UNC home/profile/script paths,
       DFS namespace hosts, published printers, and name/OU hints.
+    - User/computer property lists retry without schema-optional attributes
+      (legacy LAPS, Windows LAPS, hybrid join) so a missing attribute no longer
+      blanks the whole inventory.
 
     Categories
     ----------
@@ -127,7 +130,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.1.0'
+$script:AssessmentVersion = '3.1.1'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -585,6 +588,88 @@ function Invoke-AdCmd {
     }
 }
 
+function Get-InvalidAdPropertyName {
+    param($Err)
+    $ex = $null
+    if ($Err -is [System.Management.Automation.ErrorRecord]) { $ex = $Err.Exception }
+    else { $ex = $Err }
+    while ($null -ne $ex) {
+        $param = $null
+        try { $param = $ex.ParamName } catch { $param = $null }
+        if (-not [string]::IsNullOrWhiteSpace([string]$param)) { return ([string]$param).Trim() }
+        $msg = [string]$ex.Message
+        if ($msg -match '(?im)Parameter name:\s*(\S+)') { return $Matches[1].Trim() }
+        try { $ex = $ex.InnerException } catch { break }
+        if ($null -eq $ex) { break }
+    }
+    return $null
+}
+
+function Invoke-AdQueryWithPropertyFallback {
+    param(
+        [string]$Step,
+        [string]$Category,
+        [scriptblock]$Query,
+        [string[]]$Properties
+    )
+    $remaining = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $Properties) {
+        if (-not [string]::IsNullOrWhiteSpace($item)) { [void]$remaining.Add($item) }
+    }
+    $optional = @(
+        'ms-Mcs-AdmPwdExpirationTime',
+        'ms-Mcs-AdmPwd',
+        'msLAPS-PasswordExpirationTime',
+        'msLAPS-Password',
+        'msLAPS-EncryptedPassword',
+        'msDS-ExternalDirectoryObjectId',
+        'msDS-AllowedToDelegateTo'
+    )
+    $guard = 0
+    $lastErr = $null
+    while ($guard -lt 12) {
+        $guard++
+        try {
+            $p = $script:AdServerParam
+            return @( & $Query $p $remaining.ToArray() )
+        }
+        catch {
+            $lastErr = $_
+            $invalid = Get-InvalidAdPropertyName $_
+            $removed = $false
+            if ($invalid) {
+                for ($i = $remaining.Count - 1; $i -ge 0; $i--) {
+                    if ($remaining[$i] -ieq $invalid) {
+                        [void]$remaining.RemoveAt($i)
+                        $removed = $true
+                    }
+                }
+            }
+            if (-not $removed) {
+                foreach ($opt in $optional) {
+                    for ($i = $remaining.Count - 1; $i -ge 0; $i--) {
+                        if ($remaining[$i] -ieq $opt) {
+                            $invalid = $opt
+                            [void]$remaining.RemoveAt($i)
+                            $removed = $true
+                        }
+                    }
+                    if ($removed) { break }
+                }
+            }
+            if (-not $removed) {
+                Write-ErrorEntry -Step $Step -Category $Category -Err $_
+                return @()
+            }
+            Write-QueryNote $Category "Attribute '$invalid' is not in this forest schema and was skipped so the $Category inventory can continue."
+        }
+    }
+    if ($null -ne $lastErr) {
+        Write-ErrorEntry -Step $Step -Category $Category -Err $lastErr
+    }
+    return @()
+}
+
 function New-EmptyTableNote {
     param([string]$Category)
     $errs = @($script:ErrorLog | Where-Object { $_.Category -like "*$Category*" -or $_.Step -like "*$Category*" })
@@ -829,7 +914,7 @@ $AssessmentDate = Get-Date -Format 'dddd, MMMM dd, yyyy  HH:mm:ss'
 
 Write-Host ''
 Write-Host '╔══════════════════════════════════════════════════════════╗' -ForegroundColor Cyan
-Write-Host '║  Legacy Domain Retirement Assessment  v3.1               ║' -ForegroundColor Cyan
+Write-Host '║  Legacy Domain Retirement Assessment  v3.1.1              ║' -ForegroundColor Cyan
 Write-Host '╚══════════════════════════════════════════════════════════╝' -ForegroundColor Cyan
 Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
@@ -1054,7 +1139,7 @@ $ComputerProps = @(
     'IPv4Address','WhenCreated','WhenChanged','Description','ServicePrincipalNames',
     'DNSHostName','Location','PasswordLastSet','MemberOf','primaryGroupID','UserAccountControl',
     'SIDHistory','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo',
-    'msDS-ExternalDirectoryObjectId','ms-Mcs-AdmPwdExpirationTime'
+    'msDS-ExternalDirectoryObjectId','ms-Mcs-AdmPwdExpirationTime','msLAPS-PasswordExpirationTime'
 )
 
 if ($DemoMode) {
@@ -1192,10 +1277,14 @@ else {
     $SiteLinks = @(Invoke-AdCmd '4/24 SiteLinks' 'Get-ADReplicationSiteLink' { param($p) Get-ADReplicationSiteLink -Filter * @p -ErrorAction Stop })
 
     Write-Host '[5/24] Users...' -ForegroundColor White
-    $AllUsers = @(Invoke-AdCmd '5/24 Users' 'Get-ADUser' { param($p) Get-ADUser -Filter * -Properties $UserProps @p -ErrorAction Stop })
+    $AllUsers = @(Invoke-AdQueryWithPropertyFallback '5/24 Users' 'Get-ADUser' {
+        param($p, $props) Get-ADUser -Filter * -Properties $props @p -ErrorAction Stop
+    } $UserProps)
 
     Write-Host '[6/24] Computers...' -ForegroundColor White
-    $AllComputers = @(Invoke-AdCmd '6/24 Computers' 'Get-ADComputer' { param($p) Get-ADComputer -Filter * -Properties $ComputerProps @p -ErrorAction Stop })
+    $AllComputers = @(Invoke-AdQueryWithPropertyFallback '6/24 Computers' 'Get-ADComputer' {
+        param($p, $props) Get-ADComputer -Filter * -Properties $props @p -ErrorAction Stop
+    } $ComputerProps)
 
     if ($AccurateLastLogon -and $DCs.Count -gt 0) {
         Write-Host '      Querying lastLogon on every DC (AccurateLastLogon)...' -ForegroundColor DarkGray
@@ -1762,7 +1851,16 @@ else {
             $p = $script:AdServerParam
             $LapsCount = @(Get-ADComputer -LDAPFilter '(ms-Mcs-AdmPwd=*)' @p -ErrorAction Stop).Count
         }
-        catch { }
+        catch {
+            Write-QueryNote 'LAPS' 'Legacy LAPS (ms-Mcs-AdmPwd) is not in this forest schema or the query failed.'
+        }
+        if ($LapsCount -eq 0) {
+            try {
+                $p = $script:AdServerParam
+                $LapsCount = @(Get-ADComputer -LDAPFilter '(msLAPS-PasswordExpirationTime=*)' @p -ErrorAction Stop).Count
+            }
+            catch { }
+        }
         try {
             $HybridJoinCount = @($AllComputers | Where-Object { Get-Safe $_ 'msDS-ExternalDirectoryObjectId' }).Count
         }
@@ -1981,7 +2079,7 @@ $ComputerRows = @($AllComputers | ForEach-Object {
         MemberOf          = $memberOf
         PrimaryGroupID    = Get-Safe $_ 'primaryGroupID'
         HybridJoin        = [bool](Get-Safe $_ 'msDS-ExternalDirectoryObjectId')
-        HasLaps           = $null -ne (Get-Safe $_ 'ms-Mcs-AdmPwdExpirationTime')
+        HasLaps           = ($null -ne (Get-Safe $_ 'ms-Mcs-AdmPwdExpirationTime')) -or ($null -ne (Get-Safe $_ 'msLAPS-PasswordExpirationTime'))
         UacFlags          = Get-UacFlagNames $uac
         WhenCreated       = ConvertFrom-AdDate (Get-Safe $_ 'WhenCreated')
         DistinguishedName = Get-Safe $_ 'DistinguishedName'
@@ -2801,7 +2899,7 @@ if ($BitLockerCount -gt 0) {
     Add-Blocker 'BitLocker Recovery Passwords' 'Medium' $BitLockerCount "$BitLockerCount msFVE-RecoveryInformation object(s) stored under computer accounts." 'Export recovery passwords (Get-ADObject msFVE-RecoveryInformation or MBAM/Intune). Once the domain is gone those passwords are gone with it.'
 }
 if ($LapsCount -gt 0) {
-    Add-Blocker 'LAPS Passwords' 'Medium' $LapsCount "$LapsCount computer(s) have ms-Mcs-AdmPwd populated." 'Rotate local admin passwords into Windows LAPS in the target domain / Intune before this directory is destroyed.'
+    Add-Blocker 'LAPS Passwords' 'Medium' $LapsCount "$LapsCount computer(s) have legacy LAPS (ms-Mcs-AdmPwd) or Windows LAPS expiration populated." 'Rotate local admin passwords into Windows LAPS in the target domain / Intune before this directory is destroyed.'
 }
 if ($SccmContainers.Count -gt 0) {
     Add-Blocker 'ConfigMgr / SCCM' 'Medium' $SccmContainers.Count 'System Management container is present — ConfigMgr (or a similar product) published management points in this domain.' 'Reassign clients, remove the System Management container only after site decommission per ConfigMgr docs.'
@@ -3779,6 +3877,7 @@ $Css
       <div class="guidance-item"><div class="guidance-label">Group counts stuck at 0</div><div class="guidance-body">The member attribute omits primary-group members and truncates at 1500. Counts now come from memberOf + primaryGroupID.</div></div>
       <div class="guidance-item"><div class="guidance-label">OU Directory object not found</div><div class="guidance-body">Get-ADOrganizationalUnit -Properties LinkedGroupPolicyObjects resolves each GPO GUID and aborts the whole OU list if one GPO was deleted. This build reads OUs via LDAP and counts gpLink instead.</div></div>
       <div class="guidance-item"><div class="guidance-label">Wrong domain in a forest</div><div class="guidance-body">Pass <code>-DomainName child.contoso.com</code>, or run with no domain argument to pick from a numbered list. <code>-ListDomains</code> prints every forest domain and exits.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Invalid computer/user properties</div><div class="guidance-body">Attributes such as <code>ms-Mcs-AdmPwdExpirationTime</code> (legacy LAPS) are not in every forest. The user and computer queries now drop unknown attributes and continue instead of returning an empty inventory.</div></div>
     </div>
   </div>
 </section>
