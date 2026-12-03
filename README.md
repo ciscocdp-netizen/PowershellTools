@@ -7,6 +7,7 @@ Collection of Windows administration scripts.
 **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** combines AD computer reporting (UAC / last logon / password metadata, formatted Excel) with live ping, hardware, and installed-software inventory.
 
 - Import a CSV of computer objects (full `Computers.csv` headers or a simple `Name` column)
+- Choose the domain to query and which CSV column to key on (Name, DNSHostName, DN, ...)
 - Or query Active Directory / pass computer names
 - Output: Excel workbook from `ADComputerReportTemplateUAC.xlsx` plus CSV copies
 

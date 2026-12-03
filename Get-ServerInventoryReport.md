@@ -22,6 +22,23 @@ The formatted template `ADComputerReportTemplateUAC.xlsx` is used for the Comput
 - **ImportExcel** module for the workbook (`Install-Module ImportExcel`). CSV files are still written if Excel export fails.
 - WinRM and/or Remote Registry + WMI to reach servers for live inventory
 
+## Domain and CSV key field
+
+Unless you pass them on the command line, the script **asks**:
+
+1. **Which domain** to run against (lists forest domains, or you can type another DNS name). AD lookups and DC discovery use that domain.
+2. **Which CSV column to key on** when you import a file (lists every header, with sample values). That column is the identity for AD matching, ping, and WinRM. Rows with a blank key are skipped.
+
+```powershell
+# Prompts for domain and CSV key column
+.\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv
+
+# No prompts for those two
+.\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain mcgnt.org -CsvKeyField DNSHostName
+```
+
+Typical key columns: `Name`, `DNSHostName`, `SamAccountName`, `DistinguishedName`.
+
 ## CSV import
 
 Pass any CSV of computer objects with `-ComputerCsv`. Headers from the full `Computers.csv` export are recognised:
@@ -35,14 +52,17 @@ A small example file is in `samples/Computers.sample.csv`.
 ## Examples
 
 ```powershell
-# Guided prompts: CSV or AD, then DC / filters / live inventory
+# Guided prompts: source, domain, CSV key field, filters, live inventory
 .\Get-ServerInventoryReport.ps1
 
-# Import your Computers.csv, enrich from AD, ping, hardware + software
+# Import your Computers.csv; still asks which domain and which CSV column to key on
 .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv
 
+# Fully specified: mcgnt.org, identity = DNSHostName
+.\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain mcgnt.org -CsvKeyField DNSHostName
+
 # Only enabled servers from that CSV (recommended on a mixed workstation export)
-.\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -ServersOnly -EnabledOnly
+.\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -ServersOnly -EnabledOnly -Domain mcgnt.org -CsvKeyField Name
 
 # Fast Excel report: keep CSV + live AD attributes, skip ping/WinRM and replication metadata
 .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -SkipReplicationMetadata -SkipLiveInventory

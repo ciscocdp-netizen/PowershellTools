@@ -35,10 +35,17 @@
     One or more computer names, DNS names, or distinguished names.
 
 .PARAMETER Domain
-    DNS domain to query. Defaults to $env:USERDNSDOMAIN.
+    DNS domain to query (for example mcgnt.org or mclaren.org). If omitted, the
+    script lists forest domains and asks which one to use.
 
 .PARAMETER Server
-    Domain controller to use for AD reads.
+    Domain controller to use for AD reads. If omitted, a DC in the chosen domain
+    is discovered and you are asked to confirm or override it.
+
+.PARAMETER CsvKeyField
+    CSV column to key on for identity (AD lookup and live inventory), for example
+    Name, DNSHostName, SamAccountName, or DistinguishedName. If omitted while
+    importing a CSV, the script lists the file's columns and asks which to use.
 
 .PARAMETER SearchBase
     OU distinguished name. Blank = entire domain.
@@ -94,11 +101,15 @@
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv
-    Import the sample (or any) CSV, enrich from AD, ping, inventory, Excel.
+    Import the CSV, then prompt for domain and which CSV column to key on.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain mcgnt.org -CsvKeyField DNSHostName
+    Non-interactive: run against mcgnt.org using the DNSHostName column as identity.
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -ServersOnly -EnabledOnly
-    Report only enabled servers from the CSV.
+    Report only enabled servers from the CSV (still prompts for domain and key field unless those are passed).
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -SkipReplicationMetadata -SkipLiveInventory
@@ -125,9 +136,11 @@ param(
 
     [string[]]$ComputerName,
 
-    [string]$Domain = $env:USERDNSDOMAIN,
+    [string]$Domain,
 
     [string]$Server,
+
+    [string]$CsvKeyField,
 
     [string]$SearchBase,
 
@@ -385,6 +398,9 @@ function New-ComputerRecord {
         AppCount                      = $null
         InventoryError                = ''
         Target                        = ''
+        CsvKeyField                   = ''
+        CsvKeyValue                   = ''
+        CsvKeyKind                    = 'Name'
     }
 }
 
@@ -525,28 +541,72 @@ function Import-ComputerCsvFile {
             Add-Member -InputObject $rec -NotePropertyName $h -NotePropertyValue (Get-PropValue $row $h) -Force
         }
 
-        if (-not [string]::IsNullOrWhiteSpace($rec.Name) -or -not [string]::IsNullOrWhiteSpace($rec.DNSHostName) -or -not [string]::IsNullOrWhiteSpace($rec.DistinguishedName)) {
-            $list.Add($rec)
+        Add-Member -InputObject $rec -NotePropertyName '_CsvRow' -NotePropertyValue $row -Force
+        $list.Add($rec)
+    }
+
+    $headers = @()
+    if ($rows.Count -gt 0) {
+        $headers = @($rows[0].PSObject.Properties.Name)
+    } else {
+        $line = Get-Content -LiteralPath $Path -TotalCount 1 -ErrorAction SilentlyContinue
+        if ($line) {
+            $headers = @($line -split ',' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
         }
     }
 
-    return @{ Records = $list; ExtraHeaders = @($extraHeaders) }
+    return @{ Records = $list; ExtraHeaders = @($extraHeaders); Headers = $headers }
+}
+
+function Test-LooksLikeDn {
+    param($Value)
+    return ([string]$Value -match '^\s*(CN|OU|DC)=')
+}
+
+function Get-CsvKeyFieldKind {
+    param([string]$Header)
+    if ([string]::IsNullOrWhiteSpace($Header)) { return 'Name' }
+    $h = $Header.ToLowerInvariant()
+    switch -Regex ($h) {
+        '^(distinguishedname|dn)$' { return 'DN' }
+        '^(dnshostname|dnshost|fqdn|hostname)$' { return 'DNS' }
+        '^(samaccountname|sam)$' { return 'SAM' }
+        '^(ipv4address|ipaddress|ip)$' { return 'IP' }
+        default { return 'Name' }
+    }
+}
+
+function Get-RecordCsvValue {
+    param($Record, [string]$Header)
+    if ($null -eq $Record -or [string]::IsNullOrWhiteSpace($Header)) { return $null }
+    $row = $null
+    try { $row = $Record._CsvRow } catch { $row = $null }
+    $v = Get-PropValue $row $Header
+    if ($null -eq $v) { $v = Get-PropValue $Record $Header }
+    return $v
 }
 
 function Set-RecordTarget {
-    param($Record)
+    param($Record, [string]$KeyKind)
     $dns = [string]$Record.DNSHostName
     $ip  = [string]$Record.IPv4Address
     $nm  = [string]$Record.Name
-    if (-not [string]::IsNullOrWhiteSpace($dns)) {
-        $Record.Target = $dns.Trim()
-    } elseif (-not [string]::IsNullOrWhiteSpace($ip)) {
-        $Record.Target = $ip.Trim()
-    } elseif (-not [string]::IsNullOrWhiteSpace($nm)) {
-        $Record.Target = $nm.Trim()
-    } else {
-        $Record.Target = ''
+    $key = [string](Get-PropValue $Record 'CsvKeyValue')
+
+    $candidates = New-Object System.Collections.ArrayList
+    if (-not [string]::IsNullOrWhiteSpace($dns)) { [void]$candidates.Add($dns.Trim()) }
+    if (-not [string]::IsNullOrWhiteSpace($key) -and $KeyKind -ne 'DN' -and -not (Test-LooksLikeDn $key)) {
+        [void]$candidates.Add($key.Trim())
     }
+    if (-not [string]::IsNullOrWhiteSpace($ip)) { [void]$candidates.Add($ip.Trim()) }
+    if (-not [string]::IsNullOrWhiteSpace($nm) -and -not (Test-LooksLikeDn $nm)) { [void]$candidates.Add($nm.Trim()) }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $target = ''
+    foreach ($c in $candidates) {
+        if ($seen.Add($c)) { $target = $c; break }
+    }
+    $Record.Target = $target
 }
 
 function Get-AdComputerProperties {
@@ -732,6 +792,209 @@ function Confirm-Yes {
     $a = Read-Host "$Prompt [$hint]"
     if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
     return [bool]($a -match '^(?i:y(es)?)$')
+}
+
+function Get-ForestDomainNames {
+    $list = New-Object System.Collections.Generic.List[string]
+    $add = {
+        param($n)
+        if ([string]::IsNullOrWhiteSpace([string]$n)) { return }
+        foreach ($existing in $list) {
+            if ($existing -ieq $n) { return }
+        }
+        $list.Add([string]$n)
+    }
+
+    if ($env:USERDNSDOMAIN) { & $add $env:USERDNSDOMAIN }
+
+    try {
+        $forest = Get-ADForest -ErrorAction Stop
+        foreach ($d in @($forest.Domains)) { & $add $d }
+        if ($forest.Name) { & $add $forest.Name }
+        if ($forest.RootDomain) { & $add $forest.RootDomain }
+    } catch { }
+
+    try {
+        $netForest = [System.DirectoryServices.ActiveDirectory.Forest]::GetCurrentForest()
+        foreach ($d in @($netForest.Domains)) { & $add $d.Name }
+        if ($netForest.Name) { & $add $netForest.Name }
+    } catch { }
+
+    return @($list)
+}
+
+function Resolve-DomainControllerName {
+    param(
+        [string]$DomainName,
+        [System.Management.Automation.PSCredential]$AdCredential
+    )
+    if ([string]::IsNullOrWhiteSpace($DomainName)) { return $null }
+
+    try {
+        $dc = Get-ADDomainController -Discover -DomainName $DomainName -ErrorAction Stop
+        $hn = Get-PropValue $dc @('HostName', 'Name')
+        if ($hn) { return [string]$hn }
+    } catch { }
+
+    try {
+        $domParams = @{ Identity = $DomainName; ErrorAction = 'Stop' }
+        if ($AdCredential) { $domParams['Credential'] = $AdCredential }
+        $d = Get-ADDomain @domParams
+        $pdc = Get-PropValue $d @('PDCEmulator', 'InfrastructureMaster', 'RIDMaster')
+        if ($pdc) { return [string]$pdc }
+    } catch { }
+
+    try {
+        $ctx = New-Object System.DirectoryServices.ActiveDirectory.DirectoryContext('Domain', $DomainName)
+        $dom = [System.DirectoryServices.ActiveDirectory.Domain]::GetDomain($ctx)
+        $dc = $dom.FindDomainController()
+        if ($dc -and $dc.Name) { return [string]$dc.Name }
+    } catch { }
+
+    return $DomainName
+}
+
+function Select-DomainInteractive {
+    param([string]$Current)
+
+    $domains = @(Get-ForestDomainNames)
+    Write-Host ''
+    Write-Host 'Select the domain to run against:' -ForegroundColor Cyan
+    if ($domains.Count -eq 0) {
+        $typed = Read-Host 'Enter the DNS domain name (e.g. contoso.com)'
+        return $typed
+    }
+
+    for ($i = 0; $i -lt $domains.Count; $i++) {
+        $mark = ''
+        if ($Current -and ($domains[$i] -ieq $Current)) { $mark = '  [current logon]' }
+        Write-Host ("  {0,2}. {1}{2}" -f ($i + 1), $domains[$i], $mark)
+    }
+    $otherN = $domains.Count + 1
+    Write-Host ("  {0,2}. Enter another domain name" -f $otherN)
+
+    $defaultHint = if ($Current) { $Current } elseif ($domains.Count -gt 0) { $domains[0] } else { '' }
+    $raw = Read-Host "Enter number or domain DNS name [$defaultHint]"
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $defaultHint }
+
+    $n = 0
+    if ([int]::TryParse($raw, [ref]$n)) {
+        if ($n -ge 1 -and $n -le $domains.Count) { return $domains[$n - 1] }
+        if ($n -eq $otherN) {
+            return (Read-Host 'Enter the DNS domain name')
+        }
+    }
+
+    $hit = $domains | Where-Object { $_ -ieq $raw } | Select-Object -First 1
+    if ($hit) { return $hit }
+    return $raw.Trim()
+}
+
+function Get-RecommendedCsvKeyField {
+    param([string[]]$Headers)
+    $preferred = @(
+        'DNSHostName', 'dNSHostName', 'FQDN', 'HostName',
+        'Name', 'ComputerName', 'CN',
+        'SamAccountName', 'sAMAccountName',
+        'DistinguishedName', 'DN'
+    )
+    foreach ($p in $preferred) {
+        $hit = @($Headers | Where-Object { $_ -ieq $p } | Select-Object -First 1)
+        if ($hit.Count -gt 0 -and $hit[0]) { return [string]$hit[0] }
+    }
+    if ($Headers.Count -gt 0) { return [string]$Headers[0] }
+    return 'Name'
+}
+
+function Select-CsvKeyFieldInteractive {
+    param(
+        [string[]]$Headers,
+        [object[]]$Records,
+        [string]$Default
+    )
+
+    if ($null -eq $Headers -or $Headers.Count -eq 0) {
+        throw 'CSV has no header row to key on.'
+    }
+    if ([string]::IsNullOrWhiteSpace($Default)) {
+        $Default = Get-RecommendedCsvKeyField -Headers $Headers
+    }
+
+    Write-Host ''
+    Write-Host 'Select the CSV field to key on (identity for AD lookup and inventory):' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Headers.Count; $i++) {
+        $h = $Headers[$i]
+        $mark = ''
+        if ($h -ieq $Default) { $mark = '  [recommended]' }
+        $samples = New-Object System.Collections.ArrayList
+        foreach ($rec in @($Records)) {
+            $v = Get-RecordCsvValue -Record $rec -Header $h
+            if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
+                [void]$samples.Add([string]$v)
+            }
+            if ($samples.Count -ge 2) { break }
+        }
+        $sampleText = ''
+        if ($samples.Count -gt 0) { $sampleText = '  e.g. ' + ($samples -join ', ') }
+        Write-Host ("  {0,2}. {1}{2}{3}" -f ($i + 1), $h, $mark, $sampleText)
+    }
+
+    $raw = Read-Host "Enter number or field name [$Default]"
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+
+    $n = 0
+    if ([int]::TryParse($raw, [ref]$n)) {
+        if ($n -ge 1 -and $n -le $Headers.Count) { return $Headers[$n - 1] }
+    }
+
+    $hit = $Headers | Where-Object { $_ -ieq $raw } | Select-Object -First 1
+    if ($hit) { return $hit }
+
+    throw "CSV field '$raw' was not found in the file. Choose one of: $($Headers -join ', ')"
+}
+
+function Resolve-AdComputerByKey {
+    param(
+        $Record,
+        [string]$KeyKind,
+        $ByDn,
+        $BySam,
+        $ByDns,
+        $ByName
+    )
+
+    $key = [string](Get-PropValue $Record 'CsvKeyValue')
+    if ([string]::IsNullOrWhiteSpace($key)) { return $null }
+
+    switch ($KeyKind) {
+        'DN' {
+            if ($ByDn.ContainsKey($key)) { return $ByDn[$key] }
+        }
+        'DNS' {
+            if ($ByDns.ContainsKey($key)) { return $ByDns[$key] }
+            $short = ($key -split '\.')[0]
+            if ($short -and $ByName.ContainsKey($short)) { return $ByName[$short] }
+            if ($short -and $BySam.ContainsKey("$short$")) { return $BySam["$short$"] }
+        }
+        'SAM' {
+            if ($BySam.ContainsKey($key)) { return $BySam[$key] }
+            if ($BySam.ContainsKey("$key$")) { return $BySam["$key$"] }
+            $trim = $key.TrimEnd('$')
+            if ($trim -and $ByName.ContainsKey($trim)) { return $ByName[$trim] }
+        }
+        'IP' {
+            if ($ByName.ContainsKey($key)) { return $ByName[$key] }
+        }
+        default {
+            if ($ByName.ContainsKey($key)) { return $ByName[$key] }
+            if ($BySam.ContainsKey($key)) { return $BySam[$key] }
+            if ($BySam.ContainsKey("$key$")) { return $BySam["$key$"] }
+            if ($ByDns.ContainsKey($key)) { return $ByDns[$key] }
+            $short = ($key -split '\.')[0]
+            if ($short -and $short -ne $key -and $ByName.ContainsKey($short)) { return $ByName[$short] }
+        }
+    }
+    return $null
 }
 
 function Write-WorksheetFromObjects {
@@ -1208,21 +1471,24 @@ if ([string]::IsNullOrWhiteSpace($TemplatePath)) {
     $TemplatePath = Join-Path $ScriptDir 'ADComputerReportTemplateUAC.xlsx'
 }
 
-$defaultDC = 'flt-msasdc01.mclaren.org'
+$logonDomain = $env:USERDNSDOMAIN
+$defaultDC = $null
 if ($env:LOGONSERVER) {
     $ls = $env:LOGONSERVER -replace '^\\\\', ''
-    if ($ls -and $env:USERDNSDOMAIN) { $defaultDC = "$ls.$($env:USERDNSDOMAIN)" }
+    if ($ls -and $logonDomain) { $defaultDC = "$ls.$logonDomain" }
     elseif ($ls) { $defaultDC = $ls }
 }
 
 # ---------------------------------------------------------------------------
-# Interactive source selection
+# Source selection
 # ---------------------------------------------------------------------------
 
 $source = 'Interactive'
 if ($ComputerCsv) { $source = 'Csv' }
 elseif ($ComputerName) { $source = 'Names' }
-elseif ($PSBoundParameters.ContainsKey('SearchBase') -or $PSBoundParameters.ContainsKey('Domain')) { $source = 'AD' }
+elseif ($PSBoundParameters.ContainsKey('SearchBase')) { $source = 'AD' }
+
+$fullWizard = ($source -eq 'Interactive')
 
 if ($source -eq 'Interactive') {
     Write-Host ''
@@ -1237,10 +1503,74 @@ if ($source -eq 'Interactive') {
         '3' { $source = 'Names' }
         default { throw 'Invalid selection. Enter 1, 2, or 3.' }
     }
+}
 
+if ($source -eq 'Csv' -and [string]::IsNullOrWhiteSpace($ComputerCsv)) {
+    $ComputerCsv = Get-CsvPathInteractive
+    if ([string]::IsNullOrWhiteSpace($ComputerCsv)) { throw 'No CSV path provided.' }
+}
+
+if ($source -eq 'Names' -and ($null -eq $ComputerName -or @($ComputerName).Count -eq 0)) {
+    $raw = Read-Host 'Enter computer names (comma or space separated)'
+    $ComputerName = @($raw -split '[,;\s]+' | Where-Object { $_ })
+    if ($ComputerName.Count -eq 0) { throw 'No computer names provided.' }
+}
+
+# Load AD module early so forest domain discovery works
+$adAvailable = $false
+if (-not $SkipAdLookup) {
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+        $adAvailable = $true
+    } catch {
+        Write-Warning "ActiveDirectory module not available: $($_.Exception.Message)"
+        if ($source -eq 'AD') { throw }
+        Write-Warning 'Continuing without AD enrichment.'
+        $SkipAdLookup = $true
+    }
+}
+
+# Domain picker (always, unless -Domain was passed)
+if (-not $PSBoundParameters.ContainsKey('Domain') -or [string]::IsNullOrWhiteSpace($Domain)) {
+    $Domain = Select-DomainInteractive -Current $logonDomain
+}
+if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $logonDomain }
+if ([string]::IsNullOrWhiteSpace($Domain)) {
+    throw 'No domain selected. Pass -Domain or choose a domain when prompted.'
+}
+
+# DC in the chosen domain (unless -Server was passed)
+if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpace($Server)) {
+    $discoveredDc = $null
+    if (-not $SkipAdLookup) {
+        $discoveredDc = Resolve-DomainControllerName -DomainName $Domain -AdCredential $Credential
+    }
+    if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $defaultDC }
+    if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $Domain }
+
+    if ($PSBoundParameters.ContainsKey('Domain')) {
+        $Server = $discoveredDc
+        Write-Host "Domain controller : $Server (discovered for $Domain)" -ForegroundColor Cyan
+    } else {
+        $useDc = Confirm-Yes "Use domain controller ${discoveredDc} for domain ${Domain}?" $true
+        if ($useDc) {
+            $Server = $discoveredDc
+        } else {
+            $Server = Read-Host 'Enter the domain controller (FQDN or IP)'
+            if ([string]::IsNullOrWhiteSpace($Server)) { $Server = $discoveredDc }
+        }
+    }
+}
+
+if ($fullWizard -or $source -eq 'AD') {
+    if ($source -eq 'AD' -and -not $PSBoundParameters.ContainsKey('SearchBase')) {
+        $sb = Read-Host 'Enter the distinguished name of the OU (blank = entire domain)'
+        if ($sb) { $SearchBase = $sb }
+    }
+}
+
+if ($fullWizard) {
     if ($source -eq 'Csv') {
-        $ComputerCsv = Get-CsvPathInteractive
-        if ([string]::IsNullOrWhiteSpace($ComputerCsv)) { throw 'No CSV path provided.' }
         if (-not $PSBoundParameters.ContainsKey('SkipAdLookup')) {
             $SkipAdLookup = -not (Confirm-Yes 'Enrich CSV rows from Active Directory?' $true)
         }
@@ -1251,19 +1581,7 @@ if ($source -eq 'Interactive') {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $false
         }
     }
-
-    if ($source -eq 'Names') {
-        $raw = Read-Host 'Enter computer names (comma or space separated)'
-        $ComputerName = @($raw -split '[,;\s]+' | Where-Object { $_ })
-        if ($ComputerName.Count -eq 0) { throw 'No computer names provided.' }
-    }
-
     if ($source -eq 'AD') {
-        $useDefault = Confirm-Yes "Use default DC ($defaultDC)?" $true
-        if ($useDefault) { $Server = $defaultDC }
-        else { $Server = Read-Host 'Enter the domain controller' }
-        $sb = Read-Host 'Enter the distinguished name of the OU (blank = entire domain)'
-        if ($sb) { $SearchBase = $sb }
         if (-not $PSBoundParameters.ContainsKey('ServersOnly')) {
             $ServersOnly = Confirm-Yes 'Limit to server objects?' $true
         }
@@ -1271,7 +1589,6 @@ if ($source -eq 'Interactive') {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $true
         }
     }
-
     if (-not $SkipAdLookup -and -not $PSBoundParameters.ContainsKey('SkipReplicationMetadata')) {
         $SkipReplicationMetadata = -not (Confirm-Yes 'Include AD replication metadata (UAC/logon/password change DC)? Slow on large lists.' $true)
     }
@@ -1280,11 +1597,10 @@ if ($source -eq 'Interactive') {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($Server)) { $Server = $defaultDC }
-if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $env:USERDNSDOMAIN }
 if ([string]::IsNullOrWhiteSpace($OutputFolder)) { $OutputFolder = (Get-Location).Path }
 
 Write-Host ''
+Write-Host "Domain            : $Domain" -ForegroundColor Cyan
 Write-Host "Domain controller : $Server" -ForegroundColor Cyan
 Write-Host "Output folder     : $OutputFolder" -ForegroundColor Cyan
 
@@ -1296,46 +1612,89 @@ $records = New-Object System.Collections.Generic.List[object]
 $extraHeaders = @()
 $sourceLabel = $source
 
+$csvKeyKind = 'Name'
+
 if ($source -eq 'Csv' -or $ComputerCsv) {
     Write-Host "Importing CSV: $ComputerCsv" -ForegroundColor Cyan
     $imported = Import-ComputerCsvFile -Path $ComputerCsv
     foreach ($r in $imported.Records) { $records.Add($r) }
     $extraHeaders = @($imported.ExtraHeaders)
-    $sourceLabel = "CSV: $ComputerCsv"
+    $csvHeaders = @($imported.Headers)
     Write-Host ("Loaded {0} computer row(s) from CSV." -f $records.Count)
+
+    if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not $PSBoundParameters.ContainsKey('CsvKeyField')) {
+        $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records @($records) -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
+    } else {
+        $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField } | Select-Object -First 1)
+        if ($resolvedKey.Count -eq 0 -or -not $resolvedKey[0]) {
+            throw "CSV field '$CsvKeyField' was not found. Available: $($csvHeaders -join ', ')"
+        }
+        $CsvKeyField = [string]$resolvedKey[0]
+    }
+
+    $csvKeyKind = Get-CsvKeyFieldKind -Header $CsvKeyField
+    Write-Host "Key field         : $CsvKeyField ($csvKeyKind)" -ForegroundColor Cyan
+
+    $keyed = New-Object System.Collections.Generic.List[object]
+    $emptyKey = 0
+    foreach ($rec in $records) {
+        $kv = Get-RecordCsvValue -Record $rec -Header $CsvKeyField
+        $rec.CsvKeyField = $CsvKeyField
+        $rec.CsvKeyKind = $csvKeyKind
+        $rec.CsvKeyValue = if ($null -eq $kv) { '' } else { [string]$kv }
+        if ([string]::IsNullOrWhiteSpace($rec.CsvKeyValue)) {
+            $emptyKey++
+            continue
+        }
+        switch ($csvKeyKind) {
+            'DN'  { if ([string]::IsNullOrWhiteSpace($rec.DistinguishedName)) { $rec.DistinguishedName = $rec.CsvKeyValue } }
+            'DNS' { if ([string]::IsNullOrWhiteSpace($rec.DNSHostName)) { $rec.DNSHostName = $rec.CsvKeyValue } }
+            'SAM' {
+                if ([string]::IsNullOrWhiteSpace($rec.SamAccountName)) { $rec.SamAccountName = $rec.CsvKeyValue }
+                if ([string]::IsNullOrWhiteSpace($rec.Name)) { $rec.Name = $rec.CsvKeyValue.TrimEnd('$') }
+            }
+            'IP'  { if ([string]::IsNullOrWhiteSpace($rec.IPv4Address)) { $rec.IPv4Address = $rec.CsvKeyValue } }
+            default {
+                if ([string]::IsNullOrWhiteSpace($rec.Name)) { $rec.Name = $rec.CsvKeyValue }
+            }
+        }
+        $keyed.Add($rec)
+    }
+    if ($emptyKey -gt 0) {
+        Write-Warning "$emptyKey CSV row(s) had a blank '$CsvKeyField' value and were skipped."
+    }
+    $records = $keyed
+    $sourceLabel = "CSV: $ComputerCsv (key=$CsvKeyField, domain=$Domain)"
+    Write-Host ("Using {0} row(s) keyed on {1}." -f $records.Count, $CsvKeyField)
 } elseif ($source -eq 'Names' -or $ComputerName) {
     foreach ($n in @($ComputerName)) {
         $rec = New-ComputerRecord
         $trimmed = $n.Trim()
+        $rec.CsvKeyValue = $trimmed
         if ($trimmed -like '*=*') {
             $rec.DistinguishedName = $trimmed
             $rec.Name = ($trimmed -split ',')[0] -replace '^CN=', ''
+            $rec.CsvKeyField = 'DistinguishedName'
+            $rec.CsvKeyKind = 'DN'
+            $csvKeyKind = 'DN'
         } elseif ($trimmed -like '*.*') {
             $rec.DNSHostName = $trimmed
             $rec.Name = ($trimmed -split '\.')[0]
+            $rec.CsvKeyField = 'DNSHostName'
+            $rec.CsvKeyKind = 'DNS'
+            $csvKeyKind = 'DNS'
         } else {
             $rec.Name = $trimmed
             $rec.SamAccountName = $trimmed
+            $rec.CsvKeyField = 'Name'
+            $rec.CsvKeyKind = 'Name'
+            $csvKeyKind = 'Name'
         }
         $records.Add($rec)
     }
-    $sourceLabel = 'Name list'
+    $sourceLabel = "Name list (domain=$Domain)"
 } else {
-    $sourceLabel = "AD query ($Server)"
-}
-
-# AD query as the source (not just enrichment)
-$adAvailable = $false
-if (-not $SkipAdLookup) {
-    try {
-        Import-Module ActiveDirectory -ErrorAction Stop
-        $adAvailable = $true
-    } catch {
-        Write-Warning "ActiveDirectory module not available: $($_.Exception.Message)"
-        if ($records.Count -eq 0) { throw }
-        Write-Warning 'Continuing with CSV/name data only.'
-        $SkipAdLookup = $true
-    }
+    $sourceLabel = "AD query $Domain ($Server)"
 }
 
 $adParamsBase = @{
@@ -1399,6 +1758,7 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
         if ($obj.Name -and -not $byName.ContainsKey($obj.Name)) { $byName[$obj.Name] = $obj }
     }
 
+    Write-Host "Matching CSV/name identities to AD using key '$CsvKeyField' in domain $Domain ..." -ForegroundColor Cyan
     $matched = 0
     $missed = 0
     $idx = 0
@@ -1406,27 +1766,35 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     foreach ($rec in $records) {
         $idx++
         if ($idx % 25 -eq 0 -or $idx -eq $total) {
-            Write-Progress -Activity 'Enriching from AD' -Status "$idx of $total" -PercentComplete ([int](($idx / $total) * 100))
+            Write-Progress -Activity "Enriching from AD ($Domain)" -Status "$idx of $total : $($rec.CsvKeyValue)" -PercentComplete ([int](($idx / $total) * 100))
         }
-        $adObj = $null
-        $dn = [string]$rec.DistinguishedName
-        $sam = [string]$rec.SamAccountName
-        $dns = [string]$rec.DNSHostName
-        $nm = [string]$rec.Name
-        if ($dn -and $byDn.ContainsKey($dn)) { $adObj = $byDn[$dn] }
-        elseif ($sam -and $bySam.ContainsKey($sam)) { $adObj = $bySam[$sam] }
-        elseif ($sam -and $bySam.ContainsKey("$sam$")) { $adObj = $bySam["$sam$"] }
-        elseif ($dns -and $byDns.ContainsKey($dns)) { $adObj = $byDns[$dns] }
-        elseif ($nm -and $byName.ContainsKey($nm)) { $adObj = $byName[$nm] }
-        elseif ($nm -and $bySam.ContainsKey("$nm$")) { $adObj = $bySam["$nm$"] }
+        $kind = [string](Get-PropValue $rec 'CsvKeyKind')
+        if ([string]::IsNullOrWhiteSpace($kind)) { $kind = $csvKeyKind }
+        $adObj = Resolve-AdComputerByKey -Record $rec -KeyKind $kind -ByDn $byDn -BySam $bySam -ByDns $byDns -ByName $byName
 
-        if ($null -eq $adObj -and ($dn -or $sam -or $nm)) {
-            $identity = if ($dn) { $dn } elseif ($sam) { $sam } else { $nm }
-            try {
-                $idParams = @{ Identity = $identity; Server = $Server; Properties = Get-AdComputerProperties; ErrorAction = 'Stop' }
-                if ($Credential) { $idParams['Credential'] = $Credential }
-                $adObj = Get-ADComputer @idParams
-            } catch { $adObj = $null }
+        if ($null -eq $adObj) {
+            $identity = [string]$rec.CsvKeyValue
+            if ([string]::IsNullOrWhiteSpace($identity)) { $identity = [string]$rec.Name }
+            if ($kind -eq 'DNS' -and $identity -like '*.*') {
+                $filterVal = $identity.Replace("'", "''")
+                try {
+                    $fltParams = @{
+                        Filter      = "DNSHostName -eq '$filterVal'"
+                        Server      = $Server
+                        Properties  = Get-AdComputerProperties
+                        ErrorAction = 'Stop'
+                    }
+                    if ($Credential) { $fltParams['Credential'] = $Credential }
+                    $adObj = Get-ADComputer @fltParams | Select-Object -First 1
+                } catch { $adObj = $null }
+            }
+            if ($null -eq $adObj -and $identity -and $kind -ne 'IP') {
+                try {
+                    $idParams = @{ Identity = $identity; Server = $Server; Properties = Get-AdComputerProperties; ErrorAction = 'Stop' }
+                    if ($Credential) { $idParams['Credential'] = $Credential }
+                    $adObj = Get-ADComputer @idParams
+                } catch { $adObj = $null }
+            }
         }
 
         if ($adObj) {
@@ -1460,7 +1828,11 @@ if ($records.Count -eq 0) {
     return
 }
 
-foreach ($rec in $records) { Set-RecordTarget $rec }
+foreach ($rec in $records) {
+    $kind = [string](Get-PropValue $rec 'CsvKeyKind')
+    if ([string]::IsNullOrWhiteSpace($kind)) { $kind = $csvKeyKind }
+    Set-RecordTarget -Record $rec -KeyKind $kind
+}
 
 # Replication metadata (optional, per object)
 if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) {
@@ -1732,6 +2104,7 @@ try {
         [PSCustomObject]@{ Property = 'Source';                 Value = $sourceLabel }
         [PSCustomObject]@{ Property = 'Domain';                 Value = $Domain }
         [PSCustomObject]@{ Property = 'DomainController';       Value = $Server }
+        [PSCustomObject]@{ Property = 'CsvKeyField';            Value = $CsvKeyField }
         [PSCustomObject]@{ Property = 'SearchBase';             Value = $SearchBase }
         [PSCustomObject]@{ Property = 'Computers';              Value = $records.Count }
         [PSCustomObject]@{ Property = 'Enabled';                Value = $enabledN }
@@ -1768,6 +2141,8 @@ $failed = @($records | Where-Object { $_.InventoryMethod -eq 'Failed' }).Count
 $noPing = @($records | Where-Object { $_.Ping -ne 'Success' }).Count
 
 Write-Host ''
+Write-Host "Domain              : $Domain"
+if ($CsvKeyField) { Write-Host "CSV key field       : $CsvKeyField" }
 Write-Host "Computers in report : $($records.Count)"
 Write-Host "No ping reply       : $noPing"
 Write-Host "Inventoried         : $ok"
