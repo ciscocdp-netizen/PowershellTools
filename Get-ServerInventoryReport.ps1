@@ -15,7 +15,8 @@
          replication metadata for UAC / lastLogonTimestamp / pwdLastSet).
       3. Parallel ICMP ping.
       4. Live inventory of reachable hosts:
-           - WinRM first (hardware + installed software in one hop)
+           - WinRM first (hardware + installed software in one hop).
+             Certificate errors are ignored (self-signed, CN mismatch, untrusted CA).
            - WMI/CIM DCOM fallback for hardware
            - Remote Registry (RPC) fallback for software
          Software is read from Uninstall registry keys (not Win32_Product).
@@ -97,6 +98,10 @@
     Only attempt live inventory against enabled accounts (still reports everyone).
     Default: $true.
 
+.PARAMETER WinRMUseSSL
+    Use WinRM over HTTPS (port 5986). Certificate validation is skipped either way
+    (self-signed, name mismatch, untrusted CA, revocation).
+
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1
     Interactive: choose CSV or AD, then generate the workbook.
@@ -172,7 +177,9 @@ param(
 
     [switch]$IncludeSystemComponents,
 
-    [bool]$LiveEnabledOnly = $true
+    [bool]$LiveEnabledOnly = $true,
+
+    [switch]$WinRMUseSSL
 )
 
 Set-StrictMode -Version 2
@@ -412,6 +419,8 @@ $script:StageStart = Get-Date
 $script:StageCount = 8
 $script:StageIndex = 0
 $script:LastProgressWrite = Get-Date
+$script:WinRMSessionOption = $null
+$script:PreviousPSSessionOption = $null
 
 $script:TemplateColumns = @(
     'Name', 'Enabled', 'UACChangeTime', 'UACChangeServer', 'OperatingSystem',
@@ -1507,6 +1516,111 @@ function Invoke-ParallelPing {
     return @{ Done = $done; Success = $success; Skipped = $skipped }
 }
 
+function Enable-WinRMSkipCertificateErrors {
+    if ($null -eq $script:WinRMSessionOption) {
+        try {
+            $script:WinRMSessionOption = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+        } catch {
+            $script:WinRMSessionOption = $null
+        }
+    }
+
+    if ($script:WinRMSessionOption) {
+        try { $script:PreviousPSSessionOption = $PSSessionOption } catch { $script:PreviousPSSessionOption = $null }
+        $PSSessionOption = $script:WinRMSessionOption
+    }
+
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'ServerInventoryTrustAllCerts').Type) {
+            Add-Type -TypeDefinition @"
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+public class ServerInventoryTrustAllCerts : ICertificatePolicy {
+    public bool CheckValidationResult(ServicePoint s, X509Certificate c, WebRequest r, int problem) {
+        return true;
+    }
+}
+"@
+        }
+        [System.Net.ServicePointManager]::CertificatePolicy = New-Object ServerInventoryTrustAllCerts
+    } catch { }
+
+    try {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+            param($sender, $certificate, $chain, $sslPolicyErrors)
+            return $true
+        }
+    } catch { }
+
+    try {
+        $tls12 = [System.Net.SecurityProtocolType]::Tls12
+        $current = [System.Net.ServicePointManager]::SecurityProtocol
+        if (($current -band $tls12) -ne $tls12) {
+            [System.Net.ServicePointManager]::SecurityProtocol = $current -bor $tls12
+        }
+    } catch { }
+}
+
+function Import-WinRMInventoryRaw {
+    param(
+        $RawItems,
+        $TargetMap,
+        $SoftwareList,
+        [bool]$DoSoftware,
+        [int]$AliveCount,
+        [int]$AlreadyDone
+    )
+
+    $done = [int]$AlreadyDone
+    foreach ($item in @($RawItems)) {
+        $t = [string](Get-PropValue $item 'PSComputerName')
+        if (-not $t -or -not $TargetMap.ContainsKey($t)) { continue }
+        $rec = $TargetMap[$t]
+        $isMarker = $false
+        $mp = $item.PSObject.Properties['__Marker']
+        if ($mp -and $mp.Value) { $isMarker = $true }
+        if ($isMarker) {
+            $rec.InventoryMethod = 'WinRM'
+            $rec.InventoryError = ''
+            Apply-HardwareMarker -Record $rec -Item $item
+            $done++
+            Update-RunProgress -Stage 'WinRM inventory' -Current $done -Total $AliveCount -Item $rec.Name -Stats ("apps $($rec.AppCount)")
+            continue
+        }
+        if ($DoSoftware -and (Get-PropValue $item 'DisplayName')) {
+            [void]$SoftwareList.Add([PSCustomObject]@{
+                ComputerName    = $rec.Name
+                DNSHostName     = $rec.DNSHostName
+                IPAddress       = $rec.PingIP
+                OperatingSystem = $rec.OperatingSystem
+                DisplayName     = Get-PropValue $item 'DisplayName'
+                DisplayVersion  = Get-PropValue $item 'DisplayVersion'
+                Publisher       = Get-PropValue $item 'Publisher'
+                InstallDate     = Get-PropValue $item 'InstallDate'
+                InstallLocation = Get-PropValue $item 'InstallLocation'
+                Architecture    = Get-PropValue $item 'Architecture'
+                KeyName         = Get-PropValue $item 'KeyName'
+                Method          = 'WinRM'
+            })
+        }
+    }
+    return $done
+}
+
+function Set-WinRMInventoryErrors {
+    param($ErrorRecords, $TargetMap)
+
+    if (-not $ErrorRecords) { return }
+    foreach ($e in @($ErrorRecords)) {
+        $t = $null
+        if ($e.TargetObject) { $t = [string]$e.TargetObject }
+        if (-not $t -and $e.OriginInfo) { $t = [string]$e.OriginInfo.PSComputerName }
+        if ($t -and $TargetMap.ContainsKey($t) -and -not $TargetMap[$t].InventoryMethod) {
+            $TargetMap[$t].InventoryError = 'WinRM: ' + ($e.Exception.Message -replace '\s+', ' ')
+        }
+    }
+}
+
 function Invoke-WmiHardwareFallback {
     param($Record, $Credential)
 
@@ -2118,8 +2232,9 @@ if (-not $SkipLiveInventory) {
     $doHw = -not $SkipHardwareInventory
 
     if ($alive.Count -gt 0 -and ($doSw -or $doHw)) {
-        Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}" -f $alive.Count, $ThrottleLimit)
-        Write-Host 'Collecting live inventory over WinRM...' -ForegroundColor Cyan
+        Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}, certificate errors ignored" -f $alive.Count, $ThrottleLimit)
+        Write-Host 'Collecting live inventory over WinRM (certificate errors ignored)...' -ForegroundColor Cyan
+        Enable-WinRMSkipCertificateErrors
         Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'Invoke-Command running (this can take several minutes)'
         $targetToRecord = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($rec in $alive) {
@@ -2137,6 +2252,8 @@ if (-not $SkipLiveInventory) {
             ErrorVariable = 'wsmanErrors'
         }
         if ($Credential) { $icParams['Credential'] = $Credential }
+        if ($script:WinRMSessionOption) { $icParams['SessionOption'] = $script:WinRMSessionOption }
+        if ($WinRMUseSSL) { $icParams['UseSSL'] = $true }
 
         $wsmanErrors = $null
         $raw = @()
@@ -2144,48 +2261,22 @@ if (-not $SkipLiveInventory) {
         try { $raw = @(Invoke-Command @icParams) } catch { $raw = @() }
         Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
 
-        $winRmDone = 0
-        foreach ($item in $raw) {
-            $t = [string](Get-PropValue $item 'PSComputerName')
-            if (-not $t -or -not $targetToRecord.ContainsKey($t)) { continue }
-            $rec = $targetToRecord[$t]
-            $isMarker = $false
-            $mp = $item.PSObject.Properties['__Marker']
-            if ($mp -and $mp.Value) { $isMarker = $true }
-            if ($isMarker) {
-                $rec.InventoryMethod = 'WinRM'
-                Apply-HardwareMarker -Record $rec -Item $item
-                $winRmDone++
-                Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $alive.Count -Item $rec.Name -Stats ("apps $($rec.AppCount)")
-                continue
-            }
-            if ($doSw -and (Get-PropValue $item 'DisplayName')) {
-                [void]$software.Add([PSCustomObject]@{
-                    ComputerName    = $rec.Name
-                    DNSHostName     = $rec.DNSHostName
-                    IPAddress       = $rec.PingIP
-                    OperatingSystem = $rec.OperatingSystem
-                    DisplayName     = Get-PropValue $item 'DisplayName'
-                    DisplayVersion  = Get-PropValue $item 'DisplayVersion'
-                    Publisher       = Get-PropValue $item 'Publisher'
-                    InstallDate     = Get-PropValue $item 'InstallDate'
-                    InstallLocation = Get-PropValue $item 'InstallLocation'
-                    Architecture    = Get-PropValue $item 'Architecture'
-                    KeyName         = Get-PropValue $item 'KeyName'
-                    Method          = 'WinRM'
-                })
-            }
-        }
+        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone 0
+        Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
 
-        if ($wsmanErrors) {
-            foreach ($e in @($wsmanErrors)) {
-                $t = $null
-                if ($e.TargetObject) { $t = [string]$e.TargetObject }
-                if (-not $t -and $e.OriginInfo) { $t = [string]$e.OriginInfo.PSComputerName }
-                if ($t -and $targetToRecord.ContainsKey($t) -and -not $targetToRecord[$t].InventoryMethod) {
-                    $targetToRecord[$t].InventoryError = 'WinRM: ' + ($e.Exception.Message -replace '\s+', ' ')
-                }
-            }
+        $sslRetry = @($alive | Where-Object { -not $_.InventoryMethod })
+        if ($sslRetry.Count -gt 0 -and -not $WinRMUseSSL) {
+            Write-Host ("Retrying {0} host(s) over WinRM HTTPS, ignoring certificate errors..." -f $sslRetry.Count) -ForegroundColor Yellow
+            Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $alive.Count -Item 'HTTPS retry (skip certificate checks)'
+            $icSsl = [hashtable]$icParams.Clone()
+            $icSsl['ComputerName'] = @($sslRetry | ForEach-Object { $_.Target } | Select-Object -Unique)
+            $icSsl['UseSSL'] = $true
+            if ($script:WinRMSessionOption) { $icSsl['SessionOption'] = $script:WinRMSessionOption }
+            $wsmanErrors = $null
+            $rawSsl = @()
+            try { $rawSsl = @(Invoke-Command @icSsl) } catch { $rawSsl = @() }
+            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone $winRmDone
+            Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
         }
 
         Complete-RunStage -Name 'WinRM inventory' -Detail ("{0}/{1} host(s) via WinRM" -f $winRmDone, $alive.Count)
@@ -2220,6 +2311,10 @@ if (-not $SkipLiveInventory) {
     }
 } else {
     Write-Host 'Live inventory skipped.' -ForegroundColor Yellow
+}
+
+if ($script:WinRMSessionOption) {
+    try { $PSSessionOption = $script:PreviousPSSessionOption } catch { }
 }
 
 # ---------------------------------------------------------------------------

@@ -86,7 +86,7 @@ Stages typically include: load computers, AD enrichment, filters, replication me
 ## How live inventory works
 
 1. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name.
-2. Enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI) and Uninstall-hive software in one hop.
+2. Enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI) and Uninstall-hive software in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Hosts that still fail are retried over WinRM HTTPS (`-UseSSL`) with the same skip. Use `-WinRMUseSSL` to go HTTPS on the first attempt.
 3. Hosts where WinRM fails fall back to **WMI** (hardware) and **Remote Registry** (software). Remote Registry uses the current logon; it cannot use `-Credential`.
 
 Disabled / stale objects stay in the Computers sheet with their AD/CSV data; they are not WinRM-scanned by default.
