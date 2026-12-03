@@ -421,6 +421,11 @@ $script:StageIndex = 0
 $script:LastProgressWrite = Get-Date
 $script:WinRMSessionOption = $null
 $script:PreviousPSSessionOption = $null
+$script:AdLookupUnavailable = $false
+$script:AdWarnedOptional = $false
+$script:AdWarnedAuth = $false
+$script:AdLookupError = ''
+$script:AdLookupKind = ''
 
 $script:TemplateColumns = @(
     'Name', 'Enabled', 'UACChangeTime', 'UACChangeServer', 'OperatingSystem',
@@ -648,8 +653,26 @@ function Get-AdComputerProperties {
     )
 }
 
+function Get-AdErrorKind {
+    param($ErrorRecord)
+    $msg = ''
+    try { $msg = [string]$ErrorRecord.Exception.Message } catch { $msg = [string]$ErrorRecord }
+    if ($msg -match 'rejected the client credentials|invalid credentials|logon failure|access is denied|authentication|Logon failure') {
+        return 'Auth'
+    }
+    if ($msg -match 'one or more properties are invalid|Parameter name:') {
+        return 'Property'
+    }
+    if ($msg -match 'unable to contact the server|directory web services|server does not exist|currently down|RPC server is unavailable') {
+        return 'Connect'
+    }
+    return 'Other'
+}
+
 function Invoke-GetADComputer {
     param([hashtable]$Parameters)
+
+    if ($script:AdLookupUnavailable) { return @() }
 
     $p = [hashtable]$Parameters.Clone()
     $sets = New-Object System.Collections.ArrayList
@@ -661,7 +684,9 @@ function Invoke-GetADComputer {
     }
 
     $lastErr = $null
+    $setIndex = 0
     foreach ($set in $sets) {
+        $setIndex++
         $p['Properties'] = @($set)
         try {
             $result = @(Get-ADComputer @p)
@@ -669,10 +694,34 @@ function Invoke-GetADComputer {
             return $result
         } catch {
             $lastErr = $_
-            $script:AdPropertyList = $null
-            if ($sets.Count -gt 1) {
-                Write-Warning "AD does not support one or more optional attributes ($($_.Exception.Message)). Retrying with the core property set."
+            $kind = Get-AdErrorKind $_
+            $script:AdLookupError = $_.Exception.Message
+            $script:AdLookupKind = $kind
+
+            if ($kind -eq 'Auth' -or $kind -eq 'Connect') {
+                $script:AdLookupUnavailable = $true
+                $script:AdPropertyList = $null
+                if (-not $script:AdWarnedAuth) {
+                    $script:AdWarnedAuth = $true
+                    Write-Warning ("AD lookup failed on {0}: {1}" -f $p['Server'], $_.Exception.Message)
+                    if ($kind -eq 'Auth') {
+                        Write-Warning "The current logon was rejected. Use -Credential with an account in $Domain, or continue with CSV data only."
+                    }
+                }
+                return @()
             }
+
+            if ($kind -eq 'Property' -and $setIndex -lt $sets.Count) {
+                $script:AdPropertyList = $null
+                if (-not $script:AdWarnedOptional) {
+                    $script:AdWarnedOptional = $true
+                    Write-Warning 'AD does not support one or more optional attributes. Retrying with the core property set.'
+                }
+                continue
+            }
+
+            $script:AdPropertyList = $null
+            break
         }
     }
     if ($lastErr) { throw $lastErr.Exception }
@@ -857,6 +906,56 @@ function Format-Duration {
         return ('{0:00}:{1:00}:{2:00}' -f $hours, $TimeSpan.Minutes, $TimeSpan.Seconds)
     }
     return ('{0:00}:{1:00}' -f $TimeSpan.Minutes, $TimeSpan.Seconds)
+}
+
+function Get-EnumerableCount {
+    param($InputObject)
+    if ($null -eq $InputObject) { return 0 }
+    try {
+        $c = $InputObject.Count
+        if ($null -ne $c) { return [int]$c }
+    } catch { }
+    $n = 0
+    foreach ($item in $InputObject) { $n++ }
+    return $n
+}
+
+function Get-WinRMTargetNames {
+    param($Records)
+    $names = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rec in $Records) {
+        $t = [string]$rec.Target
+        if ([string]::IsNullOrWhiteSpace($t)) { continue }
+        if ($seen.ContainsKey($t)) { continue }
+        $seen[$t] = $true
+        $names.Add($t)
+    }
+    return ,$names.ToArray()
+}
+
+function Write-WinRMErrorSummary {
+    param($ErrorRecords, $CaughtMessage)
+
+    $unique = New-Object System.Collections.Generic.List[string]
+    if ($CaughtMessage) { $unique.Add(([string]$CaughtMessage -replace '\s+', ' ')) }
+    foreach ($e in @($ErrorRecords)) {
+        $msg = ''
+        try { $msg = [string]$e.Exception.Message } catch { $msg = [string]$e }
+        $msg = $msg -replace '\s+', ' '
+        if ([string]::IsNullOrWhiteSpace($msg)) { continue }
+        $exists = $false
+        foreach ($u in $unique) { if ($u -ieq $msg) { $exists = $true; break } }
+        if (-not $exists) { $unique.Add($msg) }
+    }
+    if ($unique.Count -eq 0) {
+        Write-Warning 'WinRM returned no data. Check WinRM on the targets, firewall, or pass -Credential for the destination domain.'
+        return
+    }
+    Write-Warning ("WinRM error(s) ({0}):" -f $unique.Count)
+    foreach ($u in $unique) {
+        Write-Warning ("  {0}" -f $u)
+    }
 }
 
 function Start-RunProgress {
@@ -1197,11 +1296,10 @@ function Write-WorksheetFromObjects {
         $cell.Style.Font.Bold = $true
     }
 
-    $total = 0
-    if ($null -ne $Objects) { $total = @($Objects).Count }
+    $total = Get-EnumerableCount $Objects
     $row = 2
     $i = 0
-    foreach ($obj in @($Objects)) {
+    foreach ($obj in $Objects) {
         $i++
         if ($ActivityName -and ($i % 20 -eq 0 -or $i -eq $total -or $i -eq 1)) {
             Update-RunProgress -Stage $ActivityName -Current $i -Total $total -Item ('row {0}' -f $i)
@@ -1427,7 +1525,7 @@ function Invoke-ParallelPing {
         [int]$TimeoutMs
     )
 
-    $count = @($Records).Count
+    $count = Get-EnumerableCount $Records
     Write-Host "Pinging $count computer(s) (timeout ${TimeoutMs}ms)..." -ForegroundColor Cyan
     $jobs = New-Object System.Collections.ArrayList
     $skipped = 0
@@ -2098,6 +2196,30 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
         $allAd = @(Invoke-GetADComputer -Parameters $indexParams)
     } catch {
         Write-Warning "AD index query failed: $($_.Exception.Message)"
+        $script:AdLookupUnavailable = $true
+        $script:AdLookupError = $_.Exception.Message
+    }
+
+    if ($script:AdLookupUnavailable -and $script:AdLookupKind -eq 'Auth' -and -not $Credential) {
+        Write-Host ''
+        Write-Host "AD on $Server rejected the current logon. Enter credentials for $Domain," -ForegroundColor Yellow
+        Write-Host 'or cancel to continue using CSV data only (no AD enrichment).' -ForegroundColor Yellow
+        $retryCred = $null
+        try { $retryCred = Get-Credential -Message "Credentials for $Domain" } catch { $retryCred = $null }
+        if ($retryCred) {
+            $Credential = $retryCred
+            $adParamsBase['Credential'] = $Credential
+            $indexParams['Credential'] = $Credential
+            $script:AdLookupUnavailable = $false
+            $script:AdWarnedAuth = $false
+            $script:AdLookupKind = ''
+            try {
+                $allAd = @(Invoke-GetADComputer -Parameters $indexParams)
+            } catch {
+                Write-Warning "AD index query failed with the supplied credentials: $($_.Exception.Message)"
+                $script:AdLookupUnavailable = $true
+            }
+        }
     }
 
     $byDn  = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
@@ -2125,7 +2247,7 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
         if ([string]::IsNullOrWhiteSpace($kind)) { $kind = $csvKeyKind }
         $adObj = Resolve-AdComputerByKey -Record $rec -KeyKind $kind -ByDn $byDn -BySam $bySam -ByDns $byDns -ByName $byName
 
-        if ($null -eq $adObj) {
+        if ($null -eq $adObj -and -not $script:AdLookupUnavailable) {
             $identity = [string]$rec.CsvKeyValue
             if ([string]::IsNullOrWhiteSpace($identity)) { $identity = [string]$rec.Name }
             if ($kind -eq 'DNS' -and $identity -like '*.*') {
@@ -2158,6 +2280,9 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     }
     Complete-RunStage -Name 'AD enrichment' -Detail ("matched $matched  not found $missed")
     Write-Host "AD match: $matched   not found: $missed"
+    if ($script:AdLookupUnavailable) {
+        Write-Host 'Continuing with CSV data only. Pass -Credential for the target domain if AD enrichment is required.' -ForegroundColor Yellow
+    }
 }
 
 # Filters
@@ -2196,7 +2321,7 @@ foreach ($rec in $records) {
 }
 
 # Replication metadata (optional, per object)
-if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) {
+if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata -and -not $script:AdLookupUnavailable) {
     Write-RunStage -Name 'AD replication metadata' -Detail 'UAC / lastLogonTimestamp / pwdLastSet originating DC'
     Write-Host 'Collecting AD replication metadata (UAC / lastLogonTimestamp / pwdLastSet)...' -ForegroundColor Cyan
     $idx = 0
@@ -2216,15 +2341,25 @@ if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) {
 $software = New-Object System.Collections.ArrayList
 
 if (-not $SkipLiveInventory) {
-    $liveCandidates = @($records)
+    $liveCandidates = $records
     if ($LiveEnabledOnly) {
-        $liveCandidates = @($records | Where-Object { (Convert-ToBool $_.Enabled) -ne $false })
+        $enabledLive = New-Object System.Collections.Generic.List[object]
+        foreach ($rec in $records) {
+            if ((Convert-ToBool $rec.Enabled) -ne $false) { $enabledLive.Add($rec) }
+        }
+        $liveCandidates = $enabledLive
     }
 
     Write-RunStage -Name 'Ping' -Detail ("{0} computer(s), timeout {1}ms" -f $records.Count, $PingTimeoutMs)
     Invoke-ParallelPing -Records $records -TimeoutMs $PingTimeoutMs | Out-Null
-    $alive = @($liveCandidates | Where-Object { $_.Ping -eq 'Success' -and $_.Target })
-    $pingOkCount = @($records | Where-Object { $_.Ping -eq 'Success' }).Count
+    $alive = New-Object System.Collections.Generic.List[object]
+    $pingOkCount = 0
+    foreach ($rec in $records) {
+        if ($rec.Ping -eq 'Success') { $pingOkCount++ }
+    }
+    foreach ($rec in $liveCandidates) {
+        if ($rec.Ping -eq 'Success' -and $rec.Target) { $alive.Add($rec) }
+    }
     Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f $pingOkCount, $records.Count, $alive.Count)
     Complete-RunStage -Name 'Ping' -Detail ("up {0}/{1}" -f $pingOkCount, $records.Count)
 
@@ -2244,7 +2379,7 @@ if (-not $SkipLiveInventory) {
         }
 
         $icParams = @{
-            ComputerName  = @($alive | ForEach-Object { $_.Target } | Select-Object -Unique)
+            ComputerName  = Get-WinRMTargetNames -Records $alive
             ScriptBlock   = $script:RemoteInventoryBlock
             ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$doSw, [bool]$doHw)
             ThrottleLimit = $ThrottleLimit
@@ -2257,31 +2392,46 @@ if (-not $SkipLiveInventory) {
 
         $wsmanErrors = $null
         $raw = @()
+        $winRmCaught = $null
         $winRmStart = Get-Date
-        try { $raw = @(Invoke-Command @icParams) } catch { $raw = @() }
+        try { $raw = @(Invoke-Command @icParams) } catch { $winRmCaught = $_.Exception.Message; $raw = @() }
         Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
 
         $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone 0
         Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
+        if ($winRmDone -eq 0) {
+            Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
+        }
 
-        $sslRetry = @($alive | Where-Object { -not $_.InventoryMethod })
+        $sslRetry = New-Object System.Collections.Generic.List[object]
+        foreach ($rec in $alive) {
+            if (-not $rec.InventoryMethod) { $sslRetry.Add($rec) }
+        }
         if ($sslRetry.Count -gt 0 -and -not $WinRMUseSSL) {
             Write-Host ("Retrying {0} host(s) over WinRM HTTPS, ignoring certificate errors..." -f $sslRetry.Count) -ForegroundColor Yellow
             Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $alive.Count -Item 'HTTPS retry (skip certificate checks)'
             $icSsl = [hashtable]$icParams.Clone()
-            $icSsl['ComputerName'] = @($sslRetry | ForEach-Object { $_.Target } | Select-Object -Unique)
+            $icSsl['ComputerName'] = Get-WinRMTargetNames -Records $sslRetry
             $icSsl['UseSSL'] = $true
             if ($script:WinRMSessionOption) { $icSsl['SessionOption'] = $script:WinRMSessionOption }
             $wsmanErrors = $null
             $rawSsl = @()
-            try { $rawSsl = @(Invoke-Command @icSsl) } catch { $rawSsl = @() }
+            $winRmCaught = $null
+            try { $rawSsl = @(Invoke-Command @icSsl) } catch { $winRmCaught = $_.Exception.Message; $rawSsl = @() }
+            $beforeRetry = $winRmDone
             $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone $winRmDone
             Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
+            if ($winRmDone -eq $beforeRetry) {
+                Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
+            }
         }
 
         Complete-RunStage -Name 'WinRM inventory' -Detail ("{0}/{1} host(s) via WinRM" -f $winRmDone, $alive.Count)
 
-        $fallback = @($alive | Where-Object { -not $_.InventoryMethod })
+        $fallback = New-Object System.Collections.Generic.List[object]
+        foreach ($rec in $alive) {
+            if (-not $rec.InventoryMethod) { $fallback.Add($rec) }
+        }
         Write-RunStage -Name 'Fallback inventory' -Detail $(if ($fallback.Count -gt 0) { "{0} host(s) via WMI / Remote Registry" -f $fallback.Count } else { 'none needed' })
         if ($fallback.Count -gt 0) {
             Write-Host ("WinRM failed on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
