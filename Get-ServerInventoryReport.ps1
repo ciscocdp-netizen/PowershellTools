@@ -404,6 +404,8 @@ function New-ComputerRecord {
     }
 }
 
+$script:AdPropertyList = $null
+
 $script:TemplateColumns = @(
     'Name', 'Enabled', 'UACChangeTime', 'UACChangeServer', 'OperatingSystem',
     'LastLogon', 'LastLogonChangeTime', 'LastLogonChangeServer',
@@ -601,27 +603,64 @@ function Set-RecordTarget {
     if (-not [string]::IsNullOrWhiteSpace($ip)) { [void]$candidates.Add($ip.Trim()) }
     if (-not [string]::IsNullOrWhiteSpace($nm) -and -not (Test-LooksLikeDn $nm)) { [void]$candidates.Add($nm.Trim()) }
 
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $target = ''
+    $Record.Target = ''
     foreach ($c in $candidates) {
-        if ($seen.Add($c)) { $target = $c; break }
+        if (-not [string]::IsNullOrWhiteSpace([string]$c)) {
+            $Record.Target = [string]$c
+            break
+        }
     }
-    $Record.Target = $target
 }
 
 function Get-AdComputerProperties {
-    @(
+    param([switch]$IncludeOptional)
+    $core = @(
         'DNSHostName', 'Enabled', 'LastLogonTimestamp', 'LastLogonDate', 'LastLogon',
-        'PwdLastSet', 'PasswordLastSet', 'whenChanged', 'whenCreated', 'Created', 'Modified',
+        'PwdLastSet', 'PasswordLastSet', 'whenChanged', 'whenCreated',
         'CanonicalName', 'OperatingSystem', 'OperatingSystemVersion', 'OperatingSystemServicePack',
         'IPv4Address', 'Description', 'DistinguishedName', 'SamAccountName',
         'userAccountControl', 'servicePrincipalName', 'MemberOf', 'PrimaryGroupID', 'SIDHistory',
         'TrustedForDelegation', 'TrustedToAuthForDelegation', 'PasswordNeverExpires',
         'LockedOut', 'AccountExpirationDate', 'logonCount', 'Location', 'ManagedBy',
-        'ObjectSID', 'ObjectClass',
-        'ms-Mcs-AdmPwdExpirationTime', 'msLAPS-PasswordExpirationTime',
+        'ObjectSID', 'ObjectClass'
+    )
+    if (-not $IncludeOptional) { return $core }
+    return $core + @(
+        'ms-Mcs-AdmPwdExpirationTime',
+        'msLAPS-PasswordExpirationTime',
         'msDS-ExternalDirectoryObjectId'
     )
+}
+
+function Invoke-GetADComputer {
+    param([hashtable]$Parameters)
+
+    $p = [hashtable]$Parameters.Clone()
+    $sets = New-Object System.Collections.ArrayList
+    if ($script:AdPropertyList) {
+        [void]$sets.Add($script:AdPropertyList)
+    } else {
+        [void]$sets.Add((Get-AdComputerProperties -IncludeOptional))
+        [void]$sets.Add((Get-AdComputerProperties))
+    }
+
+    $lastErr = $null
+    foreach ($set in $sets) {
+        $p['Properties'] = @($set)
+        try {
+            $result = @(Get-ADComputer @p)
+            $script:AdPropertyList = @($set)
+            return $result
+        } catch {
+            $lastErr = $_
+            $script:AdPropertyList = $null
+            if ($sets.Count -gt 1) {
+                Write-Warning "AD does not support one or more optional attributes ($($_.Exception.Message)). Retrying with the core property set."
+            }
+        }
+    }
+    if ($lastErr) { throw $lastErr.Exception }
+    return @()
 }
 
 function Get-OriginatingServerName {
@@ -891,7 +930,13 @@ function Select-DomainInteractive {
 }
 
 function Get-RecommendedCsvKeyField {
-    param([string[]]$Headers)
+    param($Headers)
+    $headerList = New-Object System.Collections.ArrayList
+    foreach ($h in $Headers) {
+        if ($null -ne $h -and -not [string]::IsNullOrWhiteSpace([string]$h)) {
+            [void]$headerList.Add([string]$h)
+        }
+    }
     $preferred = @(
         'DNSHostName', 'dNSHostName', 'FQDN', 'HostName',
         'Name', 'ComputerName', 'CN',
@@ -899,44 +944,53 @@ function Get-RecommendedCsvKeyField {
         'DistinguishedName', 'DN'
     )
     foreach ($p in $preferred) {
-        $hit = @($Headers | Where-Object { $_ -ieq $p } | Select-Object -First 1)
-        if ($hit.Count -gt 0 -and $hit[0]) { return [string]$hit[0] }
+        foreach ($h in $headerList) {
+            if ($h -ieq $p) { return $h }
+        }
     }
-    if ($Headers.Count -gt 0) { return [string]$Headers[0] }
+    if ($headerList.Count -gt 0) { return [string]$headerList[0] }
     return 'Name'
 }
 
 function Select-CsvKeyFieldInteractive {
     param(
-        [string[]]$Headers,
-        [object[]]$Records,
+        $Headers,
+        $Records,
         [string]$Default
     )
 
-    if ($null -eq $Headers -or $Headers.Count -eq 0) {
+    $headerList = New-Object System.Collections.ArrayList
+    foreach ($h in $Headers) {
+        if ($null -ne $h -and -not [string]::IsNullOrWhiteSpace([string]$h)) {
+            [void]$headerList.Add([string]$h)
+        }
+    }
+    if ($headerList.Count -eq 0) {
         throw 'CSV has no header row to key on.'
     }
     if ([string]::IsNullOrWhiteSpace($Default)) {
-        $Default = Get-RecommendedCsvKeyField -Headers $Headers
+        $Default = Get-RecommendedCsvKeyField -Headers $headerList
     }
 
     Write-Host ''
     Write-Host 'Select the CSV field to key on (identity for AD lookup and inventory):' -ForegroundColor Cyan
-    for ($i = 0; $i -lt $Headers.Count; $i++) {
-        $h = $Headers[$i]
+    for ($i = 0; $i -lt $headerList.Count; $i++) {
+        $h = [string]$headerList[$i]
         $mark = ''
         if ($h -ieq $Default) { $mark = '  [recommended]' }
         $samples = New-Object System.Collections.ArrayList
-        foreach ($rec in @($Records)) {
-            $v = Get-RecordCsvValue -Record $rec -Header $h
-            if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
-                [void]$samples.Add([string]$v)
+        if ($null -ne $Records) {
+            foreach ($rec in $Records) {
+                $v = Get-RecordCsvValue -Record $rec -Header $h
+                if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
+                    [void]$samples.Add([string]$v)
+                }
+                if ($samples.Count -ge 2) { break }
             }
-            if ($samples.Count -ge 2) { break }
         }
         $sampleText = ''
         if ($samples.Count -gt 0) { $sampleText = '  e.g. ' + ($samples -join ', ') }
-        Write-Host ("  {0,2}. {1}{2}{3}" -f ($i + 1), $h, $mark, $sampleText)
+        Write-Host ('  {0,2}. {1}{2}{3}' -f ($i + 1), $h, $mark, $sampleText)
     }
 
     $raw = Read-Host "Enter number or field name [$Default]"
@@ -944,13 +998,14 @@ function Select-CsvKeyFieldInteractive {
 
     $n = 0
     if ([int]::TryParse($raw, [ref]$n)) {
-        if ($n -ge 1 -and $n -le $Headers.Count) { return $Headers[$n - 1] }
+        if ($n -ge 1 -and $n -le $headerList.Count) { return [string]$headerList[$n - 1] }
     }
 
-    $hit = $Headers | Where-Object { $_ -ieq $raw } | Select-Object -First 1
-    if ($hit) { return $hit }
+    foreach ($h in $headerList) {
+        if ($h -ieq $raw) { return [string]$h }
+    }
 
-    throw "CSV field '$raw' was not found in the file. Choose one of: $($Headers -join ', ')"
+    throw "CSV field '$raw' was not found in the file. Choose one of: $($headerList -join ', ')"
 }
 
 function Resolve-AdComputerByKey {
@@ -1000,7 +1055,7 @@ function Resolve-AdComputerByKey {
 function Write-WorksheetFromObjects {
     param(
         $Worksheet,
-        [object[]]$Objects,
+        $Objects,
         [string[]]$Columns,
         [string[]]$DateColumns,
         [string]$ActivityName
@@ -1246,7 +1301,7 @@ $script:RemoteInventoryBlock = {
 
 function Invoke-ParallelPing {
     param(
-        [object[]]$Records,
+        $Records,
         [int]$TimeoutMs
     )
 
@@ -1623,7 +1678,7 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
     Write-Host ("Loaded {0} computer row(s) from CSV." -f $records.Count)
 
     if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not $PSBoundParameters.ContainsKey('CsvKeyField')) {
-        $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records @($records) -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
+        $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records $records -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
     } else {
         $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField } | Select-Object -First 1)
         if ($resolvedKey.Count -eq 0 -or -not $resolvedKey[0]) {
@@ -1698,16 +1753,20 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
 }
 
 $adParamsBase = @{
-    Server     = $Server
-    Properties = Get-AdComputerProperties
+    Server      = $Server
     ErrorAction = 'Stop'
 }
 if ($SearchBase) { $adParamsBase['SearchBase'] = $SearchBase }
 if ($Credential) { $adParamsBase['Credential'] = $Credential }
 if ($Domain -and -not $Server) { $adParamsBase['Server'] = $Domain }
 
-if ($adAvailable -and $records.Count -eq 0) {
-    Write-Host "Querying AD computer objects on $Server ..." -ForegroundColor Cyan
+if ($records.Count -eq 0 -and ($source -eq 'Csv' -or $source -eq 'Names')) {
+    Write-Warning 'No computer rows remained after applying the identity key. Check the CSV key field and try again.'
+    return
+}
+
+if ($adAvailable -and $records.Count -eq 0 -and $source -eq 'AD') {
+    Write-Host "Querying AD computer objects in $Domain on $Server ..." -ForegroundColor Cyan
     $filter = '*'
     if ($ServersOnly -and $EnabledOnly) {
         $filter = "OperatingSystem -like '*Server*' -and Enabled -eq 'True'"
@@ -1718,7 +1777,7 @@ if ($adAvailable -and $records.Count -eq 0) {
     }
     $adParams = [hashtable]$adParamsBase.Clone()
     $adParams['Filter'] = $filter
-    $adObjects = @(Get-ADComputer @adParams)
+    $adObjects = @(Invoke-GetADComputer -Parameters $adParams)
     Write-Host ("Found {0} AD computer object(s)." -f $adObjects.Count)
     foreach ($obj in $adObjects) {
         $rec = New-ComputerRecord
@@ -1740,7 +1799,7 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     if ($indexParams.ContainsKey('SearchBase')) { $indexParams.Remove('SearchBase') }
     $allAd = @()
     try {
-        $allAd = @(Get-ADComputer @indexParams)
+        $allAd = @(Invoke-GetADComputer -Parameters $indexParams)
     } catch {
         Write-Warning "AD index query failed: $($_.Exception.Message)"
     }
@@ -1781,18 +1840,17 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
                     $fltParams = @{
                         Filter      = "DNSHostName -eq '$filterVal'"
                         Server      = $Server
-                        Properties  = Get-AdComputerProperties
                         ErrorAction = 'Stop'
                     }
                     if ($Credential) { $fltParams['Credential'] = $Credential }
-                    $adObj = Get-ADComputer @fltParams | Select-Object -First 1
+                    $adObj = @(Invoke-GetADComputer -Parameters $fltParams) | Select-Object -First 1
                 } catch { $adObj = $null }
             }
             if ($null -eq $adObj -and $identity -and $kind -ne 'IP') {
                 try {
-                    $idParams = @{ Identity = $identity; Server = $Server; Properties = Get-AdComputerProperties; ErrorAction = 'Stop' }
+                    $idParams = @{ Identity = $identity; Server = $Server; ErrorAction = 'Stop' }
                     if ($Credential) { $idParams['Credential'] = $Credential }
-                    $adObj = Get-ADComputer @idParams
+                    $adObj = @(Invoke-GetADComputer -Parameters $idParams) | Select-Object -First 1
                 } catch { $adObj = $null }
             }
         }
