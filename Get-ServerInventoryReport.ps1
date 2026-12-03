@@ -15,14 +15,17 @@
          replication metadata for UAC / lastLogonTimestamp / pwdLastSet).
       3. Parallel ICMP ping.
       4. Live inventory of reachable hosts:
-           - WinRM first (hardware + installed software in one hop).
+           - WinRM first (hardware + installed software + Windows roles in one hop).
              Certificate errors are ignored (self-signed, CN mismatch, untrusted CA).
-           - WMI/CIM DCOM fallback for hardware
+           - WMI/CIM DCOM fallback for hardware and Win32_ServerFeature roles
            - Remote Registry (RPC) fallback for software
          Software is read from Uninstall registry keys (not Win32_Product).
+         Roles come from Get-WindowsFeature (Role / Role Service / Feature) when
+         Server Manager is present, otherwise Win32_ServerFeature.
       5. Excel output using ADComputerReportTemplateUAC.xlsx:
            Computers          - template columns plus live/AD extras
            SoftwareInventory  - one row per installed application
+           RolesInventory     - one row per installed Windows role / feature
            ServerStatus       - ping / inventory outcome per computer
            Summary            - run totals
 
@@ -90,6 +93,9 @@
 
 .PARAMETER SkipHardwareInventory
     Collect ping + software but skip hardware / OS CIM data.
+
+.PARAMETER SkipRolesInventory
+    Collect ping + hardware/software but skip Windows Server roles / features.
 
 .PARAMETER IncludeSystemComponents
     Include Uninstall keys with SystemComponent=1.
@@ -174,6 +180,8 @@ param(
     [switch]$SkipSoftwareInventory,
 
     [switch]$SkipHardwareInventory,
+
+    [switch]$SkipRolesInventory,
 
     [switch]$IncludeSystemComponents,
 
@@ -400,7 +408,10 @@ function New-ComputerRecord {
         LastBootTime                  = $null
         UptimeDays                    = $null
         DomainRole                    = ''
+        InstalledRoles                = ''
         WindowsFeatures               = ''
+        RoleCount                     = $null
+        FeatureCount                  = $null
         HotfixCount                   = $null
         Shares                        = ''
         InventoryMethod               = ''
@@ -445,7 +456,8 @@ $script:ComputerColumns = $script:TemplateColumns + @(
     'Ping', 'PingIP', 'LiveIPs', 'MACAddress', 'OSArchitecture',
     'Manufacturer', 'Model', 'SerialNumber', 'BIOSVersion', 'Processor',
     'Cores', 'LogicalProcessors', 'RAMGB', 'DiskC_SizeGB', 'DiskC_FreeGB',
-    'LastBootTime', 'UptimeDays', 'DomainRole', 'WindowsFeatures', 'HotfixCount',
+    'LastBootTime', 'UptimeDays', 'DomainRole', 'InstalledRoles', 'WindowsFeatures',
+    'RoleCount', 'FeatureCount', 'HotfixCount',
     'Shares', 'InventoryMethod', 'AppCount', 'InventoryError'
 )
 
@@ -1337,12 +1349,13 @@ function Write-WorksheetFromObjects {
     try { $Worksheet.View.FreezePanes(2, 1) } catch { }
 }
 
-# Remote inventory: hardware + Uninstall-hive software in one hop
+# Remote inventory: hardware + Uninstall-hive software + Server Manager roles in one hop
 $script:RemoteInventoryBlock = {
     param(
         [bool]$IncludeSys,
         [bool]$DoSoftware,
-        [bool]$DoHardware
+        [bool]$DoHardware,
+        [bool]$DoRoles
     )
 
     function Get-CimOrWmi {
@@ -1384,7 +1397,10 @@ $script:RemoteInventoryBlock = {
         OSArchitecture    = ''
         LiveIPs           = ''
         MACAddress        = ''
+        InstalledRoles    = ''
         WindowsFeatures   = ''
+        RoleCount         = $null
+        FeatureCount      = $null
         HotfixCount       = $null
         Shares            = ''
         HardwareError     = ''
@@ -1462,13 +1478,6 @@ $script:RemoteInventoryBlock = {
         } catch { }
 
         try {
-            if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
-                $installed = @(Get-WindowsFeature -ErrorAction SilentlyContinue | Where-Object { $_.Installed })
-                $marker.WindowsFeatures = ($installed | ForEach-Object { $_.Name }) -join '; '
-            }
-        } catch { }
-
-        try {
             $marker.HotfixCount = @(Get-HotFix -ErrorAction SilentlyContinue).Count
         } catch { }
 
@@ -1502,6 +1511,7 @@ $script:RemoteInventoryBlock = {
                     if ($v.PSObject.Properties[$n]) { [string]$v.$n } else { '' }
                 }
                 [void]$apps.Add([PSCustomObject]@{
+                    Kind            = 'Software'
                     DisplayName     = $dn.Trim()
                     DisplayVersion  = & $get 'DisplayVersion'
                     Publisher       = & $get 'Publisher'
@@ -1515,8 +1525,83 @@ $script:RemoteInventoryBlock = {
         $marker.AppCount = $apps.Count
     }
 
+    $roleRows = New-Object System.Collections.ArrayList
+    if ($DoRoles) {
+        function Get-RemoteProp {
+            param($Object, [string]$Name)
+            if ($null -eq $Object) { return '' }
+            try {
+                $p = $Object.PSObject.Properties[$Name]
+                if ($p -and $null -ne $p.Value) { return [string]$p.Value }
+            } catch { }
+            return ''
+        }
+
+        try { Import-Module ServerManager -ErrorAction SilentlyContinue | Out-Null } catch { }
+
+        $gotFeatures = $false
+        try {
+            if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
+                $installed = @(Get-WindowsFeature -ErrorAction SilentlyContinue | Where-Object { $_.Installed })
+                foreach ($f in $installed) {
+                    $nm = Get-RemoteProp $f 'Name'
+                    $dn = Get-RemoteProp $f 'DisplayName'
+                    if (-not $nm -and -not $dn) { continue }
+                    [void]$roleRows.Add([PSCustomObject]@{
+                        Kind         = 'Role'
+                        Name         = $nm
+                        DisplayName  = $dn
+                        FeatureType  = Get-RemoteProp $f 'FeatureType'
+                        Parent       = Get-RemoteProp $f 'Parent'
+                        Path         = Get-RemoteProp $f 'Path'
+                        InstallState = Get-RemoteProp $f 'InstallState'
+                    })
+                }
+                $gotFeatures = $true
+            }
+        } catch { }
+
+        if (-not $gotFeatures -or $roleRows.Count -eq 0) {
+            try {
+                $sf = @(Get-CimOrWmi -Class 'Win32_ServerFeature')
+                foreach ($f in $sf) {
+                    $dn = Get-RemoteProp $f 'Name'
+                    $id = Get-RemoteProp $f 'ID'
+                    if (-not $dn -and -not $id) { continue }
+                    [void]$roleRows.Add([PSCustomObject]@{
+                        Kind         = 'Role'
+                        Name         = $(if ($id) { $id } else { $dn })
+                        DisplayName  = $dn
+                        FeatureType  = 'ServerFeature'
+                        Parent       = Get-RemoteProp $f 'ParentID'
+                        Path         = ''
+                        InstallState = 'Installed'
+                    })
+                }
+            } catch { }
+        }
+
+        $roleNames = New-Object System.Collections.ArrayList
+        $allNames = New-Object System.Collections.ArrayList
+        foreach ($r in $roleRows) {
+            $label = if ($r.Name) { [string]$r.Name } else { [string]$r.DisplayName }
+            if ($label) { [void]$allNames.Add($label) }
+            if ([string]$r.FeatureType -eq 'Role' -and $label) { [void]$roleNames.Add($label) }
+        }
+        if ($roleNames.Count -gt 0) {
+            $marker.InstalledRoles = (@($roleNames) | Select-Object -Unique) -join '; '
+            $marker.RoleCount = $roleNames.Count
+        } else {
+            $marker.InstalledRoles = (@($allNames) | Select-Object -Unique) -join '; '
+            $marker.RoleCount = $roleRows.Count
+        }
+        $marker.WindowsFeatures = (@($allNames) | Select-Object -Unique) -join '; '
+        $marker.FeatureCount = $roleRows.Count
+    }
+
     [PSCustomObject]$marker
     $apps
+    $roleRows
 }
 
 function Invoke-ParallelPing {
@@ -1664,7 +1749,9 @@ function Import-WinRMInventoryRaw {
         $RawItems,
         $TargetMap,
         $SoftwareList,
+        $RolesList,
         [bool]$DoSoftware,
+        [bool]$DoRoles,
         [int]$AliveCount,
         [int]$AlreadyDone
     )
@@ -1682,7 +1769,26 @@ function Import-WinRMInventoryRaw {
             $rec.InventoryError = ''
             Apply-HardwareMarker -Record $rec -Item $item
             $done++
-            Update-RunProgress -Stage 'WinRM inventory' -Current $done -Total $AliveCount -Item $rec.Name -Stats ("apps $($rec.AppCount)")
+            $stats = "apps $($rec.AppCount)"
+            if ($null -ne $rec.RoleCount) { $stats = "$stats  roles $($rec.RoleCount)" }
+            Update-RunProgress -Stage 'WinRM inventory' -Current $done -Total $AliveCount -Item $rec.Name -Stats $stats
+            continue
+        }
+        $kind = [string](Get-PropValue $item 'Kind')
+        if ($DoRoles -and $kind -eq 'Role') {
+            [void]$RolesList.Add([PSCustomObject]@{
+                ComputerName    = $rec.Name
+                DNSHostName     = $rec.DNSHostName
+                IPAddress       = $rec.PingIP
+                OperatingSystem = $rec.OperatingSystem
+                Name            = Get-PropValue $item 'Name'
+                DisplayName     = Get-PropValue $item 'DisplayName'
+                FeatureType     = Get-PropValue $item 'FeatureType'
+                Parent          = Get-PropValue $item 'Parent'
+                Path            = Get-PropValue $item 'Path'
+                InstallState    = Get-PropValue $item 'InstallState'
+                Method          = 'WinRM'
+            })
             continue
         }
         if ($DoSoftware -and (Get-PropValue $item 'DisplayName')) {
@@ -1787,6 +1893,54 @@ function Invoke-WmiHardwareFallback {
     return $true
 }
 
+function Invoke-WmiRolesFallback {
+    param($Record, $Credential, $Results)
+
+    $t = $Record.Target
+    $wmi = @{ ComputerName = $t; ErrorAction = 'Stop' }
+    if ($Credential) { $wmi['Credential'] = $Credential }
+
+    try {
+        $feats = @(Get-WmiObject -Class Win32_ServerFeature @wmi)
+    } catch {
+        return $false
+    }
+
+    $allNames = New-Object System.Collections.ArrayList
+    foreach ($f in $feats) {
+        $dn = [string]$f.Name
+        $id = $null
+        try { $id = [string]$f.ID } catch { $id = '' }
+        if ([string]::IsNullOrWhiteSpace($dn) -and [string]::IsNullOrWhiteSpace($id)) { continue }
+        $parent = ''
+        try { $parent = [string]$f.ParentID } catch { $parent = '' }
+        [void]$Results.Add([PSCustomObject]@{
+            ComputerName    = $Record.Name
+            DNSHostName     = $Record.DNSHostName
+            IPAddress       = $Record.PingIP
+            OperatingSystem = $Record.OperatingSystem
+            Name            = $(if ($id) { $id } else { $dn })
+            DisplayName     = $dn
+            FeatureType     = 'ServerFeature'
+            Parent          = $parent
+            Path            = ''
+            InstallState    = 'Installed'
+            Method          = 'WMI'
+        })
+        $label = if ($dn) { $dn } else { $id }
+        if ($label) { [void]$allNames.Add($label) }
+    }
+
+    $joined = (@($allNames) | Select-Object -Unique) -join '; '
+    if ($joined) {
+        $Record.InstalledRoles = $joined
+        $Record.WindowsFeatures = $joined
+    }
+    $Record.RoleCount = $allNames.Count
+    $Record.FeatureCount = $allNames.Count
+    return $true
+}
+
 function Invoke-RemoteRegistrySoftware {
     param($Record, [bool]$IncludeSys, $Results)
 
@@ -1863,6 +2017,7 @@ function Apply-HardwareMarker {
         OSArchitecture    = 'OSArchitecture'
         LiveIPs           = 'LiveIPs'
         MACAddress        = 'MACAddress'
+        InstalledRoles    = 'InstalledRoles'
         WindowsFeatures   = 'WindowsFeatures'
         HotfixCount       = 'HotfixCount'
         Shares            = 'Shares'
@@ -1877,6 +2032,10 @@ function Apply-HardwareMarker {
     if ($osVer) { Merge-RecordProperty $Record 'OSVersion' $osVer }
     $appCount = Get-PropValue $Item 'AppCount'
     if ($null -ne $appCount) { $Record.AppCount = [int]$appCount }
+    $roleCount = Get-PropValue $Item 'RoleCount'
+    if ($null -ne $roleCount) { $Record.RoleCount = [int]$roleCount }
+    $featureCount = Get-PropValue $Item 'FeatureCount'
+    if ($null -ne $featureCount) { $Record.FeatureCount = [int]$featureCount }
     $hwErr = Get-PropValue $Item 'HardwareError'
     if ($hwErr) {
         $prev = [string]$Record.InventoryError
@@ -2019,7 +2178,7 @@ if ($fullWizard) {
         $SkipReplicationMetadata = -not (Confirm-Yes 'Include AD replication metadata (UAC/logon/password change DC)? Slow on large lists.' $true)
     }
     if (-not $PSBoundParameters.ContainsKey('SkipLiveInventory')) {
-        $SkipLiveInventory = -not (Confirm-Yes 'Ping hosts and collect live hardware/software inventory?' $true)
+        $SkipLiveInventory = -not (Confirm-Yes 'Ping hosts and collect live hardware, software, and Windows-role inventory?' $true)
     }
 }
 
@@ -2339,6 +2498,7 @@ if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata -and
 # ---------------------------------------------------------------------------
 
 $software = New-Object System.Collections.ArrayList
+$roles = New-Object System.Collections.ArrayList
 
 if (-not $SkipLiveInventory) {
     $liveCandidates = $records
@@ -2365,8 +2525,9 @@ if (-not $SkipLiveInventory) {
 
     $doSw = -not $SkipSoftwareInventory
     $doHw = -not $SkipHardwareInventory
+    $doRoles = -not $SkipRolesInventory
 
-    if ($alive.Count -gt 0 -and ($doSw -or $doHw)) {
+    if ($alive.Count -gt 0 -and ($doSw -or $doHw -or $doRoles)) {
         Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}, certificate errors ignored" -f $alive.Count, $ThrottleLimit)
         Write-Host 'Collecting live inventory over WinRM (certificate errors ignored)...' -ForegroundColor Cyan
         Enable-WinRMSkipCertificateErrors
@@ -2381,7 +2542,7 @@ if (-not $SkipLiveInventory) {
         $icParams = @{
             ComputerName  = Get-WinRMTargetNames -Records $alive
             ScriptBlock   = $script:RemoteInventoryBlock
-            ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$doSw, [bool]$doHw)
+            ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$doSw, [bool]$doHw, [bool]$doRoles)
             ThrottleLimit = $ThrottleLimit
             ErrorAction   = 'SilentlyContinue'
             ErrorVariable = 'wsmanErrors'
@@ -2397,7 +2558,7 @@ if (-not $SkipLiveInventory) {
         try { $raw = @(Invoke-Command @icParams) } catch { $winRmCaught = $_.Exception.Message; $raw = @() }
         Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
 
-        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone 0
+        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $alive.Count -AlreadyDone 0
         Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
         if ($winRmDone -eq 0) {
             Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
@@ -2419,7 +2580,7 @@ if (-not $SkipLiveInventory) {
             $winRmCaught = $null
             try { $rawSsl = @(Invoke-Command @icSsl) } catch { $winRmCaught = $_.Exception.Message; $rawSsl = @() }
             $beforeRetry = $winRmDone
-            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -DoSoftware $doSw -AliveCount $alive.Count -AlreadyDone $winRmDone
+            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $alive.Count -AlreadyDone $winRmDone
             Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
             if ($winRmDone -eq $beforeRetry) {
                 Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
@@ -2443,10 +2604,13 @@ if (-not $SkipLiveInventory) {
             Write-Host ("  Fallback {0}/{1}: {2}" -f $fbIndex, $fallback.Count, $rec.Target)
             $hwOk = $false
             $swOk = $false
+            $roleOk = $false
             if ($doHw) { $hwOk = Invoke-WmiHardwareFallback -Record $rec -Credential $Credential }
             if ($doSw) { $swOk = Invoke-RemoteRegistrySoftware -Record $rec -IncludeSys $IncludeSystemComponents -Results $software }
+            if ($doRoles) { $roleOk = Invoke-WmiRolesFallback -Record $rec -Credential $Credential -Results $roles }
             if ($hwOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'WMI' }
-            if (-not $hwOk -and -not $swOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
+            elseif ($roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'WMI' }
+            if (-not $hwOk -and -not $swOk -and -not $roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
         }
 
         foreach ($rec in $alive) {
@@ -2482,6 +2646,7 @@ $domainTag = if ($Domain) { ($Domain -replace '[^A-Za-z0-9\.\-]', '_') } else { 
 $excelPath  = Join-Path $OutputFolder ("ServerInventory_{0}_{1}.xlsx" -f $domainTag, $stamp)
 $compCsvOut = Join-Path $OutputFolder ("Computers_{0}_{1}.csv" -f $domainTag, $stamp)
 $invCsvOut  = Join-Path $OutputFolder ("SoftwareInventory_{0}_{1}.csv" -f $domainTag, $stamp)
+$rolesCsvOut = Join-Path $OutputFolder ("RolesInventory_{0}_{1}.csv" -f $domainTag, $stamp)
 $statusCsvOut = Join-Path $OutputFolder ("ServerStatus_{0}_{1}.csv" -f $domainTag, $stamp)
 
 $exportColumns = New-Object 'System.Collections.Generic.List[string]'
@@ -2490,12 +2655,19 @@ foreach ($h in $extraHeaders) {
     if (-not ($exportColumns | Where-Object { $_ -ieq $h })) { [void]$exportColumns.Add($h) }
 }
 
-Update-RunProgress -Stage 'Write reports' -Current 1 -Total 5 -Item 'Computers CSV'
+Update-RunProgress -Stage 'Write reports' -Current 1 -Total 6 -Item 'Computers CSV'
 $records | Select-Object -Property @($exportColumns.ToArray() + @('Target')) |
     Export-Csv -Path $compCsvOut -NoTypeInformation -Encoding UTF8
 
-Update-RunProgress -Stage 'Write reports' -Current 2 -Total 5 -Item 'Software CSV'
+Update-RunProgress -Stage 'Write reports' -Current 2 -Total 6 -Item 'Software CSV'
 $software | Export-Csv -Path $invCsvOut -NoTypeInformation -Encoding UTF8
+
+$roleColNames = @(
+    'ComputerName', 'DNSHostName', 'IPAddress', 'OperatingSystem',
+    'Name', 'DisplayName', 'FeatureType', 'Parent', 'Path', 'InstallState', 'Method'
+)
+Update-RunProgress -Stage 'Write reports' -Current 3 -Total 6 -Item 'Roles CSV'
+$roles | Export-Csv -Path $rolesCsvOut -NoTypeInformation -Encoding UTF8
 
 $statusRows = @(
     $records | ForEach-Object {
@@ -2507,13 +2679,14 @@ $statusRows = @(
             Ping            = $_.Ping
             Method          = $_.InventoryMethod
             AppCount        = $_.AppCount
+            RoleCount       = $_.RoleCount
             Error           = $_.InventoryError
             Enabled         = $_.Enabled
             IsServer        = $_.IsServer
         }
     }
 )
-Update-RunProgress -Stage 'Write reports' -Current 3 -Total 5 -Item 'Status CSV'
+Update-RunProgress -Stage 'Write reports' -Current 4 -Total 6 -Item 'Status CSV'
 $statusRows | Export-Csv -Path $statusCsvOut -NoTypeInformation -Encoding UTF8
 
 $excelOk = $false
@@ -2539,7 +2712,7 @@ try {
         $ws.DeleteRow(2, $ws.Dimension.End.Row - 1)
     }
 
-    Update-RunProgress -Stage 'Write reports' -Current 4 -Total 5 -Item 'Excel Computers sheet'
+    Update-RunProgress -Stage 'Write reports' -Current 5 -Total 6 -Item 'Excel Computers sheet'
     Write-Host 'Writing Computers worksheet...' -ForegroundColor Cyan
     $colNames = @($exportColumns)
     # Keep template header cells 1-15; fill / extend the rest
@@ -2558,7 +2731,7 @@ try {
     foreach ($r in $records) {
         $writeIndex++
         if ($writeIndex % 10 -eq 0 -or $writeIndex -eq $totalWrite -or $writeIndex -eq 1) {
-            Update-RunProgress -Stage 'Write reports' -Current 4 -Total 5 -Item $r.Name -Stats ("Excel row $writeIndex/$totalWrite")
+            Update-RunProgress -Stage 'Write reports' -Current 5 -Total 6 -Item $r.Name -Stats ("Excel row $writeIndex/$totalWrite")
         }
         for ($c = 0; $c -lt $colNames.Count; $c++) {
             $name = $colNames[$c]
@@ -2569,7 +2742,7 @@ try {
         }
         $rowIndex++
     }
-    Update-RunProgress -Stage 'Write reports' -Current 5 -Total 5 -Item 'Excel save'
+    Update-RunProgress -Stage 'Write reports' -Current 6 -Total 6 -Item 'Excel save'
 
     for ($c = 0; $c -lt $colNames.Count; $c++) {
         if ($script:DateColumns -notcontains $colNames[$c]) { continue }
@@ -2599,9 +2772,14 @@ try {
     $existingSoft = $package.Workbook.Worksheets['SoftwareInventory']
     if ($existingSoft) { $package.Workbook.Worksheets.Delete('SoftwareInventory') }
     $wsSoft = $package.Workbook.Worksheets.Add('SoftwareInventory')
-    Write-WorksheetFromObjects -Worksheet $wsSoft -Objects @($software) -Columns $swNames -DateColumns @() -ActivityName 'Writing software rows'
+    Write-WorksheetFromObjects -Worksheet $wsSoft -Objects $software -Columns $swNames -DateColumns @() -ActivityName 'Writing software rows'
 
-    $stNames = @('ComputerName', 'Target', 'OperatingSystem', 'IPAddress', 'Ping', 'Method', 'AppCount', 'Error', 'Enabled', 'IsServer')
+    $existingRoles = $package.Workbook.Worksheets['RolesInventory']
+    if ($existingRoles) { $package.Workbook.Worksheets.Delete('RolesInventory') }
+    $wsRoles = $package.Workbook.Worksheets.Add('RolesInventory')
+    Write-WorksheetFromObjects -Worksheet $wsRoles -Objects $roles -Columns $roleColNames -DateColumns @() -ActivityName 'Writing role rows'
+
+    $stNames = @('ComputerName', 'Target', 'OperatingSystem', 'IPAddress', 'Ping', 'Method', 'AppCount', 'RoleCount', 'Error', 'Enabled', 'IsServer')
     $existingStatus = $package.Workbook.Worksheets['ServerStatus']
     if ($existingStatus) { $package.Workbook.Worksheets.Delete('ServerStatus') }
     $wsStatus = $package.Workbook.Worksheets.Add('ServerStatus')
@@ -2631,14 +2809,17 @@ try {
         [PSCustomObject]@{ Property = 'Inventoried';            Value = $invOk }
         [PSCustomObject]@{ Property = 'PingedButFailed';        Value = $invFail }
         [PSCustomObject]@{ Property = 'SoftwareRows';           Value = $software.Count }
+        [PSCustomObject]@{ Property = 'RoleRows';               Value = $roles.Count }
         [PSCustomObject]@{ Property = 'ServersOnly';            Value = [bool]$ServersOnly }
         [PSCustomObject]@{ Property = 'EnabledOnly';            Value = [bool]$EnabledOnly }
         [PSCustomObject]@{ Property = 'SkipAdLookup';           Value = [bool]$SkipAdLookup }
         [PSCustomObject]@{ Property = 'SkipReplicationMetadata'; Value = [bool]$SkipReplicationMetadata }
         [PSCustomObject]@{ Property = 'SkipLiveInventory';      Value = [bool]$SkipLiveInventory }
+        [PSCustomObject]@{ Property = 'SkipRolesInventory';     Value = [bool]$SkipRolesInventory }
         [PSCustomObject]@{ Property = 'Workbook';               Value = $excelPath }
         [PSCustomObject]@{ Property = 'ComputersCsv';           Value = $compCsvOut }
         [PSCustomObject]@{ Property = 'SoftwareCsv';            Value = $invCsvOut }
+        [PSCustomObject]@{ Property = 'RolesCsv';               Value = $rolesCsvOut }
         [PSCustomObject]@{ Property = 'StatusCsv';              Value = $statusCsvOut }
     )
     Write-WorksheetFromObjects -Worksheet $wsSum -Objects $summaryRows -Columns @('Property', 'Value') -DateColumns @() -ActivityName $null
@@ -2671,8 +2852,10 @@ Write-Host "No ping reply       : $noPing"
 Write-Host "Inventoried         : $ok"
 Write-Host "Pinged but failed   : $failed"
 Write-Host "Software rows       : $($software.Count)"
+Write-Host "Role rows           : $($roles.Count)"
 Write-Host "Computers CSV       : $compCsvOut"
 Write-Host "Software CSV        : $invCsvOut"
+Write-Host "Roles CSV           : $rolesCsvOut"
 Write-Host "Status CSV          : $statusCsvOut"
 if ($excelOk) {
     Write-Host "Excel workbook      : $excelPath" -ForegroundColor Green

@@ -1,15 +1,16 @@
 # Get-ServerInventoryReport
 
-Combines **AD computer reporting** (UAC / last logon / password metadata, formatted Excel template) with **live server inventory** (ping, hardware, installed software). Computers can come from a CSV, a name list, or an AD query.
+Combines **AD computer reporting** (UAC / last logon / password metadata, formatted Excel template) with **live server inventory** (ping, hardware, installed software, Windows roles). Computers can come from a CSV, a name list, or an AD query.
 
 ## What you get
 
-One timestamped Excel workbook (plus CSV copies) with four sheets:
+One timestamped Excel workbook (plus CSV copies) with five sheets:
 
 | Sheet | Contents |
 |---|---|
-| **Computers** | Template columns (Name, Enabled, UAC change, last logon, password, OU, DN, ...) plus CSV/AD extras and live data (ping, RAM, serial, disks, shares, roles, app count, ...) |
+| **Computers** | Template columns (Name, Enabled, UAC change, last logon, password, OU, DN, ...) plus CSV/AD extras and live data (ping, RAM, serial, disks, shares, installed roles, app count, ...) |
 | **SoftwareInventory** | One row per installed application (Uninstall registry, not Win32_Product) |
+| **RolesInventory** | One row per installed Windows role, role service, or feature (`Get-WindowsFeature`, with WMI `Win32_ServerFeature` fallback) |
 | **ServerStatus** | Ping result, inventory method (WinRM / WMI / RemoteRegistry), errors |
 | **Summary** | Run totals and output paths |
 
@@ -86,8 +87,10 @@ Stages typically include: load computers, AD enrichment, filters, replication me
 ## How live inventory works
 
 1. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name.
-2. Enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI) and Uninstall-hive software in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Hosts that still fail are retried over WinRM HTTPS (`-UseSSL`) with the same skip. Use `-WinRMUseSSL` to go HTTPS on the first attempt.
-3. Hosts where WinRM fails fall back to **WMI** (hardware) and **Remote Registry** (software). Remote Registry uses the current logon; it cannot use `-Credential`.
+2. Enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI), Uninstall-hive software, and installed Windows roles/features in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Hosts that still fail are retried over WinRM HTTPS (`-UseSSL`) with the same skip. Use `-WinRMUseSSL` to go HTTPS on the first attempt.
+3. Hosts where WinRM fails fall back to **WMI** (hardware and `Win32_ServerFeature` roles) and **Remote Registry** (software). Remote Registry uses the current logon; it cannot use `-Credential`.
+
+Roles are listed individually on **RolesInventory** (`Name`, `DisplayName`, `FeatureType` of Role / Role Service / Feature, parent, path). The Computers sheet also has `InstalledRoles` (Role names only), `WindowsFeatures` (all installed feature names), `RoleCount`, and `FeatureCount`. Pass `-SkipRolesInventory` to omit this.
 
 Disabled / stale objects stay in the Computers sheet with their AD/CSV data; they are not WinRM-scanned by default.
 
@@ -98,4 +101,5 @@ Written to `-OutputFolder` (script directory by default):
 - `ServerInventory_<domain>_<timestamp>.xlsx`
 - `Computers_<domain>_<timestamp>.csv`
 - `SoftwareInventory_<domain>_<timestamp>.csv`
+- `RolesInventory_<domain>_<timestamp>.csv`
 - `ServerStatus_<domain>_<timestamp>.csv`
