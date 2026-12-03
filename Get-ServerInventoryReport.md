@@ -74,6 +74,15 @@ A small example file is in `samples/Computers.sample.csv`.
 .\Get-ServerInventoryReport.ps1 -ComputerName srv01, srv02.contoso.com -Credential (Get-Credential)
 ```
 
+## Live progress
+
+While the script runs you get two indicators:
+
+1. **Progress bar** at the top of the PowerShell window (overall run + current stage).
+2. **Stage log** in the console: `[3/8] Ping`, then lines like `12/72  APP01 | up 10  pending 60  ETA 00:08`, and `done in 00:15` when that stage finishes.
+
+Stages typically include: load computers, AD enrichment, filters, replication metadata, ping, WinRM inventory, WMI/Remote Registry fallback, write reports. Skipped stages are omitted. Total runtime is printed at the end.
+
 ## How live inventory works
 
 1. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name.

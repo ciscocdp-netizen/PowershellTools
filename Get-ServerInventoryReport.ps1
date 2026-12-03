@@ -3,6 +3,8 @@
 .SYNOPSIS
     Combined AD computer report and live server inventory (software, hardware, ping)
     with optional CSV import. Writes a formatted Excel workbook from the UAC template.
+    A nested progress bar and per-stage stats (current host, n/N, elapsed, ETA)
+    show where the run is: load, AD, ping, WinRM, fallback, and report write.
 
 .DESCRIPTION
     Best of both worlds from Get-ServerSoftwareInventory.ps1 and
@@ -405,6 +407,11 @@ function New-ComputerRecord {
 }
 
 $script:AdPropertyList = $null
+$script:RunStart = Get-Date
+$script:StageStart = Get-Date
+$script:StageCount = 8
+$script:StageIndex = 0
+$script:LastProgressWrite = Get-Date
 
 $script:TemplateColumns = @(
     'Name', 'Enabled', 'UACChangeTime', 'UACChangeServer', 'OperatingSystem',
@@ -833,6 +840,112 @@ function Confirm-Yes {
     return [bool]($a -match '^(?i:y(es)?)$')
 }
 
+function Format-Duration {
+    param($TimeSpan)
+    if ($null -eq $TimeSpan) { return '00:00' }
+    $hours = [int][math]::Floor($TimeSpan.TotalHours)
+    if ($hours -gt 0) {
+        return ('{0:00}:{1:00}:{2:00}' -f $hours, $TimeSpan.Minutes, $TimeSpan.Seconds)
+    }
+    return ('{0:00}:{1:00}' -f $TimeSpan.Minutes, $TimeSpan.Seconds)
+}
+
+function Start-RunProgress {
+    param([int]$Stages = 8)
+    $script:RunStart = Get-Date
+    $script:StageStart = Get-Date
+    $script:StageCount = [Math]::Max(1, $Stages)
+    $script:StageIndex = 0
+    $script:LastProgressWrite = [datetime]::MinValue
+    Write-Host ''
+    Write-Host ('Live progress: {0} stage(s). Watch the progress bar at the top of the window.' -f $script:StageCount) -ForegroundColor DarkCyan
+    Write-Progress -Id 1 -Activity 'Server inventory' -Status 'Starting' -PercentComplete 0
+}
+
+function Write-RunStage {
+    param(
+        [string]$Name,
+        [string]$Detail
+    )
+    $script:StageIndex++
+    $script:StageStart = Get-Date
+    $script:LastProgressWrite = [datetime]::MinValue
+    $elapsed = (Get-Date) - $script:RunStart
+    $pct = [int]((($script:StageIndex - 1) / $script:StageCount) * 100)
+    if ($pct -gt 99) { $pct = 99 }
+    Write-Host ''
+    Write-Host ('[{0}/{1}] {2}' -f $script:StageIndex, $script:StageCount, $Name) -ForegroundColor Cyan
+    if ($Detail) { Write-Host ('        {0}' -f $Detail) -ForegroundColor DarkGray }
+    Write-Host ('        elapsed {0}' -f (Format-Duration $elapsed)) -ForegroundColor DarkGray
+    Write-Progress -Id 1 -Activity ('Server inventory  elapsed {0}' -f (Format-Duration $elapsed)) -Status $Name -PercentComplete $pct
+    Write-Progress -Id 2 -ParentId 1 -Activity $Name -Status 'Starting...' -PercentComplete 0
+}
+
+function Update-RunProgress {
+    param(
+        [string]$Stage,
+        [int]$Current,
+        [int]$Total,
+        [string]$Item,
+        [string]$Stats
+    )
+    if ($Total -lt 1) { $Total = 1 }
+    if ($Current -lt 0) { $Current = 0 }
+    if ($Current -gt $Total) { $Current = $Total }
+
+    $pct = [int](($Current / $Total) * 100)
+    $elapsed = (Get-Date) - $script:RunStart
+    $stageElapsed = (Get-Date) - $script:StageStart
+    $etaText = ''
+    if ($Current -gt 0 -and $Current -lt $Total -and $stageElapsed.TotalSeconds -ge 1) {
+        $rate = $Current / $stageElapsed.TotalSeconds
+        if ($rate -gt 0) {
+            $remain = [TimeSpan]::FromSeconds(($Total - $Current) / $rate)
+            $etaText = '  ETA ' + (Format-Duration $remain)
+        }
+    }
+
+    $overallPct = [int]((($script:StageIndex - 1) + ($pct / 100.0)) / $script:StageCount * 100)
+    if ($overallPct -gt 99) { $overallPct = 99 }
+    if ($overallPct -lt 0) { $overallPct = 0 }
+
+    $itemText = if ($Item) { [string]$Item } else { '' }
+    $statsText = if ($Stats) { ' | ' + $Stats } else { '' }
+    $status = '{0}/{1} {2}{3}{4}' -f $Current, $Total, $itemText, $statsText, $etaText
+
+    Write-Progress -Id 1 -Activity ('Server inventory  elapsed {0}' -f (Format-Duration $elapsed)) -Status $Stage -PercentComplete $overallPct
+    Write-Progress -Id 2 -ParentId 1 -Activity $Stage -Status $status -PercentComplete $pct -CurrentOperation $itemText
+
+    $now = Get-Date
+    $emit = $false
+    if ($Current -le 1 -or $Current -eq $Total) { $emit = $true }
+    elseif ($Current % 5 -eq 0) { $emit = $true }
+    elseif (($now - $script:LastProgressWrite).TotalSeconds -ge 2) { $emit = $true }
+
+    if ($emit) {
+        $script:LastProgressWrite = $now
+        Write-Host ('        {0}/{1}  {2}{3}{4}' -f $Current, $Total, $itemText, $statsText, $etaText) -ForegroundColor DarkGray
+    }
+}
+
+function Complete-RunStage {
+    param(
+        [string]$Name,
+        [string]$Detail
+    )
+    $stageElapsed = [TimeSpan]::Zero
+    if ($script:StageStart) { $stageElapsed = (Get-Date) - $script:StageStart }
+    try { Write-Progress -Id 2 -Activity $Name -Completed } catch { }
+    $msg = '        done in {0}' -f (Format-Duration $stageElapsed)
+    if ($Detail) { $msg = "$msg  |  $Detail" }
+    Write-Host $msg -ForegroundColor Green
+}
+
+function Stop-RunProgress {
+    try { Write-Progress -Id 2 -Activity 'Stage' -Completed } catch { }
+    try { Write-Progress -Id 1 -Activity 'Server inventory' -Completed } catch { }
+}
+
 function Get-ForestDomainNames {
     $list = New-Object System.Collections.Generic.List[string]
     $add = {
@@ -1075,14 +1188,14 @@ function Write-WorksheetFromObjects {
         $cell.Style.Font.Bold = $true
     }
 
-    $total = $Objects.Count
+    $total = 0
+    if ($null -ne $Objects) { $total = @($Objects).Count }
     $row = 2
     $i = 0
-    foreach ($obj in $Objects) {
+    foreach ($obj in @($Objects)) {
         $i++
-        if ($ActivityName -and ($i % 50 -eq 0 -or $i -eq $total)) {
-            $pct = if ($total -gt 0) { [int](($i / $total) * 100) } else { 100 }
-            Write-Progress -Activity $ActivityName -Status "Row $i of $total" -PercentComplete $pct
+        if ($ActivityName -and ($i % 20 -eq 0 -or $i -eq $total -or $i -eq 1)) {
+            Update-RunProgress -Stage $ActivityName -Current $i -Total $total -Item ('row {0}' -f $i)
         }
         for ($c = 0; $c -lt $Columns.Count; $c++) {
             $name = $Columns[$c]
@@ -1096,7 +1209,7 @@ function Write-WorksheetFromObjects {
         $row++
     }
 
-    if ($ActivityName) { Write-Progress -Activity $ActivityName -Completed }
+    # Parent stage progress bar is completed by Complete-RunStage.
 
     if ($DateColumns) {
         for ($c = 0; $c -lt $Columns.Count; $c++) {
@@ -1305,12 +1418,17 @@ function Invoke-ParallelPing {
         [int]$TimeoutMs
     )
 
-    Write-Host "Pinging $($Records.Count) computer(s) (timeout ${TimeoutMs}ms)..." -ForegroundColor Cyan
+    $count = @($Records).Count
+    Write-Host "Pinging $count computer(s) (timeout ${TimeoutMs}ms)..." -ForegroundColor Cyan
     $jobs = New-Object System.Collections.ArrayList
+    $skipped = 0
+    $launch = 0
     foreach ($rec in $Records) {
+        $launch++
         $t = [string]$rec.Target
         if ([string]::IsNullOrWhiteSpace($t)) {
             $rec.Ping = 'NoTarget'
+            $skipped++
             continue
         }
         $p = New-Object System.Net.NetworkInformation.Ping
@@ -1322,30 +1440,71 @@ function Invoke-ParallelPing {
             $rec.InventoryError = $_.Exception.Message
             $p.Dispose()
         }
-    }
-
-    foreach ($j in $jobs) {
-        try {
-            [void]$j.Task.Wait()
-            $r = $j.Task.Result
-            if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
-                $j.Record.Ping = 'Success'
-                $j.Record.PingIP = $r.Address.ToString()
-            } else {
-                $j.Record.Ping = $r.Status.ToString()
-            }
-        } catch {
-            $msg = $_.Exception.Message
-            if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-            if ($_.Exception.InnerException -and $_.Exception.InnerException.InnerException) {
-                $msg = $_.Exception.InnerException.InnerException.Message
-            }
-            $j.Record.Ping = 'Error'
-            $j.Record.InventoryError = $msg
-        } finally {
-            $j.Ping.Dispose()
+        if ($launch % 25 -eq 0 -or $launch -eq $count) {
+            Update-RunProgress -Stage 'Ping' -Current $launch -Total $count -Item $t -Stats 'sending ICMP'
         }
     }
+
+    $pending = New-Object System.Collections.ArrayList
+    foreach ($j in $jobs) { [void]$pending.Add($j) }
+    $total = $pending.Count
+    $done = 0
+    $success = 0
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs + 8000)
+
+    while ($pending.Count -gt 0) {
+        $still = New-Object System.Collections.ArrayList
+        foreach ($j in @($pending)) {
+            $finished = $false
+            try { $finished = [bool]$j.Task.IsCompleted } catch { $finished = $true }
+            if (-not $finished) {
+                [void]$still.Add($j)
+                continue
+            }
+            try {
+                if (-not $j.Task.IsCompleted) { [void]$j.Task.Wait(1) }
+                $r = $j.Task.Result
+                if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    $j.Record.Ping = 'Success'
+                    $j.Record.PingIP = $r.Address.ToString()
+                    $success++
+                } else {
+                    $j.Record.Ping = $r.Status.ToString()
+                }
+            } catch {
+                $msg = $_.Exception.Message
+                if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+                if ($_.Exception.InnerException -and $_.Exception.InnerException.InnerException) {
+                    $msg = $_.Exception.InnerException.InnerException.Message
+                }
+                $j.Record.Ping = 'Error'
+                $j.Record.InventoryError = $msg
+            } finally {
+                try { $j.Ping.Dispose() } catch { }
+            }
+            $done++
+            $name = [string]$j.Record.Target
+            if (-not $name) { $name = [string]$j.Record.Name }
+            Update-RunProgress -Stage 'Ping' -Current $done -Total $total -Item $name -Stats ("up $success  pending $($still.Count)")
+        }
+        $pending = $still
+        if ($pending.Count -gt 0) {
+            if ((Get-Date) -gt $deadline) {
+                foreach ($j in $pending) {
+                    $j.Record.Ping = 'Error'
+                    $j.Record.InventoryError = 'Ping wait timed out'
+                    try { $j.Ping.Dispose() } catch { }
+                    $done++
+                }
+                $pending.Clear()
+                Update-RunProgress -Stage 'Ping' -Current $done -Total $total -Item 'timeout' -Stats ("up $success")
+                break
+            }
+            Start-Sleep -Milliseconds 150
+            Update-RunProgress -Stage 'Ping' -Current $done -Total $total -Item 'waiting for replies' -Stats ("up $success  pending $($pending.Count)")
+        }
+    }
+    return @{ Done = $done; Success = $success; Skipped = $skipped }
 }
 
 function Invoke-WmiHardwareFallback {
@@ -1659,6 +1818,14 @@ Write-Host "Domain            : $Domain" -ForegroundColor Cyan
 Write-Host "Domain controller : $Server" -ForegroundColor Cyan
 Write-Host "Output folder     : $OutputFolder" -ForegroundColor Cyan
 
+$stageTotal = 2
+if ($ServersOnly -or $EnabledOnly) { $stageTotal++ }
+if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq 'Names' -or $ComputerCsv -or $ComputerName)) { $stageTotal++ }
+if ($adAvailable -and $source -eq 'AD') { $stageTotal++ }
+if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) { $stageTotal++ }
+if (-not $SkipLiveInventory) { $stageTotal += 3 }
+Start-RunProgress -Stages $stageTotal
+
 # ---------------------------------------------------------------------------
 # 1. Load computer list
 # ---------------------------------------------------------------------------
@@ -1670,6 +1837,7 @@ $sourceLabel = $source
 $csvKeyKind = 'Name'
 
 if ($source -eq 'Csv' -or $ComputerCsv) {
+    Write-RunStage -Name 'Load computers from CSV' -Detail $ComputerCsv
     Write-Host "Importing CSV: $ComputerCsv" -ForegroundColor Cyan
     $imported = Import-ComputerCsvFile -Path $ComputerCsv
     foreach ($r in $imported.Records) { $records.Add($r) }
@@ -1721,7 +1889,9 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
     $records = $keyed
     $sourceLabel = "CSV: $ComputerCsv (key=$CsvKeyField, domain=$Domain)"
     Write-Host ("Using {0} row(s) keyed on {1}." -f $records.Count, $CsvKeyField)
+    Complete-RunStage -Name 'Load computers from CSV' -Detail ("{0} row(s), key=$CsvKeyField" -f $records.Count)
 } elseif ($source -eq 'Names' -or $ComputerName) {
+    Write-RunStage -Name 'Load computer names' -Detail ('{0} name(s)' -f @($ComputerName).Count)
     foreach ($n in @($ComputerName)) {
         $rec = New-ComputerRecord
         $trimmed = $n.Trim()
@@ -1748,8 +1918,10 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
         $records.Add($rec)
     }
     $sourceLabel = "Name list (domain=$Domain)"
+    Complete-RunStage -Name 'Load computer names' -Detail ('{0} name(s)' -f $records.Count)
 } else {
     $sourceLabel = "AD query $Domain ($Server)"
+    Write-RunStage -Name 'Query Active Directory' -Detail "$Domain on $Server"
 }
 
 $adParamsBase = @{
@@ -1762,6 +1934,7 @@ if ($Domain -and -not $Server) { $adParamsBase['Server'] = $Domain }
 
 if ($records.Count -eq 0 -and ($source -eq 'Csv' -or $source -eq 'Names')) {
     Write-Warning 'No computer rows remained after applying the identity key. Check the CSV key field and try again.'
+    Stop-RunProgress
     return
 }
 
@@ -1779,21 +1952,30 @@ if ($adAvailable -and $records.Count -eq 0 -and $source -eq 'AD') {
     $adParams['Filter'] = $filter
     $adObjects = @(Invoke-GetADComputer -Parameters $adParams)
     Write-Host ("Found {0} AD computer object(s)." -f $adObjects.Count)
+    $adIdx = 0
     foreach ($obj in $adObjects) {
+        $adIdx++
         $rec = New-ComputerRecord
         Add-AdAttributesToRecord -Record $rec -AdComputer $obj
         $records.Add($rec)
+        if ($adIdx % 25 -eq 0 -or $adIdx -eq $adObjects.Count) {
+            Update-RunProgress -Stage 'Query Active Directory' -Current $adIdx -Total $adObjects.Count -Item $obj.Name
+        }
     }
+    Complete-RunStage -Name 'Query Active Directory' -Detail ('{0} object(s)' -f $records.Count)
 }
 
 if ($records.Count -eq 0) {
     Write-Warning 'No computer objects to report.'
+    Stop-RunProgress
     return
 }
 
 # Optional AD enrichment for CSV / name-list rows
 if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq 'Names' -or $ComputerCsv -or $ComputerName)) {
+    Write-RunStage -Name 'AD enrichment' -Detail ("matching {0} object(s) in {1}" -f $records.Count, $Domain)
     Write-Host 'Building AD computer index for enrichment...' -ForegroundColor Cyan
+    Update-RunProgress -Stage 'AD enrichment' -Current 0 -Total $records.Count -Item 'querying domain index'
     $indexParams = [hashtable]$adParamsBase.Clone()
     $indexParams['Filter'] = '*'
     if ($indexParams.ContainsKey('SearchBase')) { $indexParams.Remove('SearchBase') }
@@ -1824,9 +2006,7 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     $total = $records.Count
     foreach ($rec in $records) {
         $idx++
-        if ($idx % 25 -eq 0 -or $idx -eq $total) {
-            Write-Progress -Activity "Enriching from AD ($Domain)" -Status "$idx of $total : $($rec.CsvKeyValue)" -PercentComplete ([int](($idx / $total) * 100))
-        }
+        Update-RunProgress -Stage 'AD enrichment' -Current $idx -Total $total -Item $rec.CsvKeyValue -Stats ("matched $matched  missed $missed")
         $kind = [string](Get-PropValue $rec 'CsvKeyKind')
         if ([string]::IsNullOrWhiteSpace($kind)) { $kind = $csvKeyKind }
         $adObj = Resolve-AdComputerByKey -Record $rec -KeyKind $kind -ByDn $byDn -BySam $bySam -ByDns $byDns -ByName $byName
@@ -1862,14 +2042,21 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
             $missed++
         }
     }
-    Write-Progress -Activity 'Enriching from AD' -Completed
+    Complete-RunStage -Name 'AD enrichment' -Detail ("matched $matched  not found $missed")
     Write-Host "AD match: $matched   not found: $missed"
 }
 
 # Filters
 if ($ServersOnly -or $EnabledOnly) {
+    Write-RunStage -Name 'Apply filters' -Detail ("ServersOnly={0}, EnabledOnly={1}" -f [bool]$ServersOnly, [bool]$EnabledOnly)
     $filtered = New-Object System.Collections.Generic.List[object]
+    $filterIdx = 0
+    $filterTotal = $records.Count
     foreach ($rec in $records) {
+        $filterIdx++
+        if ($filterIdx % 25 -eq 0 -or $filterIdx -eq $filterTotal) {
+            Update-RunProgress -Stage 'Apply filters' -Current $filterIdx -Total $filterTotal -Item $rec.Name
+        }
         if ($ServersOnly -and -not (Test-IsServerObject $rec)) { continue }
         if ($EnabledOnly) {
             $en = Convert-ToBool $rec.Enabled
@@ -1878,11 +2065,13 @@ if ($ServersOnly -or $EnabledOnly) {
         $filtered.Add($rec)
     }
     Write-Host ("Filter applied: {0} -> {1} computer(s) (ServersOnly={2}, EnabledOnly={3})" -f $records.Count, $filtered.Count, [bool]$ServersOnly, [bool]$EnabledOnly)
+    Complete-RunStage -Name 'Apply filters' -Detail ("{0} -> {1}" -f $records.Count, $filtered.Count)
     $records = $filtered
 }
 
 if ($records.Count -eq 0) {
     Write-Warning 'No computer objects remain after filtering.'
+    Stop-RunProgress
     return
 }
 
@@ -1894,16 +2083,16 @@ foreach ($rec in $records) {
 
 # Replication metadata (optional, per object)
 if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) {
+    Write-RunStage -Name 'AD replication metadata' -Detail 'UAC / lastLogonTimestamp / pwdLastSet originating DC'
     Write-Host 'Collecting AD replication metadata (UAC / lastLogonTimestamp / pwdLastSet)...' -ForegroundColor Cyan
     $idx = 0
     $total = $records.Count
     foreach ($rec in $records) {
         $idx++
-        $pct = [int](($idx / $total) * 100)
-        Write-Progress -Activity 'AD replication metadata' -Status "Processing $idx of ${total}: $($rec.Name)" -PercentComplete $pct
+        Update-RunProgress -Stage 'AD replication metadata' -Current $idx -Total $total -Item $rec.Name
         Add-ReplicationMetadataToRecord -Record $rec -DomainController $Server -AdCredential $Credential
     }
-    Write-Progress -Activity 'AD replication metadata' -Completed
+    Complete-RunStage -Name 'AD replication metadata' -Detail ('{0} object(s)' -f $total)
 }
 
 # ---------------------------------------------------------------------------
@@ -1918,16 +2107,20 @@ if (-not $SkipLiveInventory) {
         $liveCandidates = @($records | Where-Object { (Convert-ToBool $_.Enabled) -ne $false })
     }
 
-    Invoke-ParallelPing -Records $records -TimeoutMs $PingTimeoutMs
-
+    Write-RunStage -Name 'Ping' -Detail ("{0} computer(s), timeout {1}ms" -f $records.Count, $PingTimeoutMs)
+    Invoke-ParallelPing -Records $records -TimeoutMs $PingTimeoutMs | Out-Null
     $alive = @($liveCandidates | Where-Object { $_.Ping -eq 'Success' -and $_.Target })
-    Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f @($records | Where-Object { $_.Ping -eq 'Success' }).Count, $records.Count, $alive.Count)
+    $pingOkCount = @($records | Where-Object { $_.Ping -eq 'Success' }).Count
+    Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f $pingOkCount, $records.Count, $alive.Count)
+    Complete-RunStage -Name 'Ping' -Detail ("up {0}/{1}" -f $pingOkCount, $records.Count)
 
     $doSw = -not $SkipSoftwareInventory
     $doHw = -not $SkipHardwareInventory
 
     if ($alive.Count -gt 0 -and ($doSw -or $doHw)) {
+        Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}" -f $alive.Count, $ThrottleLimit)
         Write-Host 'Collecting live inventory over WinRM...' -ForegroundColor Cyan
+        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'Invoke-Command running (this can take several minutes)'
         $targetToRecord = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($rec in $alive) {
             foreach ($k in @($rec.Target, $rec.DNSHostName, $rec.Name, $rec.PingIP)) {
@@ -1947,8 +2140,11 @@ if (-not $SkipLiveInventory) {
 
         $wsmanErrors = $null
         $raw = @()
+        $winRmStart = Get-Date
         try { $raw = @(Invoke-Command @icParams) } catch { $raw = @() }
+        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
 
+        $winRmDone = 0
         foreach ($item in $raw) {
             $t = [string](Get-PropValue $item 'PSComputerName')
             if (-not $t -or -not $targetToRecord.ContainsKey($t)) { continue }
@@ -1959,6 +2155,8 @@ if (-not $SkipLiveInventory) {
             if ($isMarker) {
                 $rec.InventoryMethod = 'WinRM'
                 Apply-HardwareMarker -Record $rec -Item $item
+                $winRmDone++
+                Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $alive.Count -Item $rec.Name -Stats ("apps $($rec.AppCount)")
                 continue
             }
             if ($doSw -and (Get-PropValue $item 'DisplayName')) {
@@ -1990,13 +2188,17 @@ if (-not $SkipLiveInventory) {
             }
         }
 
+        Complete-RunStage -Name 'WinRM inventory' -Detail ("{0}/{1} host(s) via WinRM" -f $winRmDone, $alive.Count)
+
         $fallback = @($alive | Where-Object { -not $_.InventoryMethod })
+        Write-RunStage -Name 'Fallback inventory' -Detail $(if ($fallback.Count -gt 0) { "{0} host(s) via WMI / Remote Registry" -f $fallback.Count } else { 'none needed' })
         if ($fallback.Count -gt 0) {
             Write-Host ("WinRM failed on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
         }
         $fbIndex = 0
         foreach ($rec in $fallback) {
             $fbIndex++
+            Update-RunProgress -Stage 'Fallback inventory' -Current $fbIndex -Total $fallback.Count -Item $rec.Target
             Write-Host ("  Fallback {0}/{1}: {2}" -f $fbIndex, $fallback.Count, $rec.Target)
             $hwOk = $false
             $swOk = $false
@@ -2009,6 +2211,12 @@ if (-not $SkipLiveInventory) {
         foreach ($rec in $alive) {
             if (-not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
         }
+        Complete-RunStage -Name 'Fallback inventory' -Detail ("{0} host(s)" -f $fallback.Count)
+    } else {
+        Write-RunStage -Name 'WinRM inventory' -Detail 'no reachable hosts'
+        Complete-RunStage -Name 'WinRM inventory' -Detail 'skipped'
+        Write-RunStage -Name 'Fallback inventory' -Detail 'no reachable hosts'
+        Complete-RunStage -Name 'Fallback inventory' -Detail 'skipped'
     }
 } else {
     Write-Host 'Live inventory skipped.' -ForegroundColor Yellow
@@ -2017,6 +2225,8 @@ if (-not $SkipLiveInventory) {
 # ---------------------------------------------------------------------------
 # 3. Output
 # ---------------------------------------------------------------------------
+
+Write-RunStage -Name 'Write reports' -Detail $OutputFolder
 
 if (-not (Test-Path -LiteralPath $OutputFolder)) {
     New-Item -ItemType Directory -Path $OutputFolder | Out-Null
@@ -2035,9 +2245,11 @@ foreach ($h in $extraHeaders) {
     if (-not ($exportColumns | Where-Object { $_ -ieq $h })) { [void]$exportColumns.Add($h) }
 }
 
+Update-RunProgress -Stage 'Write reports' -Current 1 -Total 5 -Item 'Computers CSV'
 $records | Select-Object -Property @($exportColumns.ToArray() + @('Target')) |
     Export-Csv -Path $compCsvOut -NoTypeInformation -Encoding UTF8
 
+Update-RunProgress -Stage 'Write reports' -Current 2 -Total 5 -Item 'Software CSV'
 $software | Export-Csv -Path $invCsvOut -NoTypeInformation -Encoding UTF8
 
 $statusRows = @(
@@ -2056,6 +2268,7 @@ $statusRows = @(
         }
     }
 )
+Update-RunProgress -Stage 'Write reports' -Current 3 -Total 5 -Item 'Status CSV'
 $statusRows | Export-Csv -Path $statusCsvOut -NoTypeInformation -Encoding UTF8
 
 $excelOk = $false
@@ -2081,6 +2294,7 @@ try {
         $ws.DeleteRow(2, $ws.Dimension.End.Row - 1)
     }
 
+    Update-RunProgress -Stage 'Write reports' -Current 4 -Total 5 -Item 'Excel Computers sheet'
     Write-Host 'Writing Computers worksheet...' -ForegroundColor Cyan
     $colNames = @($exportColumns)
     # Keep template header cells 1-15; fill / extend the rest
@@ -2098,8 +2312,8 @@ try {
     $totalWrite = $records.Count
     foreach ($r in $records) {
         $writeIndex++
-        if ($writeIndex % 25 -eq 0 -or $writeIndex -eq $totalWrite) {
-            Write-Progress -Activity 'Writing Excel rows' -Status "Row $writeIndex of $totalWrite" -PercentComplete ([int](($writeIndex / $totalWrite) * 100))
+        if ($writeIndex % 10 -eq 0 -or $writeIndex -eq $totalWrite -or $writeIndex -eq 1) {
+            Update-RunProgress -Stage 'Write reports' -Current 4 -Total 5 -Item $r.Name -Stats ("Excel row $writeIndex/$totalWrite")
         }
         for ($c = 0; $c -lt $colNames.Count; $c++) {
             $name = $colNames[$c]
@@ -2110,7 +2324,7 @@ try {
         }
         $rowIndex++
     }
-    Write-Progress -Activity 'Writing Excel rows' -Completed
+    Update-RunProgress -Stage 'Write reports' -Current 5 -Total 5 -Item 'Excel save'
 
     for ($c = 0; $c -lt $colNames.Count; $c++) {
         if ($script:DateColumns -notcontains $colNames[$c]) { continue }
@@ -2159,6 +2373,7 @@ try {
     $wsSum = $package.Workbook.Worksheets.Add('Summary')
     $summaryRows = @(
         [PSCustomObject]@{ Property = 'Generated';              Value = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }
+        [PSCustomObject]@{ Property = 'Runtime';                Value = (Format-Duration ((Get-Date) - $script:RunStart)) }
         [PSCustomObject]@{ Property = 'Source';                 Value = $sourceLabel }
         [PSCustomObject]@{ Property = 'Domain';                 Value = $Domain }
         [PSCustomObject]@{ Property = 'DomainController';       Value = $Server }
@@ -2194,11 +2409,16 @@ try {
     }
 }
 
+Complete-RunStage -Name 'Write reports' -Detail $(if ($excelOk) { $excelPath } else { 'CSV only' })
+Stop-RunProgress
+
 $ok     = @($records | Where-Object { $_.InventoryMethod -eq 'WinRM' -or $_.InventoryMethod -like '*RemoteRegistry*' -or $_.InventoryMethod -eq 'WMI' }).Count
 $failed = @($records | Where-Object { $_.InventoryMethod -eq 'Failed' }).Count
 $noPing = @($records | Where-Object { $_.Ping -ne 'Success' }).Count
+$runElapsed = Format-Duration ((Get-Date) - $script:RunStart)
 
 Write-Host ''
+Write-Host "Total runtime       : $runElapsed" -ForegroundColor Green
 Write-Host "Domain              : $Domain"
 if ($CsvKeyField) { Write-Host "CSV key field       : $CsvKeyField" }
 Write-Host "Computers in report : $($records.Count)"
