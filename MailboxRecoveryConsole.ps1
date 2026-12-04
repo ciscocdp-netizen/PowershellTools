@@ -23,7 +23,7 @@ Set-StrictMode -Off
 $ErrorActionPreference = 'Stop'
 
 $script:AppName    = 'Mailbox Recovery Console'
-$script:AppVersion = '1.2.3'
+$script:AppVersion = '1.2.4'
 
 #region ---------- Shared helpers (also loaded into the worker runspace) ----------
 $script:SharedFunctions = {
@@ -2132,7 +2132,7 @@ $script:Form = New-Object System.Windows.Forms.Form
 $Form = $script:Form
 $Form.Text = "$script:AppName  v$script:AppVersion"
 $Form.Size = New-Sz 1500 960
-$Form.MinimumSize = New-Sz 1240 800
+$Form.MinimumSize = New-Sz 1240 880
 $Form.StartPosition = 'CenterScreen'
 $Form.Font = $script:FontUi
 $Form.BackColor = $script:ColBg
@@ -2332,19 +2332,63 @@ $flowRestore.SetFlowBreak($btnCancel, $true)
 foreach ($c in $flowRestore.Controls) { if ($c -ne $btnRestore -and $c.Font -ne $script:FontBold) { $c.Font = $script:FontUi } }
 $grpRestore.Controls.Add($flowRestore)
 
-$grpActivity = New-Group 'Activity and status' 'Bottom' 200
+$grpActivity = New-Group 'Activity and status' 'Bottom' 312
 $flowActTools = New-Flow
 $script:btnOpenLog = New-Button 'Open log file' 110
 $script:btnExport = New-Button 'Export results (CSV)' 150
 $script:btnClearAct = New-Button 'Clear activity' 110
 $script:lblSummary = New-StatusLabel 'Ready' 520
 $flowActTools.Controls.AddRange(@($btnOpenLog, $btnExport, $btnClearAct, $lblSummary))
+$script:pnlProcess = New-Object System.Windows.Forms.Panel
+$pnlProcess.Height = 134
+$pnlProcess.Dock = 'Top'
+$pnlProcess.BackColor = [System.Drawing.Color]::White
+$script:ProcessBars = @{}
+function New-ProcessRow([string]$Key, [string]$Title) {
+    $row = New-Object System.Windows.Forms.Panel
+    $row.Height = 26
+    $row.Dock = 'Top'
+    $row.Padding = New-Object System.Windows.Forms.Padding(8, 1, 8, 1)
+    $name = New-Object System.Windows.Forms.Label
+    $name.Text = $Title
+    $name.Dock = 'Left'
+    $name.Width = 78
+    $name.TextAlign = 'MiddleLeft'
+    $name.Font = $script:FontBold
+    $state = New-Object System.Windows.Forms.Label
+    $state.Text = 'Not started'
+    $state.Dock = 'Fill'
+    $state.TextAlign = 'MiddleLeft'
+    $state.AutoEllipsis = $true
+    $state.ForeColor = $script:ColMuted
+    $state.Padding = New-Object System.Windows.Forms.Padding(8, 0, 0, 0)
+    $bar = New-Object System.Windows.Forms.ProgressBar
+    $bar.Dock = 'Left'
+    $bar.Width = 160
+    $bar.Minimum = 0
+    $bar.Maximum = 100
+    $bar.Value = 0
+    $bar.Style = 'Continuous'
+    $row.Controls.Add($state)
+    $row.Controls.Add($bar)
+    $row.Controls.Add($name)
+    $script:ProcessBars[$Key] = @{ Key = $Key; Title = $Title; Panel = $row; Bar = $bar; State = $state; Kind = 'Idle' }
+    return $row
+}
+foreach ($row in @(
+    (New-ProcessRow 'Restore' 'Restore'),
+    (New-ProcessRow 'Preview' 'Preview'),
+    (New-ProcessRow 'Search' 'Search'),
+    (New-ProcessRow 'Mailbox' 'Mailbox'),
+    (New-ProcessRow 'Connect' 'Connect')
+)) { $pnlProcess.Controls.Add($row) }
 $script:lvActivity = New-Object System.Windows.Forms.ListView
 $lvActivity.Dock = 'Fill'; $lvActivity.View = 'Details'; $lvActivity.FullRowSelect = $true; $lvActivity.Font = $script:FontUi
 $lvActivity.SmallImageList = $script:ImageList
 foreach ($col in @(@('Status', 95), @('Time', 70), @('Duration', 70), @('Action', 280), @('Details', 820))) { [void]$lvActivity.Columns.Add($col[0], $col[1]) }
 Enable-ControlBuffer $lvActivity
 $grpActivity.Controls.Add($lvActivity)
+$grpActivity.Controls.Add($pnlProcess)
 $grpActivity.Controls.Add($flowActTools)
 
 $strip = New-Object System.Windows.Forms.StatusStrip
@@ -2352,7 +2396,7 @@ $strip.SizingGrip = $true
 $script:tsStatus = New-Object System.Windows.Forms.ToolStripStatusLabel
 $tsStatus.Spring = $true; $tsStatus.TextAlign = 'MiddleLeft'; $tsStatus.Text = 'Ready'
 $script:tsProgress = New-Object System.Windows.Forms.ToolStripProgressBar
-$tsProgress.Style = 'Marquee'; $tsProgress.MarqueeAnimationSpeed = 30; $tsProgress.Visible = $false; $tsProgress.Width = 180
+$tsProgress.Style = 'Continuous'; $tsProgress.Minimum = 0; $tsProgress.Maximum = 100; $tsProgress.Value = 0; $tsProgress.Width = 180
 $script:tsLog = New-Object System.Windows.Forms.ToolStripStatusLabel
 $tsLog.Text = "Log: $script:LogPath"; $tsLog.ForeColor = $script:ColMuted
 [void]$strip.Items.AddRange(@($tsStatus, $tsProgress, $tsLog))
@@ -2388,6 +2432,75 @@ function Test-Busy {
     foreach ($q in @($script:JobQueue)) { if (-not $q.Quiet) { return $true } }
     return $false
 }
+function Set-ProgressBarState($Bar, [string]$Kind) {
+    if (-not $Bar) { return }
+    $target = $Bar
+    if ($Bar -is [System.Windows.Forms.ToolStripProgressBar]) { $target = $Bar.ProgressBar }
+    if (-not $target -or -not $target.IsHandleCreated) { return }
+    if (-not ('MrcProgressNative' -as [type])) {
+        Add-Type -Namespace MrcProgressNative -Name Win32 -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr hWnd, int msg, System.IntPtr wParam, System.IntPtr lParam);
+'@
+    }
+    $code = switch ($Kind) { 'Failed' { 2 } 'Warning' { 3 } default { 1 } }
+    # 1040 is PBM_SETSTATE: 1 green, 2 red, 3 yellow.
+    [void][MrcProgressNative.Win32]::SendMessage($target.Handle, 1040, [IntPtr]$code, [IntPtr]::Zero)
+}
+function Set-ProgressVisual($Bar, [string]$Kind, [int]$Percent) {
+    if (-not $Bar) { return }
+    if ($Kind -eq 'Running' -and $Percent -lt 0) {
+        $Bar.Style = 'Marquee'
+        $Bar.MarqueeAnimationSpeed = 30
+    } else {
+        $Bar.Style = 'Continuous'
+        $Bar.MarqueeAnimationSpeed = 0
+        $value = switch ($Kind) {
+            'Idle' { 0 }
+            'Running' { [Math]::Max(0, [Math]::Min(100, $Percent)) }
+            default { 100 }
+        }
+        if ($Bar.Maximum -ne 100 -or $Bar.Minimum -ne 0) {
+            if ($Bar.Value -ne 0) { $Bar.Value = 0 }
+            $Bar.Minimum = 0
+            $Bar.Maximum = 100
+        }
+        if ($Bar.Value -gt $value) { $Bar.Value = $value }
+        $Bar.Value = $value
+    }
+    $color = switch ($Kind) { 'Failed' { 'Failed' } 'Warning' { 'Warning' } default { 'Success' } }
+    try { Set-ProgressBarState $Bar $color } catch { }
+}
+function Set-ProcessStatus {
+    param([string]$Name, [string]$Kind, [string]$Text, [int]$Percent = -1)
+    $slot = $script:ProcessBars[$Name]
+    if (-not $slot) { return }
+    $slot.Kind = $Kind
+    $word = switch ($Kind) {
+        'Running' { 'Running' }
+        'Success' { 'Finished' }
+        'Warning' { 'Finished with warnings' }
+        'Failed' { 'Failed' }
+        default { 'Not started' }
+    }
+    $line = if ($Text) { "$word — $Text" } else { $word }
+    $slot.State.Text = $line
+    $slot.State.ForeColor = switch ($Kind) {
+        'Success' { [System.Drawing.Color]::FromArgb(21, 128, 61) }
+        'Failed' { [System.Drawing.Color]::FromArgb(185, 28, 28) }
+        'Warning' { [System.Drawing.Color]::FromArgb(180, 83, 9) }
+        'Running' { [System.Drawing.Color]::FromArgb(29, 78, 216) }
+        default { $script:ColMuted }
+    }
+    Set-ProgressVisual $slot.Bar $Kind $Percent
+    # Resetting one bar to "not started" must not hide a process that is still running or already finished.
+    $active = @($script:ProcessBars.Values | Where-Object { $_.Kind -and $_.Kind -ne 'Idle' })
+    if ($Kind -ne 'Idle' -or $active.Count -eq 0) {
+        $script:StatusOutcome = @{ Kind = $Kind; Title = $slot.Title; Text = $line; Percent = $Percent }
+        $summaryKind = switch ($Kind) { 'Idle' { 'Disconnected' } 'Running' { 'Running' } 'Success' { 'Success' } 'Warning' { 'Warning' } default { 'Failed' } }
+        if ($script:lblSummary) { Set-StatusLabel $script:lblSummary $summaryKind ("{0}: {1}" -f $slot.Title, $line) }
+    }
+    Update-BusyState
+}
 function Update-BusyState {
     $busy = Test-Busy
     foreach ($b in @($script:btnConnectExo, $script:btnConnectGraph, $script:btnDisconnect, $script:btnResolve, $script:btnSearch, $script:btnRestore, $script:btnLoadFolders)) {
@@ -2397,26 +2510,39 @@ function Update-BusyState {
     if ($script:btnCancel) { $script:btnCancel.Enabled = $busy }
     if ($script:btnPreview) { $script:btnPreview.Enabled = [bool]$script:State.GraphConnected }
     $batch = $script:State.Batch
+    $outcome = $script:StatusOutcome
     if ($script:tsProgress) {
         if ($batch -and $batch.Total -gt 0) {
-            $script:tsProgress.Style = 'Continuous'
-            $script:tsProgress.Minimum = 0
-            $script:tsProgress.Maximum = [int]$batch.Total
-            $script:tsProgress.Value = [Math]::Min([int]$batch.Done, [int]$batch.Total)
-            $script:tsProgress.Visible = $true
+            $pct = [int](100 * [int]$batch.Done / [int]$batch.Total)
+            Set-ProgressVisual $script:tsProgress 'Running' $pct
         } elseif ($busy) {
-            $script:tsProgress.Style = 'Marquee'
-            $script:tsProgress.MarqueeAnimationSpeed = 30
-            $script:tsProgress.Visible = $true
-        } else { $script:tsProgress.Visible = $false }
+            Set-ProgressVisual $script:tsProgress 'Running' -1
+        } elseif ($outcome -and $outcome.Kind -in @('Success', 'Warning', 'Failed')) {
+            Set-ProgressVisual $script:tsProgress $outcome.Kind 100
+        } else {
+            Set-ProgressVisual $script:tsProgress 'Idle' 0
+        }
     }
     if ($script:tsStatus) {
-        if ($script:CurrentJob -and -not $script:CurrentJob.Quiet -and $script:CurrentJob.Started) {
+        if ($batch -and $batch.Total -gt 0) {
+            $script:tsStatus.Text = ('Restore: {0} of {1} finished' -f $batch.Done, $batch.Total)
+        } elseif ($script:CurrentJob -and -not $script:CurrentJob.Quiet -and $script:CurrentJob.Started) {
             $queued = @($script:JobQueue | Where-Object { -not $_.Quiet }).Count
             $suffix = if ($queued) { "  ($queued more queued)" } else { '' }
-            $script:tsStatus.Text = ('Working: {0}  [{1:N0}s]{2}' -f $script:CurrentJob.Name, ((Get-Date) - $script:CurrentJob.Started).TotalSeconds, $suffix)
-        } elseif (-not $busy) { $script:tsStatus.Text = 'Ready' }
+            $script:tsStatus.Text = ('Running: {0}  [{1:N0}s]{2}' -f $script:CurrentJob.Name, ((Get-Date) - $script:CurrentJob.Started).TotalSeconds, $suffix)
+        } elseif ($outcome -and $outcome.Text) {
+            $script:tsStatus.Text = ('{0}: {1}' -f $outcome.Title, $outcome.Text)
+        } else {
+            $script:tsStatus.Text = 'Idle — no process running'
+        }
     }
+}
+function Get-ConnectStatusText {
+    $parts = @()
+    if ($script:State.ExoConnected) { $parts += "Exchange Online $($script:State.ExoIdentity)" }
+    if ($script:State.GraphConnected) { $parts += "Graph $($script:State.GraphIdentity)" }
+    if ($parts.Count -eq 0) { return 'Not connected' }
+    return ($parts -join '   |   ')
 }
 function Update-RestoreHint {
     $script:cboFolder.Enabled = -not $script:rbOriginal.Checked
@@ -2526,6 +2652,8 @@ $script:OnGraphConnected = {
         Set-StatusLabel $script:lblGraph 'Success' "Graph: $($r.Identity)"
         Set-Activity $job.Activity 'Success' "Connected as $($r.Identity). Permissions: $perm"
     }
+    $connectKind = if ($r.HasMail) { 'Success' } else { 'Warning' }
+    Set-ProcessStatus Connect $connectKind (Get-ConnectStatusText)
     Update-GraphMoveState
     Update-BusyState
     if ($script:State.SelectedData) { Show-SelectedItem }
@@ -2535,6 +2663,8 @@ $script:OnGraphFailed = {
     $script:State.GraphConnected = $false
     $script:State.GraphCanWrite = $false
     Set-StatusLabel $script:lblGraph 'Failed' 'Graph: connection failed'
+    $connectKind = if ($script:State.ExoConnected) { 'Warning' } else { 'Failed' }
+    Set-ProcessStatus Connect $connectKind $(if ($script:State.ExoConnected) { Get-ConnectStatusText } else { 'Graph connection failed' })
     Update-GraphMoveState
 }
 
@@ -2544,6 +2674,7 @@ function Test-ModulePresent([string]$Name) {
 function Connect-GraphInteractive($Choice) {
     $act = Add-Activity -Status 'Running' -Action 'Microsoft Graph sign-in' -Details 'Opening the Microsoft sign-in window...'
     Set-StatusLabel $script:lblGraph 'Running' 'Graph: opening the Microsoft sign-in window...'
+    Set-ProcessStatus Connect Running 'Opening the Microsoft Graph sign-in window'
     try { $script:Form.Activate() } catch { }
     [System.Windows.Forms.Application]::DoEvents()
     $oldCursor = $script:Form.Cursor
@@ -2579,9 +2710,11 @@ function Connect-GraphInteractive($Choice) {
         if (-not $hasMail) {
             Set-StatusLabel $script:lblGraph 'Warning' "Graph: $identity (no Mail permission)"
             Set-Activity $act 'Warning' "Signed in as $identity but Mail permission was not granted. Permissions: $perm"
+            Set-ProcessStatus Connect Warning (Get-ConnectStatusText)
         } else {
             Set-StatusLabel $script:lblGraph 'Success' "Graph: $identity"
             Set-Activity $act 'Success' "Signed in as $identity. Permissions: $perm"
+            Set-ProcessStatus Connect Success (Get-ConnectStatusText)
         }
         Update-GraphMoveState
         Add-Job -Quiet -Name 'Attach Microsoft Graph to the background session' -Script $script:WS_AdoptGraph -OnFailure {
@@ -2595,6 +2728,8 @@ function Connect-GraphInteractive($Choice) {
         $script:State.GraphCanWrite = $false
         Set-StatusLabel $script:lblGraph 'Failed' 'Graph: sign-in failed'
         Set-Activity $act 'Failed' $_.Exception.Message
+        $connectKind = if ($script:State.ExoConnected) { 'Warning' } else { 'Failed' }
+        Set-ProcessStatus Connect $connectKind $(if ($script:State.ExoConnected) { Get-ConnectStatusText } else { 'Graph sign-in failed' })
         Update-GraphMoveState
     } finally {
         $ProgressPreference = $prevProgress
@@ -2603,6 +2738,7 @@ function Connect-GraphInteractive($Choice) {
 }
 function Start-ExchangeSignIn([string]$Upn) {
     Set-StatusLabel $script:lblExo 'Running' 'Exchange Online: opening the browser sign-in...'
+    Set-ProcessStatus Connect Running 'Opening the Exchange Online browser sign-in'
     Add-Job -Name 'Sign in to Exchange Online' -Script $script:WS_SignIn -Parameters @{ Upn = $Upn } -OnStart {
         param($job)
         if ($job.Activity) { $job.Activity.SubItems[4].Text = 'Complete the Exchange Online sign-in in your browser. This console stays open.' }
@@ -2616,16 +2752,20 @@ function Start-ExchangeSignIn([string]$Upn) {
         if (-not $r.HasGetRecoverable -or -not $r.HasRestoreRecoverable) {
             Set-StatusLabel $script:lblExo 'Warning' "Exchange Online: $($r.Identity) (missing role)"
             Set-Activity $job.Activity 'Warning' "Signed in as $($r.Identity), but Get-RecoverableItems or Restore-RecoverableItems is not available. Assign the Mailbox Import Export role and sign in again."
+            Set-ProcessStatus Connect Warning (Get-ConnectStatusText)
         } else {
             $org = if ($r.Organization) { " ($($r.Organization))" } else { '' }
             Set-StatusLabel $script:lblExo 'Success' "Exchange Online: $($r.Identity)"
             Set-Activity $job.Activity 'Success' "Signed in as $($r.Identity)$org. Recovery cmdlets are available."
+            Set-ProcessStatus Connect Success (Get-ConnectStatusText)
         }
     } -OnFailure {
         param($err, $job)
         $script:State.ExoConnected = $false
         $script:State.CanRestore = $false
         Set-StatusLabel $script:lblExo 'Failed' 'Exchange Online: sign-in failed'
+        $connectKind = if ($script:State.GraphConnected) { 'Warning' } else { 'Failed' }
+        Set-ProcessStatus Connect $connectKind $(if ($script:State.GraphConnected) { Get-ConnectStatusText } else { 'Exchange Online sign-in failed' })
     }
 }
 function Start-InteractiveSignIn($Choice) {
@@ -2677,6 +2817,7 @@ function Invoke-ConnectExo {
     $p = Show-ExoConnectDialog
     if (-not $p) { return }
     Set-StatusLabel $script:lblExo 'Running' 'Exchange Online: connecting...'
+    Set-ProcessStatus Connect Running 'Connecting to Exchange Online'
     Add-Job -Name 'Connect to Exchange Online' -Script $script:WS_ConnectExo -Parameters $p -OnSuccess {
         param($r, $job)
         $script:State.ExoConnected = $true
@@ -2686,15 +2827,19 @@ function Invoke-ConnectExo {
         if (-not $r.HasGetRecoverable -or -not $r.HasRestoreRecoverable) {
             Set-StatusLabel $script:lblExo 'Warning' "Exchange Online: $($r.Identity) (missing role)"
             Set-Activity $job.Activity 'Warning' ("Connected as $($r.Identity), but Get-RecoverableItems or Restore-RecoverableItems is not available. Assign the Mailbox Import Export role and reconnect.")
+            Set-ProcessStatus Connect Warning (Get-ConnectStatusText)
         } else {
             Set-StatusLabel $script:lblExo 'Success' "Exchange Online: $($r.Identity)"
             Set-Activity $job.Activity 'Success' "Connected as $($r.Identity) to $($r.Organization) (module v$($r.ModuleVersion)). Recovery cmdlets are available."
+            Set-ProcessStatus Connect Success (Get-ConnectStatusText)
         }
     } -OnFailure {
         param($err, $job)
         $script:State.ExoConnected = $false
         $script:State.CanRestore = $false
         Set-StatusLabel $script:lblExo 'Failed' 'Exchange Online: connection failed'
+        $connectKind = if ($script:State.GraphConnected) { 'Warning' } else { 'Failed' }
+        Set-ProcessStatus Connect $connectKind $(if ($script:State.GraphConnected) { Get-ConnectStatusText } else { 'Exchange Online connection failed' })
     }
 }
 function Invoke-InstallExo {
@@ -2709,6 +2854,7 @@ function Invoke-ConnectGraph {
     $p = Show-GraphConnectDialog
     if (-not $p) { return }
     Set-StatusLabel $script:lblGraph 'Running' 'Graph: connecting...'
+    Set-ProcessStatus Connect Running 'Connecting to Microsoft Graph'
     if ($p.Mode -eq 'DeviceCode') {
         $resource = Get-GraphResource
         $scope = "$resource/Mail.ReadWrite.Shared $resource/User.Read offline_access"
@@ -2733,6 +2879,11 @@ function Invoke-DisconnectAll {
         $script:State.ExoConnected = $false; $script:State.GraphConnected = $false; $script:State.CanRestore = $false; $script:State.GraphCanWrite = $false
         Set-StatusLabel $script:lblExo 'Disconnected' 'Exchange Online: not connected'
         Set-StatusLabel $script:lblGraph 'Disconnected' 'Graph: not connected'
+        Set-ProcessStatus Restore Idle 'No restore'
+        Set-ProcessStatus Preview Idle 'No preview'
+        Set-ProcessStatus Search Idle 'No search yet'
+        Set-ProcessStatus Mailbox Idle 'No mailbox selected'
+        Set-ProcessStatus Connect Idle 'Not connected'
         Set-Activity $job.Activity 'Success' 'All sessions closed.'
         Update-GraphMoveState
         Update-BusyState
@@ -2746,6 +2897,7 @@ function Invoke-ResolveMailbox {
     if (-not $id) { Show-Message 'Enter the user principal name or email address of the target mailbox.' $script:AppName 'OK' 'Warning' | Out-Null; return }
     if (-not $script:State.ExoConnected) { Show-Message 'Connect to Exchange Online first.' $script:AppName 'OK' 'Warning' | Out-Null; return }
     Set-StatusLabel $script:lblMailbox 'Running' "Resolving $id..."
+    Set-ProcessStatus Mailbox Running "Resolving $id"
     Add-Job -Name "Resolve mailbox: $id" -Script $script:WS_ResolveMailbox -Parameters @{ Identity = $id } -OnSuccess {
         param($m, $job)
         $script:State.Mailbox = $m
@@ -2759,6 +2911,10 @@ function Invoke-ResolveMailbox {
         $dhText = if ($dh) { "DiscoveryHolds: $('{0:N0}' -f $dh.Items)" } else { '' }
         $info = (@($m.DisplayName, $m.PrimarySmtpAddress, $m.RecipientTypeDetails, (Get-HoldSummary $m), $ri, $dhText) | Where-Object { $_ }) -join '   |   '
         Set-StatusLabel $script:lblMailbox 'Success' $info
+        Set-ProcessStatus Mailbox Success "$($m.DisplayName) <$($m.PrimarySmtpAddress)>"
+        Set-ProcessStatus Search Idle 'No search yet'
+        Set-ProcessStatus Preview Idle 'No preview'
+        Set-ProcessStatus Restore Idle 'No restore'
         $script:btnHoldDetails.Enabled = $true
         $script:Settings.LastMailbox = $script:txtMailbox.Text.Trim()
         Add-MailboxHistory $script:Settings.LastMailbox
@@ -2774,6 +2930,7 @@ function Invoke-ResolveMailbox {
         $script:State.Mailbox = $null
         $script:btnHoldDetails.Enabled = $false
         Set-StatusLabel $script:lblMailbox 'Failed' 'Mailbox not found'
+        Set-ProcessStatus Mailbox Failed 'Mailbox not found'
     }
 }
 function Show-HoldDetails {
@@ -2825,6 +2982,7 @@ function Invoke-Search {
     $script:Settings.LastItemType = [string]$script:cboType.SelectedItem
     Save-AppSettings
     $where = if ($entry) { 'EntryID' } elseif ($folders.Count -gt 1) { 'all held locations' } else { Get-LocationName $folders[0] }
+    Set-ProcessStatus Search Running "Searching $where"
     Add-Job -Name "Search $where in $($script:State.Mailbox.PrimarySmtpAddress)" -Script $script:WS_Search -Parameters $p -OnSuccess {
         param($r, $job)
         $items = @($r.Items | Where-Object { $_ })
@@ -2852,6 +3010,11 @@ function Invoke-Search {
         $warn = @($r.Warnings | Where-Object { $_ })
         if ($warn.Count -or $truncated.Count) { Set-Activity $job.Activity 'Warning' ($msg + $(if ($warn.Count) { '. Some locations failed: ' + ($warn -join ' | ') } else { '' })) }
         else { Set-Activity $job.Activity 'Success' $msg }
+        $searchKind = if ($warn.Count -or $truncated.Count) { 'Warning' } elseif ($items.Count -eq 0) { 'Warning' } else { 'Success' }
+        Set-ProcessStatus Search $searchKind $msg
+    } -OnFailure {
+        param($err, $job)
+        Set-ProcessStatus Search Failed $err
     }
 }
 function Update-SortHeaders {
@@ -2944,6 +3107,7 @@ function Clear-Preview {
     $script:State.SelectedData = $null
     foreach ($v in $script:PreviewFields.Values) { $v.Text = '' }
     Set-StatusLabel $script:lblPreviewState 'Disconnected' 'Select an item'
+    Set-ProcessStatus Preview Idle 'No preview'
     Show-PreviewMessage 'Select an item in the list to see its details.'
 }
 function Show-PreviewMessage([string]$Text, [string]$Tone = 'muted') {
@@ -2987,6 +3151,7 @@ function Show-Preview($d) {
     if ($body.Length -gt 1500000) { $body = $body.Substring(0, 1500000) + '<p><em>Preview truncated because the message is very large.</em></p>' }
     $script:web.DocumentText = New-PreviewDocument $body $banner
     Set-StatusLabel $script:lblPreviewState 'Success' 'Full preview loaded'
+    Set-ProcessStatus Preview Success $(if ($p.Subject) { [string]$p.Subject } else { 'Full preview loaded' })
 }
 function Request-Preview($d) {
     if (-not $d) { return }
@@ -3009,6 +3174,7 @@ function Request-Preview($d) {
     if ($d.PreviewPending) { return }
     $d.PreviewPending = $true
     Set-StatusLabel $script:lblPreviewState 'Running' 'Loading full preview...'
+    Set-ProcessStatus Preview Running $(if ($d.Subject) { "Loading $($d.Subject)" } else { 'Loading the selected message' })
     Show-PreviewMessage 'Loading message...'
     Add-Job -Quiet -Name "Preview: $($d.Subject)" -Script $script:WS_Preview -Context $d -Parameters (Get-JobParameterTable @{
         GraphUser = $script:State.Mailbox.GraphId; EntryID = $d.EntryID; SourceFolder = $d.SourceFolder; Subject = $d.Subject; LastModified = $d.LastModifiedTime
@@ -3022,6 +3188,7 @@ function Request-Preview($d) {
         $job.Context.PreviewPending = $false
         if ([object]::ReferenceEquals($script:State.SelectedData, $job.Context)) {
             Set-StatusLabel $script:lblPreviewState 'Failed' 'Preview failed'
+            Set-ProcessStatus Preview Failed 'Preview failed'
             Show-PreviewMessage ("Could not load this message through Microsoft Graph:`r`n`r`n$err`r`n`r`nHeld items can still be restored with the Exchange options.") 'error'
         }
     }
@@ -3079,7 +3246,7 @@ function Invoke-Restore {
     if ($mode -ne 'Original') { $script:Settings.LastFolder = $rawTarget; Save-AppSettings }
     $script:State.Batch = @{ Total = $items.Count; Done = 0; Success = 0; Warning = 0; Failed = 0; Start = Get-Date; Destination = $dest }
     Write-Activity 'Info' "Restore batch started ($($items.Count) items)" "Mailbox $($script:State.Mailbox.PrimarySmtpAddress), destination $dest, verify = $($script:chkVerify.Checked)"
-    Set-StatusLabel $script:lblSummary 'Running' "Restoring 0 of $($items.Count)..."
+    Set-ProcessStatus Restore Running "0 of $($items.Count)" 0
     foreach ($d in $items) {
         Set-ItemRestoreStatus $d 'Queued' 'Queued'
         $short = if ($d.Subject -and $d.Subject.Length -gt 60) { $d.Subject.Substring(0, 57) + '...' } elseif ($d.Subject) { $d.Subject } else { '(no subject)' }
@@ -3116,18 +3283,21 @@ function Update-BatchProgress([string]$State) {
     if ($State -notin @('Success', 'Warning', 'Failed')) { $State = 'Failed' }
     $b.Done++
     $b[$State] = [int]$b[$State] + 1
-    Set-StatusLabel $script:lblSummary 'Running' ("Restoring {0} of {1}...  {2} ok, {3} warning, {4} failed" -f $b.Done, $b.Total, $b.Success, $b.Warning, $b.Failed)
+    $progressText = '{0} of {1}   {2} ok, {3} warning, {4} failed' -f $b.Done, $b.Total, $b.Success, $b.Warning, $b.Failed
+    $pct = [int](100 * $b.Done / [Math]::Max(1, $b.Total))
     Update-ResultCount
-    Update-BusyState
-    if ($b.Done -lt $b.Total) { return }
+    if ($b.Done -lt $b.Total) {
+        Set-ProcessStatus Restore Running $progressText $pct
+        return
+    }
     $elapsed = ((Get-Date) - $b.Start).TotalSeconds
     $summary = '{0} of {1} item(s) restored to {2} in {3:N0}s' -f $b.Success, $b.Total, $b.Destination, $elapsed
     if ($b.Warning) { $summary += ", $($b.Warning) need attention" }
     if ($b.Failed) { $summary += ", $($b.Failed) failed" }
     $kind = if ($b.Failed -eq 0 -and $b.Warning -eq 0) { 'Success' } elseif ($b.Success -eq 0 -and $b.Warning -eq 0) { 'Failed' } else { 'Warning' }
     Write-Activity $kind 'Restore batch complete' $summary
-    Set-StatusLabel $script:lblSummary $kind $summary
     $script:State.Batch = $null
+    Set-ProcessStatus Restore $kind $summary 100
     if ($script:Closing) { return }
     $icon = switch ($kind) { 'Success' { 'Information' } 'Failed' { 'Error' } default { 'Warning' } }
     $title = switch ($kind) { 'Success' { 'Restore complete' } 'Failed' { 'Restore failed' } default { 'Restore completed with warnings' } }
