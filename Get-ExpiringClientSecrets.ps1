@@ -8,8 +8,8 @@
           Excel/CSV attachments.
  AUTHOR : Anthony Blake
  UPDATED: 2026-12-05  - HTML body: upcoming 10-day expirations first, then
-                        secrets that expired in the last 10 days (full expired
-                        list remains in the attached workbook)
+                        secrets that expired in the last 10 days; tolerate ISE
+                        / hosts where MyCommand.Path is null
  COMPAT : Windows PowerShell 5.1 (Graph REST API, manual pagination)
 ================================================================================
 
@@ -130,13 +130,46 @@ try {
     $TimeZoneLabel = [System.TimeZoneInfo]::Local.StandardName
 }
 
-if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-    $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-} else {
+# Resolve the folder that contains this script. $PSScriptRoot and
+# $MyInvocation.MyCommand.Path are often $null in ISE, Run Selection (F8),
+# or when the file is launched via some scheduled-task / host wrappers.
+# Never pass a null path to Split-Path (it throws ParameterBindingValidationException).
+$ScriptDir = $null
+if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
     $ScriptDir = $PSScriptRoot
 }
+
+if ([string]::IsNullOrWhiteSpace($ScriptDir) -and -not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+    $ScriptDir = Split-Path -Parent $PSCommandPath
+}
+
+$invocationPath = $null
+if ($null -ne $MyInvocation -and $null -ne $MyInvocation.MyCommand) {
+    $invocationPath = $MyInvocation.MyCommand.Path
+}
+if ([string]::IsNullOrWhiteSpace($ScriptDir) -and -not [string]::IsNullOrWhiteSpace($invocationPath)) {
+    $ScriptDir = Split-Path -Parent $invocationPath
+}
+
 if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
-    $ScriptDir = (Get-Location).Path
+    try {
+        if ($psISE -and $psISE.CurrentFile -and -not [string]::IsNullOrWhiteSpace($psISE.CurrentFile.FullPath)) {
+            $ScriptDir = Split-Path -Parent $psISE.CurrentFile.FullPath
+        }
+    } catch {}
+}
+
+if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
+    try {
+        $definition = $MyInvocation.MyCommand.Definition
+        if (-not [string]::IsNullOrWhiteSpace($definition) -and (Test-Path -LiteralPath $definition)) {
+            $ScriptDir = Split-Path -Parent $definition
+        }
+    } catch {}
+}
+
+if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
+    $ScriptDir = (Get-Location).ProviderPath
 }
 
 # Demo / non-Windows preview: don't force C:\Scripts when that path cannot exist.
