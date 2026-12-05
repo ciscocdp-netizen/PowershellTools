@@ -7,8 +7,8 @@ Collection of Windows administration scripts.
 **[Get-ExpiringClientSecrets.ps1](Get-ExpiringClientSecrets.ps1)** scans Microsoft Entra ID app registrations for expiring OAuth client secrets (SAML / OIDC signing certificates are excluded), resolves application owners, and emails a branded HTML summary with Excel or CSV attachments.
 
 - Header uses the Owens & Minor logo from `assets/owens-minor-logo.png` (CID-embedded, no external image host)
-- Email body lists OAuth client secrets that expire in the next 10 days
-- Expired secrets get a separate workbook and an in-body table when any exist
+- Email body lists OAuth client secrets that expire in the next 10 days, then those that expired in the last 10 days
+- Older expired secrets stay in a separate workbook (not in the email body)
 - Preview locally with `.\Get-ExpiringClientSecrets.ps1 -DemoMode -SkipEmail`
 
 Fill in the app registration `ClientId` / `ClientSecret` (or set `EXPIRING_SECRETS_CLIENT_ID` and `EXPIRING_SECRETS_CLIENT_SECRET`) before a production run. Do not commit secrets.

@@ -7,8 +7,9 @@
           resolve application owners, then email a branded HTML report with
           Excel/CSV attachments.
  AUTHOR : Anthony Blake
- UPDATED: 2026-12-04  - Branded HTML email, OM logo header, 10-day OAuth table,
-                        Graph retries, timezone-safe expiry math, CID embedding
+ UPDATED: 2026-12-05  - HTML body: upcoming 10-day expirations first, then
+                        secrets that expired in the last 10 days (full expired
+                        list remains in the attached workbook)
  COMPAT : Windows PowerShell 5.1 (Graph REST API, manual pagination)
 ================================================================================
 
@@ -24,9 +25,9 @@
 
     The HTML email includes:
       - Owens & Minor logo in the header (CID-embedded; no external image host)
-      - Summary cards for the reporting window, the next 10 days, and expired secrets
+      - Summary cards for the reporting window, the next 10 days, and the last 10 days of expiries
       - A table of OAuth client secrets that expire within the next 10 days
-      - A table of already-expired secrets when any exist
+      - A table of OAuth client secrets that expired in the last 10 days (older expired secrets stay in the attachment)
 
     Exit Codes:
         0 = Success (report generated; email sent unless -SkipEmail / -DemoMode)
@@ -75,8 +76,9 @@ if (-not [string]::IsNullOrWhiteSpace($env:EXPIRING_SECRETS_CLIENT_SECRET)) { $C
 # --- Reporting window ---
 $DaysThreshold      = 35     # Report secrets expiring within this many days
 $IncludeExpired     = $true  # $true = also report secrets that have already expired
-$HtmlBodyDays       = 10     # OAuth secrets shown in the HTML email body
-$HtmlTableMaxRows   = 25     # Cap in-body tables; full list stays in the attachment
+$HtmlBodyDays              = 10     # Upcoming OAuth secrets listed in the HTML email body
+$HtmlExpiredLookbackDays   = 10     # Recently expired OAuth secrets listed after the upcoming table
+$HtmlTableMaxRows          = 25     # Cap in-body tables; full list stays in the attachment
 
 # --- Output (use a consistent location accessible by the service account) ---
 $OutputDir = "C:\Scripts\ExpiringSecretsReports"
@@ -594,16 +596,18 @@ function New-ReportEmailBody {
     param(
         [Parameter(Mandatory = $true)][int]$ExpiringCount,
         [Parameter(Mandatory = $true)][int]$ExpiredCount,
+        [Parameter(Mandatory = $true)][int]$RecentlyExpiredCount,
         [Parameter(Mandatory = $true)][int]$CriticalCount,
         [Parameter(Mandatory = $true)][int]$DaysThreshold,
         [Parameter(Mandatory = $true)][int]$HtmlBodyDays,
+        [Parameter(Mandatory = $true)][int]$HtmlExpiredLookbackDays,
         [Parameter(Mandatory = $true)][string]$GeneratedAt,
         [Parameter(Mandatory = $true)][string]$TimeZoneLabel,
         [Parameter(Mandatory = $true)][string]$HeaderColor,
         [Parameter(Mandatory = $true)][string]$HeaderLabel,
         [Parameter(Mandatory = $true)][string]$LogoMarkup,
         [Parameter(Mandatory = $true)][string]$CriticalTableHtml,
-        [Parameter(Mandatory = $true)][string]$ExpiredTableHtml,
+        [Parameter(Mandatory = $true)][string]$RecentlyExpiredTableHtml,
         [AllowEmptyString()][string]$ComputerName
     )
 
@@ -615,11 +619,9 @@ function New-ReportEmailBody {
     elseif ($HeaderLabel -eq "ATTENTION")   { $badgeBg = "#b45309" }
     $thresholdEsc = ConvertTo-HtmlEscaped ([string]$DaysThreshold)
     $bodyDaysEsc  = ConvertTo-HtmlEscaped ([string]$HtmlBodyDays)
+    $lookbackEsc  = ConvertTo-HtmlEscaped ([string]$HtmlExpiredLookbackDays)
 
-    $cardCount = 2
-    if ($ExpiredCount -gt 0) { $cardCount = 3 }
-    $cardWidth = "50%"
-    if ($cardCount -eq 3) { $cardWidth = "33%" }
+    $cardWidth = "33%"
 
     $expiringCard = New-StatCardHtml -Width $cardWidth -Label "Expiring soon" -Value ([string]$ExpiringCount) `
         -Caption "Within the next $DaysThreshold days" `
@@ -629,39 +631,39 @@ function New-ReportEmailBody {
         -Caption "OAuth secrets due this window" `
         -Accent "#b45309" -Border "#f0d3a8" -Background "#fff4e5" -CaptionColor "#9a5b00"
 
-    $expiredCard = ""
-    $expiredAlert = ""
-    $expiredSection = ""
-    if ($ExpiredCount -gt 0) {
-        $expiredCard = New-StatCardHtml -Width $cardWidth -Label "Already expired" -Value ([string]$ExpiredCount) `
-            -Caption "Requires immediate rotation" `
-            -Accent "#b00020" -Border "#f3c2c2" -Background "#fdecec" -CaptionColor "#8a1a1a"
+    $expiredCard = New-StatCardHtml -Width $cardWidth -Label "Expired last $HtmlExpiredLookbackDays days" -Value ([string]$RecentlyExpiredCount) `
+        -Caption "Recently past expiry" `
+        -Accent "#b00020" -Border "#f3c2c2" -Background "#fdecec" -CaptionColor "#8a1a1a"
 
-        $expiredAlert = @"
+    $olderExpiredNote = ""
+    $olderCount = $ExpiredCount - $RecentlyExpiredCount
+    if ($olderCount -gt 0) {
+        $olderExpiredNote = @"
                             <tr>
-                                <td style="padding:0 24px 12px 24px;">
-                                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-left:4px solid #b00020;background-color:#fdecec;">
-                                        <tr><td style="padding:14px 16px;font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:21px;color:#8a1a1a;">
-                                            <strong>Action needed:</strong> $ExpiredCount OAuth client secret(s) have already expired and must be rotated immediately. Names are listed below; full details are in the attached <strong>Expired</strong> workbook.
-                                        </td></tr>
-                                    </table>
-                                </td>
-                            </tr>
-"@
-        $expiredSection = @"
-                            <tr>
-                                <td style="padding:8px 24px 4px 24px;font-family:Segoe UI,Arial,sans-serif;">
-                                    <div style="font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#b00020;font-weight:700;">Expired OAuth credentials</div>
-                                    <div style="font-size:16px;line-height:22px;font-weight:700;color:#1c2b3a;padding:4px 0 10px 0;">Already past expiry</div>
-                                </td>
-                            </tr>
-                            <tr>
-                                <td style="padding:0 24px 16px 24px;">
-$ExpiredTableHtml
+                                <td style="padding:8px 24px 4px 24px;font-family:Segoe UI,Arial,sans-serif;font-size:12px;line-height:18px;color:#5b6b7c;">
+                                    $olderCount additional expired secret(s) older than $lookbackEsc days are in the attached <strong>Expired</strong> workbook.
                                 </td>
                             </tr>
 "@
     }
+
+    $recentlyExpiredSection = @"
+                            <tr>
+                                <td style="padding:16px 24px 4px 24px;font-family:Segoe UI,Arial,sans-serif;">
+                                    <div style="font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#b00020;font-weight:700;">Recently expired</div>
+                                    <div style="font-size:16px;line-height:22px;font-weight:700;color:#1c2b3a;padding:4px 0 6px 0;">OAuth client secrets that expired in the last $lookbackEsc days</div>
+                                    <div style="font-size:13px;line-height:19px;color:#5b6b7c;padding:0 0 10px 0;">
+                                        These credentials have already lapsed and should be rotated. Secrets that expired more than $lookbackEsc days ago are not listed here.
+                                    </div>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td style="padding:0 24px 8px 24px;">
+$RecentlyExpiredTableHtml
+                                </td>
+                            </tr>
+$olderExpiredNote
+"@
 
     return @"
 <!DOCTYPE html>
@@ -685,7 +687,7 @@ $ExpiredTableHtml
 </head>
 <body style="margin:0;padding:0;background-color:#e8ecf1;">
     <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">
-        $labelEsc : $CriticalCount OAuth client secret(s) expire in the next $bodyDaysEsc days; $ExpiringCount within $thresholdEsc days; $ExpiredCount already expired.
+        $labelEsc : $CriticalCount OAuth client secret(s) expire in the next $bodyDaysEsc days; $RecentlyExpiredCount expired in the last $lookbackEsc days.
     </div>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#e8ecf1;" bgcolor="#e8ecf1">
         <tr>
@@ -724,7 +726,7 @@ $ExpiredTableHtml
                             Hello,<br /><br />
                             Attached are the latest reports for App Registration <strong>OAuth client secrets</strong>.
                             Expiring and expired secrets are split into <strong>separate</strong> workbooks for triage.
-                            Secrets that expire in the <strong>next $bodyDaysEsc days</strong> are also listed in this message so they can be actioned without opening the attachment.
+                            This message lists secrets that expire in the <strong>next $bodyDaysEsc days</strong>, followed by those that expired in the <strong>last $lookbackEsc days</strong>.
                         </td>
                     </tr>
 
@@ -741,11 +743,7 @@ $expiredCard
                         </td>
                     </tr>
 
-$expiredAlert
-
-$expiredSection
-
-                    <!-- 10-day OAuth table -->
+                    <!-- 10-day upcoming OAuth table -->
                     <tr>
                         <td style="padding:8px 24px 4px 24px;font-family:Segoe UI,Arial,sans-serif;">
                             <div style="font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#b45309;font-weight:700;">Upcoming window</div>
@@ -761,6 +759,8 @@ $CriticalTableHtml
                         </td>
                     </tr>
 
+$recentlyExpiredSection
+
                     <!-- Metadata -->
                     <tr>
                         <td style="padding:12px 24px 4px 24px;">
@@ -771,7 +771,7 @@ $CriticalTableHtml
                                 </tr>
                                 <tr>
                                     <td style="padding:0 0 12px 0;font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#5b6b7c;">Reporting window</td>
-                                    <td align="right" style="padding:0 0 12px 0;font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#1c2b3a;font-weight:600;">$thresholdEsc days (body detail: $bodyDaysEsc days)</td>
+                                    <td align="right" style="padding:0 0 12px 0;font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#1c2b3a;font-weight:600;">$thresholdEsc days (body: next $bodyDaysEsc / last $lookbackEsc)</td>
                                 </tr>
                             </table>
                         </td>
@@ -898,6 +898,7 @@ function Get-DemoSecretRows {
         @{ Name = "Okta Provisioning";           Secret = "okta-scim";           Days = 9;   Owners = "Priya Shah";        Emails = "priya.shah@owens-minor.com" },
         @{ Name = "Power BI Gateway";            Secret = "pbi-gw";              Days = 22;  Owners = "Analytics Team";    Emails = "dl-om-bi@owens-minor.com" },
         @{ Name = "HR Workday Sync";             Secret = "workday-prod";        Days = -3;  Owners = "Morgan Lee";        Emails = "morgan.lee@owens-minor.com" },
+        @{ Name = "Citrix Gateway";              Secret = "citrix-oauth";        Days = -8;  Owners = "Remote Access";     Emails = "remote.access@owens-minor.com" },
         @{ Name = "Azure DevOps Pipeline";       Secret = "ado-deploy";          Days = 0;   Owners = "Platform Engineering"; Emails = "dl-om-platform@owens-minor.com" },
         @{ Name = "Salesforce Connected App";    Secret = "sfdc-prod";           Days = 5;   Owners = "Alex Kim; Sam Patel"; Emails = "alex.kim@owens-minor.com; sam.patel@owens-minor.com" },
         @{ Name = "QualityLabs <PROD>";          Secret = $null;                 Days = 1;   Owners = "QA Operations";     Emails = "qa.ops@owens-minor.com" },
@@ -1054,12 +1055,14 @@ Write-Log "  - With NO owners assigned     : $secretsNoOwners" -Level INFO
 
 $ExpiringReportPath = $null
 $ExpiredReportPath  = $null
-$ExpiringCount      = 0
-$ExpiredCount       = 0
-$CriticalCount      = 0
-$ExpiringList       = @()
-$ExpiredList        = @()
-$CriticalList       = @()
+$ExpiringCount           = 0
+$ExpiredCount            = 0
+$CriticalCount           = 0
+$RecentlyExpiredCount    = 0
+$ExpiringList            = @()
+$ExpiredList             = @()
+$CriticalList            = @()
+$RecentlyExpiredList     = @()
 
 try {
     Write-Log "Deduplicating and splitting results..." -Level INFO
@@ -1074,12 +1077,19 @@ try {
         )
     }
 
-    $ExpiredList   = @($uniqueItems | Where-Object { $_.Status -eq 'EXPIRED' })
-    $ExpiringList  = @($uniqueItems | Where-Object { $_.Status -eq 'Expiring' })
-    $CriticalList  = @($ExpiringList | Where-Object { $_.DaysRemaining -ge 0 -and $_.DaysRemaining -le $HtmlBodyDays })
-    $ExpiredCount  = $ExpiredList.Count
-    $ExpiringCount = $ExpiringList.Count
-    $CriticalCount = $CriticalList.Count
+    $ExpiredList  = @($uniqueItems | Where-Object { $_.Status -eq 'EXPIRED' })
+    $ExpiringList = @($uniqueItems | Where-Object { $_.Status -eq 'Expiring' })
+    $CriticalList = @($ExpiringList | Where-Object { $_.DaysRemaining -ge 0 -and $_.DaysRemaining -le $HtmlBodyDays })
+    # Most recently expired first (e.g. yesterday before 9 days ago).
+    $RecentlyExpiredList = @(
+        $ExpiredList |
+        Where-Object { $_.DaysRemaining -lt 0 -and $_.DaysRemaining -ge (-1 * $HtmlExpiredLookbackDays) } |
+        Sort-Object @{ Expression = 'DaysRemaining'; Descending = $true }, @{ Expression = 'Name'; Descending = $false }
+    )
+    $ExpiredCount         = $ExpiredList.Count
+    $ExpiringCount        = $ExpiringList.Count
+    $CriticalCount        = $CriticalList.Count
+    $RecentlyExpiredCount = $RecentlyExpiredList.Count
 
     if ($ExpiringCount -gt 0) {
         $ExpiringReportPath = Export-SecretReport `
@@ -1107,6 +1117,7 @@ try {
     }
 
     Write-Log "OAuth secrets expiring within $HtmlBodyDays days (HTML body): $CriticalCount" -Level INFO
+    Write-Log "OAuth secrets expired in the last $HtmlExpiredLookbackDays days (HTML body): $RecentlyExpiredCount" -Level INFO
 } catch {
     Write-Log "Failed to export report(s): $($_.Exception.Message)" -Level ERROR
     exit 3
@@ -1134,7 +1145,7 @@ try {
     # Header stays brand navy so the (non-transparent) OM logo blends into the banner.
     # Severity is communicated with a badge, the alert strip, and mail priority.
     $headerColor = $BrandNavy
-    if ($ExpiredCount -gt 0) {
+    if ($RecentlyExpiredCount -gt 0) {
         $headerLabel = "ACTION REQUIRED"
     } elseif ($CriticalCount -gt 0) {
         $headerLabel = "ATTENTION"
@@ -1150,8 +1161,9 @@ try {
     }
 
     $criticalEmpty = "No OAuth client secrets expire in the next $HtmlBodyDays days. The attached expiring workbook covers the full $DaysThreshold-day window."
-    $criticalTableHtml = New-CredentialTableHtml -Items $CriticalList -MaxRows $HtmlTableMaxRows -EmptyMessage $criticalEmpty
-    $expiredTableHtml  = New-CredentialTableHtml -Items $ExpiredList  -MaxRows $HtmlTableMaxRows -EmptyMessage "No expired OAuth client secrets were found."
+    $recentEmpty   = "No OAuth client secrets expired in the last $HtmlExpiredLookbackDays days."
+    $criticalTableHtml        = New-CredentialTableHtml -Items $CriticalList -MaxRows $HtmlTableMaxRows -EmptyMessage $criticalEmpty
+    $recentlyExpiredTableHtml = New-CredentialTableHtml -Items $RecentlyExpiredList -MaxRows $HtmlTableMaxRows -EmptyMessage $recentEmpty
 
     $reportHostName = $env:COMPUTERNAME
     if ([string]::IsNullOrWhiteSpace($reportHostName)) { $reportHostName = $env:HOSTNAME }
@@ -1161,16 +1173,18 @@ try {
     $EmailBody = New-ReportEmailBody `
         -ExpiringCount $ExpiringCount `
         -ExpiredCount $ExpiredCount `
+        -RecentlyExpiredCount $RecentlyExpiredCount `
         -CriticalCount $CriticalCount `
         -DaysThreshold $DaysThreshold `
         -HtmlBodyDays $HtmlBodyDays `
+        -HtmlExpiredLookbackDays $HtmlExpiredLookbackDays `
         -GeneratedAt $generatedAt `
         -TimeZoneLabel $TimeZoneLabel `
         -HeaderColor $headerColor `
         -HeaderLabel $headerLabel `
         -LogoMarkup $logoMarkup `
         -CriticalTableHtml $criticalTableHtml `
-        -ExpiredTableHtml $expiredTableHtml `
+        -RecentlyExpiredTableHtml $recentlyExpiredTableHtml `
         -ComputerName $reportHostName
 
     $textBody = @"
@@ -1181,17 +1195,18 @@ Generated: $generatedAt ($TimeZoneLabel)
 
 Expiring within $DaysThreshold days : $ExpiringCount
 Expiring within $HtmlBodyDays days  : $CriticalCount
-Already expired                 : $ExpiredCount
+Expired in the last $HtmlExpiredLookbackDays days : $RecentlyExpiredCount
+Expired (all, in attachment)    : $ExpiredCount
 
-OAuth client secrets expiring in the next $HtmlBodyDays days are listed in the HTML version of this message. Full details are in the attached workbook(s).
+OAuth client secrets expiring in the next $HtmlBodyDays days are listed first in the HTML version of this message, followed by secrets that expired in the last $HtmlExpiredLookbackDays days. Full details are in the attached workbook(s).
 SAML and OIDC signing certificates are intentionally excluded.
 
 Enterprise Application Team
 "@
 
     $EmailSubject = $Subject
-    if ($ExpiredCount -gt 0) {
-        $EmailSubject = "$Subject - ACTION REQUIRED ($ExpiredCount expired)"
+    if ($RecentlyExpiredCount -gt 0) {
+        $EmailSubject = "$Subject - ACTION REQUIRED ($RecentlyExpiredCount expired in last $HtmlExpiredLookbackDays days)"
     } elseif ($CriticalCount -gt 0) {
         $EmailSubject = "$Subject - $CriticalCount expire within $HtmlBodyDays days"
     }
@@ -1219,7 +1234,7 @@ Enterprise Application Team
             -HtmlBody $EmailBody -TextBody $textBody `
             -Attachments $Attachments `
             -LogoPath $LogoPath -LogoContentId $logoCid `
-            -HighPriority ($ExpiredCount -gt 0)
+            -HighPriority ($RecentlyExpiredCount -gt 0)
         Write-Log "Email sent successfully to $($ToEmail -join ', ')" -Level INFO
     }
 } catch {
