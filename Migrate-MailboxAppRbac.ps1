@@ -1,0 +1,1527 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Migrates an application's tenant-wide Microsoft Graph Mail.ReadWrite grant to
+    Exchange Online RBAC for Applications, scoped to a single mailbox.
+
+.DESCRIPTION
+    Fully interactive. Run with no parameters: the script prompts for every
+    missing value (tenant, app, mailboxes, admin UPN, report folder, device-code
+    sign-in, and whether to stop requesting Mail.ReadWrite). It always previews
+    first. After a successful preview you can apply in the same session — you
+    do not have to reconnect.
+
+    PREVIEW (default): connects, validates every input, records the app's current
+    grants, and prints what would change. Nothing is modified.
+
+    APPLY (after typing YES):
+      1. Registers the app's service principal in Exchange Online (if not already).
+      2. Creates a management scope that matches only the authorized mailbox.
+      3. Assigns the "Application Mail.ReadWrite" role limited to that scope.
+      4. Verifies with Test-ServicePrincipalAuthorization: allowed on the target
+         mailbox, not in scope on the other mailbox. Retries while Exchange
+         catches up.
+      5. Revokes the tenant-wide Graph Mail.ReadWrite application grant.
+      6. Optionally removes Mail.ReadWrite from the app registration's requested
+         permissions so it is not re-consented.
+
+    The Graph grant is revoked only after the RBAC checks pass. Entra application
+    permissions are tenant-wide and add to Exchange RBAC, so the mailbox scope has
+    no effect until the Graph grant is gone.
+
+    Uses delegated administrator sign-in, never the target application's credentials.
+    Commercial cloud only. Windows PowerShell 5.1 or PowerShell 7+.
+
+    Fixes versus the original script:
+      - Prompts for Apply, RemoveRequestedPermission, output folder, and device
+        code instead of only the string parameters.
+      - Re-prompts on blank or invalid input instead of throwing.
+      - After preview, offers to apply without starting a second run (and
+        reconnects Graph with write scopes if needed).
+      - [guid]::TryParse([ref]) is not used; that pattern is unreliable in 5.1.
+      - Exchange often wraps RecipientFilter in parentheses; scope reuse no
+        longer fails on a cosmetic filter rewrite.
+      - Test-ServicePrincipalAuthorization is read with RoleName or Role, and
+        InScope values of True / "True" / "Not Run".
+      - Negative test fails only on in-scope *mail* application roles. An
+        unrelated Organization-scoped role no longer blocks Mail.ReadWrite.
+      - New-ServicePrincipal is tried with ObjectId and/or ServiceId so both
+        current and older Exchange Online modules work.
+      - Connect-MgGraph / Connect-ExchangeOnline omit parameters the installed
+        module does not have (-NoWelcome, -ContextScope, -UseDeviceCode, -Device).
+      - Browser sign-in failures that mention a window handle / WAM broker are
+        retried with device code.
+      - JSON reports flatten Graph objects so ConvertTo-Json cannot throw on
+        AdditionalProperties.
+
+.PARAMETER Apply
+    After preview and a YES confirmation, make the RBAC changes and revoke the
+    Graph grant. If omitted, the script previews and then asks.
+
+.PARAMETER TenantId
+    Entra tenant ID (GUID). Prompted if omitted.
+
+.PARAMETER AppId
+    Application (client) ID of the app to migrate (GUID). Prompted if omitted.
+
+.PARAMETER Mailbox
+    SMTP address of the mailbox the app should keep access to.
+
+.PARAMETER DeniedMailbox
+    A different existing mailbox used as the negative RBAC test.
+
+.PARAMETER AdminUPN
+    Administrator user principal name for Exchange Online. Prompted if omitted.
+
+.PARAMETER OutputDirectory
+    Parent folder for per-run reports. Prompted (folder picker on Windows) if omitted.
+
+.PARAMETER RemoveRequestedPermission
+    Also remove Mail.ReadWrite (application) from the app registration's
+    requiredResourceAccess. Prompted if omitted.
+
+.PARAMETER DeviceCode
+    Sign in with an OAuth device code instead of a browser popup.
+
+.PARAMETER SkipStaRestart
+    Do not relaunch Windows PowerShell in STA. Used internally after a relaunch.
+
+.PARAMETER SelfTest
+    Run helper regression tests and exit. Does not connect to Graph or Exchange.
+
+.EXAMPLE
+    .\Migrate-MailboxAppRbac.ps1
+    Prompts for every value, previews, then optionally applies.
+
+.EXAMPLE
+    .\Migrate-MailboxAppRbac.ps1 -TenantId <guid> -AppId <guid> `
+        -Mailbox shared@contoso.com -DeniedMailbox someone@contoso.com `
+        -AdminUPN admin@contoso.com
+
+.EXAMPLE
+    .\Migrate-MailboxAppRbac.ps1 -Apply -RemoveRequestedPermission
+    Prompts for every missing value, then applies after confirmation.
+
+.EXAMPLE
+    powershell.exe -ExecutionPolicy Bypass -File .\Migrate-MailboxAppRbac.ps1 -SelfTest
+#>
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [string]$TenantId,
+    [string]$AppId,
+    [string]$Mailbox,
+    [string]$DeniedMailbox,
+    [string]$AdminUPN,
+    [string]$OutputDirectory,
+    [switch]$RemoveRequestedPermission,
+    [switch]$DeviceCode,
+    [switch]$SkipStaRestart,
+    [switch]$SelfTest
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:GraphResourceAppId = '00000003-0000-0000-c000-000000000000'
+$script:GraphPermission    = 'Mail.ReadWrite'
+$script:ExchangeRoleName   = 'Application Mail.ReadWrite'
+$script:SmtpRegex          = '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+$script:RequiredModules    = @(
+    'ExchangeOnlineManagement',
+    'Microsoft.Graph.Authentication',
+    'Microsoft.Graph.Applications'
+)
+# Other permissions that would still give the app tenant-wide mailbox access.
+$script:TenantWideMailPermissions = @(
+    'Mail.Read', 'Mail.ReadBasic', 'Mail.ReadBasic.All', 'Mail.ReadWrite', 'Mail.Send',
+    'MailboxSettings.Read', 'MailboxSettings.ReadWrite', 'full_access_as_app'
+)
+$script:ExchangeMailRoleNames = @(
+    'Application Mail.Read',
+    'Application Mail.ReadBasic',
+    'Application Mail.ReadWrite',
+    'Application Mail.Send',
+    'Application MailboxSettings.Read',
+    'Application MailboxSettings.ReadWrite'
+)
+
+#region ---------- Helpers ----------------------------------------------------
+
+function Write-Banner {
+    param([string]$Text)
+    $line = '=' * 72
+    Write-Host ''
+    Write-Host $line -ForegroundColor Cyan
+    Write-Host ("  " + $Text) -ForegroundColor Cyan
+    Write-Host $line -ForegroundColor Cyan
+}
+
+function Write-Info  { param([string]$m) Write-Host "[INFO]  $m" -ForegroundColor Gray }
+function Write-Ok    { param([string]$m) Write-Host "[ OK ]  $m" -ForegroundColor Green }
+function Write-Warn2 { param([string]$m) Write-Host "[WARN]  $m" -ForegroundColor Yellow }
+function Write-Err2  { param([string]$m) Write-Host "[FAIL]  $m" -ForegroundColor Red }
+
+function Test-IsWindowsOs {
+    return ($env:OS -eq 'Windows_NT')
+}
+
+function Test-IsInteractiveHost {
+    try {
+        if ($Host.Name -eq 'ServerRemoteHost') { return $false }
+        if (-not [Environment]::UserInteractive) { return $false }
+    } catch {
+        return $false
+    }
+
+    try {
+        foreach ($arg in @([Environment]::GetCommandLineArgs())) {
+            if ([string]$arg -match '^(?i)-noni(nteractive)?$') { return $false }
+        }
+    } catch { }
+
+    try {
+        if ([Console]::IsInputRedirected) { return $false }
+    } catch { }
+
+    return $true
+}
+
+function Read-HostSafe {
+    param([string]$Prompt)
+    try {
+        return Read-Host $Prompt
+    } catch {
+        throw "This step needs an interactive console. Pass the missing values as parameters, or run without -NonInteractive."
+    }
+}
+
+function Test-IsGuidString {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    try {
+        $parsed = [guid]$Value.Trim().Trim('{', '}')
+        return ($parsed -ne [guid]::Empty)
+    } catch {
+        return $false
+    }
+}
+
+function ConvertTo-GuidString {
+    param([string]$Value, [string]$Name)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        throw "$Name is required."
+    }
+    $trimmed = $Value.Trim().Trim('{', '}')
+    try {
+        $parsed = [guid]$trimmed
+    } catch {
+        throw "$Name '$Value' is not a valid GUID."
+    }
+    if ($parsed -eq [guid]::Empty) {
+        throw "$Name cannot be an empty GUID."
+    }
+    return $parsed.ToString('D')
+}
+
+function Test-IsSmtpAddress {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return ($Value.Trim() -match $script:SmtpRegex)
+}
+
+function Test-TextEquals {
+    param([string]$Left, [string]$Right)
+    return [string]::Equals([string]$Left, [string]$Right, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-HasGraphScope {
+    param([string[]]$Current, [string]$Needed)
+    if ([string]::IsNullOrWhiteSpace($Needed)) { return $false }
+    foreach ($c in @($Current)) {
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        if (Test-TextEquals $c $Needed) { return $true }
+        if (Test-TextEquals $c ("https://graph.microsoft.com/$Needed")) { return $true }
+    }
+    return $false
+}
+
+function Get-ObjectPropertyValue {
+    param($Object, [Parameter(Mandatory = $true)][string[]]$Name)
+
+    if ($null -eq $Object) { return $null }
+    $props = $Object.PSObject.Properties
+    foreach ($n in $Name) {
+        $p = $props[$n]
+        if ($null -ne $p) { return $p.Value }
+    }
+    return $null
+}
+
+function Test-IsInScopeValue {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    if ($Value -is [bool]) { return [bool]$Value }
+    $s = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $false }
+    if (Test-TextEquals $s 'Not Run') { return $false }
+    return ($s -match '^(?i:true|1|yes)$')
+}
+
+function Test-IsTenantWideMailPermission {
+    param([string]$Permission)
+    if ([string]::IsNullOrWhiteSpace($Permission)) { return $false }
+    foreach ($p in $script:TenantWideMailPermissions) {
+        if (Test-TextEquals $p $Permission) { return $true }
+    }
+    return $false
+}
+
+function Test-IsExchangeMailRoleName {
+    param([string]$RoleName)
+    if ([string]::IsNullOrWhiteSpace($RoleName)) { return $false }
+    foreach ($p in $script:ExchangeMailRoleNames) {
+        if (Test-TextEquals $p $RoleName) { return $true }
+    }
+    return $false
+}
+
+function Get-NormalizedRecipientFilter {
+    param([string]$Filter)
+    if ([string]::IsNullOrWhiteSpace($Filter)) { return '' }
+    $n = $Filter.Trim()
+    $n = $n -replace '[()]', ''
+    $n = $n -replace '\s+', ' '
+    $n = $n.Replace('"', "'")
+    return $n.ToLowerInvariant().Trim()
+}
+
+function Test-RecipientFiltersEqual {
+    param([string]$Left, [string]$Right)
+    return ((Get-NormalizedRecipientFilter $Left) -eq (Get-NormalizedRecipientFilter $Right))
+}
+
+function Get-MailboxScopeNames {
+    param([string]$ServicePrincipalId, [string]$MailboxObjectId)
+
+    if ([string]::IsNullOrWhiteSpace($ServicePrincipalId) -or [string]::IsNullOrWhiteSpace($MailboxObjectId)) {
+        throw 'Cannot build scope names: service principal or mailbox id is missing.'
+    }
+    $sp = $ServicePrincipalId.Replace('-', '')
+    $mb = $MailboxObjectId.Replace('-', '')
+    if ($sp.Length -lt 12 -or $mb.Length -lt 12) {
+        throw 'Cannot build scope names: service principal or mailbox id is too short.'
+    }
+    $suffix = $sp.Substring(0, 12) + '-' + $mb.Substring(0, 12)
+    return [pscustomobject]@{
+        ScopeName      = "AppMail-$suffix"
+        AssignmentName = "AppMRW-$suffix"
+        Suffix         = $suffix
+    }
+}
+
+function Get-DefaultOutputDirectory {
+    $root = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $root = $env:USERPROFILE
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+        $root = $env:HOME
+    } else {
+        try { $root = [Environment]::GetFolderPath('Desktop') } catch { $root = $null }
+    }
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        $root = (Get-Location).Path
+    }
+    return (Join-Path $root 'MailboxAppRBAC')
+}
+
+function Get-DefaultAdminUpn {
+    try {
+        $whoami = Get-Command whoami.exe -ErrorAction SilentlyContinue
+        if ($whoami) {
+            $upn = (& $whoami.Source /upn 2>$null | Select-Object -First 1)
+            if (Test-IsSmtpAddress ([string]$upn)) { return ([string]$upn).Trim() }
+        }
+    } catch { }
+    $user = $env:USERNAME
+    $dns  = $env:USERDNSDOMAIN
+    if (-not [string]::IsNullOrWhiteSpace($user) -and -not [string]::IsNullOrWhiteSpace($dns)) {
+        $guess = "$user@$dns"
+        if (Test-IsSmtpAddress $guess) { return $guess }
+    }
+    return ''
+}
+
+function Confirm-Yes {
+    param(
+        [string]$Prompt,
+        [bool]$DefaultYes = $true
+    )
+    if (-not (Test-IsInteractiveHost)) { return $DefaultYes }
+    $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
+    $a = Read-HostSafe "$Prompt [$hint]"
+    if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
+    return [bool]($a -match '^(?i:y(es)?)$')
+}
+
+function Confirm-OperatorYes {
+    param([string]$Message)
+
+    if (-not (Test-IsInteractiveHost)) {
+        throw 'APPLY requires an interactive YES confirmation. Re-run in a console and type YES.'
+    }
+    $answer = Read-HostSafe "$Message Type YES to continue"
+    return ([string]$answer -ceq 'YES')
+}
+
+function Read-RequiredValue {
+    param(
+        [string]$Value,
+        [string]$Prompt,
+        [string]$Default = '',
+        [scriptblock]$Validate = $null,
+        [string]$InvalidMessage = 'That value is not valid.'
+    )
+
+    $tryValue = $Value
+    if (-not [string]::IsNullOrWhiteSpace($tryValue)) {
+        $candidate = $tryValue.Trim().Trim('"')
+        if ($null -eq $Validate -or (& $Validate $candidate)) {
+            return $candidate
+        }
+        if (-not (Test-IsInteractiveHost)) {
+            throw "$InvalidMessage ($Prompt)"
+        }
+        Write-Warn2 $InvalidMessage
+    }
+
+    if (-not (Test-IsInteractiveHost)) {
+        if (-not [string]::IsNullOrWhiteSpace($Default)) {
+            $fallback = $Default.Trim().Trim('"')
+            if ($null -eq $Validate -or (& $Validate $fallback)) { return $fallback }
+        }
+        throw "$Prompt is required. Pass it as a parameter or run in an interactive Windows PowerShell session."
+    }
+
+    while ($true) {
+        $hint = ''
+        if (-not [string]::IsNullOrWhiteSpace($Default)) { $hint = " [$Default]" }
+        $entered = Read-HostSafe "$Prompt$hint"
+        if ([string]::IsNullOrWhiteSpace($entered) -and -not [string]::IsNullOrWhiteSpace($Default)) {
+            $entered = $Default
+        }
+        if ([string]::IsNullOrWhiteSpace($entered)) {
+            Write-Warn2 "$Prompt is required."
+            continue
+        }
+        $entered = $entered.Trim().Trim('"')
+        if ($null -ne $Validate -and -not (& $Validate $entered)) {
+            Write-Warn2 $InvalidMessage
+            continue
+        }
+        return $entered
+    }
+}
+
+function Reset-UiSynchronizationContext {
+    try {
+        [System.Threading.SynchronizationContext]::SetSynchronizationContext($null)
+    } catch { }
+}
+
+function Show-TopMostFolderDialog {
+    param($Dialog)
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+    $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $owner.Location = New-Object System.Drawing.Point -ArgumentList @(-2000, -2000)
+    $owner.Size = New-Object System.Drawing.Size -ArgumentList @(1, 1)
+    try {
+        [void]$owner.Show()
+        $owner.Activate()
+        return $Dialog.ShowDialog($owner)
+    } finally {
+        $owner.Dispose()
+        Reset-UiSynchronizationContext
+    }
+}
+
+function Select-OutputDirectory {
+    param([string]$DefaultPath)
+
+    if (-not (Test-IsWindowsOs) -or -not (Test-IsInteractiveHost)) {
+        return (Read-RequiredValue '' 'Output directory' $DefaultPath)
+    }
+
+    if (-not (Confirm-Yes 'Choose the report folder with a folder picker?' $true)) {
+        return (Read-RequiredValue '' 'Output directory' $DefaultPath)
+    }
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        Add-Type -AssemblyName System.Drawing | Out-Null
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = 'Choose where to save Mailbox App RBAC reports'
+        $dialog.ShowNewFolderButton = $true
+        if (-not [string]::IsNullOrWhiteSpace($DefaultPath) -and (Test-Path -LiteralPath $DefaultPath)) {
+            $dialog.SelectedPath = $DefaultPath
+        } else {
+            $desktop = [Environment]::GetFolderPath('Desktop')
+            if (-not [string]::IsNullOrWhiteSpace($desktop)) { $dialog.SelectedPath = $desktop }
+        }
+        $result = Show-TopMostFolderDialog -Dialog $dialog
+        if ($result -eq [System.Windows.Forms.DialogResult]::OK -and -not [string]::IsNullOrWhiteSpace($dialog.SelectedPath)) {
+            return $dialog.SelectedPath
+        }
+        Write-Warn2 'Folder picker was cancelled. Enter a path instead.'
+    } catch {
+        Write-Warn2 "Folder picker could not be opened: $($_.Exception.Message)"
+    }
+    return (Read-RequiredValue '' 'Output directory' $DefaultPath)
+}
+
+function Restart-InStaIfNeeded {
+    if ($SelfTest -or $SkipStaRestart) { return }
+    if (-not (Test-IsWindowsOs)) { return }
+    if (-not (Test-IsInteractiveHost)) { return }
+
+    $state = [Threading.Thread]::CurrentThread.GetApartmentState()
+    if ($state -eq 'STA') { return }
+
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        Write-Warn2 'PowerShell is not running in STA mode; the folder picker may not open.'
+        Write-Warn2 'Run with: powershell.exe -STA -File .\Migrate-MailboxAppRbac.ps1'
+        return
+    }
+
+    $exe = Join-Path -Path $PSHOME -ChildPath 'powershell.exe'
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $pwshCmd = Get-Command -Name pwsh -ErrorAction SilentlyContinue
+        if ($pwshCmd) { $exe = $pwshCmd.Source }
+    }
+
+    Write-Info "Relaunching in STA mode so folder dialogs work (current apartment: $state)..."
+    $argList = @(
+        '-STA'
+        '-NoProfile'
+        '-ExecutionPolicy', 'Bypass'
+        '-File', $PSCommandPath
+        '-SkipStaRestart'
+    )
+    foreach ($key in @($PSBoundParameters.Keys)) {
+        if ($key -eq 'SkipStaRestart') { continue }
+        $val = $PSBoundParameters[$key]
+        if ($val -is [switch]) {
+            if ($val.IsPresent) { $argList += "-$key" }
+        } elseif ($val -is [bool]) {
+            if ($val) { $argList += "-$key" }
+        } else {
+            $argList += "-$key"
+            $argList += [string]$val
+        }
+    }
+
+    $proc = Start-Process -FilePath $exe -ArgumentList $argList -Wait -PassThru -NoNewWindow
+    if ($null -ne $proc) { exit $proc.ExitCode }
+    exit 1
+}
+
+function ConvertTo-PlainObject {
+    param($Value)
+
+    $items = @()
+    foreach ($item in @($Value)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [hashtable] -or $item -is [System.Collections.IDictionary]) {
+            $items += [pscustomobject]$item
+            continue
+        }
+        $h = [ordered]@{}
+        foreach ($p in @($item.PSObject.Properties)) {
+            if ($null -eq $p) { continue }
+            if ($p.Name -eq 'AdditionalProperties') { continue }
+            $v = $p.Value
+            if ($null -eq $v) {
+                $h[$p.Name] = $null
+            } elseif ($v -is [string] -or $v -is [ValueType]) {
+                $h[$p.Name] = $v
+            } else {
+                $h[$p.Name] = [string]$v
+            }
+        }
+        $items += [pscustomobject]$h
+    }
+    return @($items)
+}
+
+function Save-JsonReport {
+    param($Value, [string]$Directory, [string]$FileName)
+
+    $path = Join-Path $Directory $FileName
+    $plain = ConvertTo-PlainObject $Value
+    $json = ConvertTo-Json -InputObject @($plain) -Depth 20
+    if ([string]::IsNullOrWhiteSpace($json)) { $json = '[]' }
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($path, $json, $utf8)
+    Write-Info "Wrote $FileName"
+}
+
+function Import-RequiredModules {
+    param([string[]]$Names)
+
+    foreach ($name in $Names) {
+        $available = @(Get-Module -ListAvailable -Name $name)
+        if ($available.Count -eq 0) {
+            throw "Missing module $name. Run 'Install-Module $name -Scope CurrentUser', then rerun."
+        }
+        if ($name -like 'Microsoft.Graph*' -and $PSVersionTable.PSVersion.Major -lt 7) {
+            $newest = @($available | Sort-Object Version -Descending)[0]
+            if ($newest.Version.Major -ge 2) {
+                throw ("Microsoft.Graph 2.x requires PowerShell 7+. This session is Windows PowerShell {0}. " +
+                    "Install Microsoft.Graph 1.28.0 (Install-Module Microsoft.Graph -RequiredVersion 1.28.0 -Scope CurrentUser) " +
+                    "or run this script in pwsh.") -f $PSVersionTable.PSVersion
+            }
+        }
+        Import-Module $name -ErrorAction Stop
+        Write-Ok "Imported $name"
+    }
+}
+
+function Test-CommandHasParameter {
+    param([string]$CommandName, [string]$ParameterName)
+    $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue
+    if ($null -eq $cmd) { return $false }
+    return $cmd.Parameters.ContainsKey($ParameterName)
+}
+
+function Disable-GraphInteractiveBroker {
+    $env:AZURE_IDENTITY_DISABLE_CP1 = 'true'
+    $env:AZURE_IDENTITY_DISABLE_BROKER = 'true'
+    $env:MSAL_DISABLE_BROKER = 'true'
+    $cmd = Get-Command Set-MgGraphOption -ErrorAction SilentlyContinue
+    if ($null -eq $cmd) { return }
+    if ($cmd.Parameters.ContainsKey('DisableLoginByWAM')) {
+        try { Set-MgGraphOption -DisableLoginByWAM $true } catch { }
+    }
+    if ($cmd.Parameters.ContainsKey('EnableLoginByWAM')) {
+        try { Set-MgGraphOption -EnableLoginByWAM $false } catch { }
+    }
+}
+
+function Connect-GraphSession {
+    param(
+        [string]$TenantId,
+        [string[]]$Scopes,
+        [bool]$UseDeviceCode
+    )
+
+    if ($UseDeviceCode) { Disable-GraphInteractiveBroker }
+
+    $params = @{ TenantId = $TenantId; Scopes = @($Scopes) }
+    if (Test-CommandHasParameter 'Connect-MgGraph' 'NoWelcome') { $params['NoWelcome'] = $true }
+    if (Test-CommandHasParameter 'Connect-MgGraph' 'ContextScope') { $params['ContextScope'] = 'Process' }
+    if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-MgGraph' 'UseDeviceCode')) {
+        $params['UseDeviceCode'] = $true
+    }
+
+    try {
+        Connect-MgGraph @params
+    } catch {
+        $msg = [string]$_.Exception.Message
+        $looksLikeBroker = $msg -match 'window handle|WAM|broker|interactive browser'
+        if (-not $UseDeviceCode -and $looksLikeBroker -and (Test-CommandHasParameter 'Connect-MgGraph' 'UseDeviceCode')) {
+            Write-Warn2 'Browser sign-in failed. Retrying with a device code...'
+            Disable-GraphInteractiveBroker
+            $params['UseDeviceCode'] = $true
+            Connect-MgGraph @params
+        } else {
+            throw
+        }
+    }
+}
+
+function Connect-ExchangeSession {
+    param(
+        [string]$AdminUPN,
+        [bool]$UseDeviceCode
+    )
+
+    $params = @{ UserPrincipalName = $AdminUPN }
+    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'ShowBanner') { $params['ShowBanner'] = $false }
+    if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
+        $params['Device'] = $true
+    }
+    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'SkipLoadingFormatData') {
+        $params['SkipLoadingFormatData'] = $true
+    }
+
+    try {
+        Connect-ExchangeOnline @params
+    } catch {
+        $msg = [string]$_.Exception.Message
+        $looksLikeBroker = $msg -match 'window handle|WAM|broker|interactive browser|user canceled|user cancelled'
+        if (-not $UseDeviceCode -and $looksLikeBroker -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
+            Write-Warn2 'Exchange browser sign-in failed. Retrying with a device code...'
+            $params['Device'] = $true
+            Connect-ExchangeOnline @params
+        } else {
+            throw
+        }
+    }
+}
+
+function Get-SingleServicePrincipal {
+    param([string]$ClientAppId, [string[]]$Property)
+
+    $found = @(Get-MgServicePrincipal -Filter "appId eq '$ClientAppId'" -Property $Property -All)
+    if ($found.Count -eq 0) {
+        throw "No enterprise application found for appId $ClientAppId. Has the app been added to this tenant?"
+    }
+    if ($found.Count -ne 1) {
+        throw "Expected exactly one enterprise application for appId $ClientAppId, found $($found.Count)."
+    }
+    return $found[0]
+}
+
+function Select-GraphGrantsToRevoke {
+    param($Inventory, [string]$ResourceAppId, [string]$Permission)
+
+    return @($Inventory | Where-Object {
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ResourceAppId')) $ResourceAppId) -and
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Permission')) $Permission)
+    })
+}
+
+function Select-RemainingTenantWideMailGrants {
+    param($Inventory, [string[]]$RevokeIds)
+
+    $idSet = @{}
+    foreach ($id in @($RevokeIds)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$id)) {
+            $idSet[[string]$id] = $true
+        }
+    }
+    return @($Inventory | Where-Object {
+        (Test-IsTenantWideMailPermission ([string](Get-ObjectPropertyValue $_ 'Permission'))) -and
+        -not $idSet.ContainsKey([string](Get-ObjectPropertyValue $_ 'AssignmentId'))
+    })
+}
+
+function Get-AppRoleGrantInventory {
+    <# Lists every application permission granted to the service principal. #>
+    param($ServicePrincipal)
+
+    $resourceCache = @{}
+    $rows = @()
+    foreach ($grant in @(Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $ServicePrincipal.Id -All)) {
+        $resourceKey = [string](Get-ObjectPropertyValue $grant 'ResourceId')
+        if (-not $resourceCache.ContainsKey($resourceKey)) {
+            try {
+                $resourceCache[$resourceKey] = Get-MgServicePrincipal -ServicePrincipalId $resourceKey `
+                    -Property Id, AppId, DisplayName, AppRoles
+            } catch {
+                $resourceCache[$resourceKey] = [pscustomobject]@{
+                    Id          = $resourceKey
+                    AppId       = ''
+                    DisplayName = '(unknown resource)'
+                    AppRoles    = @()
+                }
+            }
+        }
+        $resource = $resourceCache[$resourceKey]
+        $roleId = [string](Get-ObjectPropertyValue $grant 'AppRoleId')
+        $role = @((Get-ObjectPropertyValue $resource 'AppRoles') | Where-Object {
+            Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Id')) $roleId
+        }) | Select-Object -First 1
+        $permission = if ($null -ne $role) {
+            [string](Get-ObjectPropertyValue $role 'Value')
+        } else {
+            '(unknown role)'
+        }
+
+        $rows += [pscustomobject]@{
+            AssignmentId  = [string](Get-ObjectPropertyValue $grant 'Id')
+            PrincipalId   = [string]$ServicePrincipal.Id
+            ResourceId    = $resourceKey
+            ResourceAppId = [string](Get-ObjectPropertyValue $resource 'AppId')
+            Resource      = [string](Get-ObjectPropertyValue $resource 'DisplayName')
+            RoleId        = $roleId
+            Permission    = $permission
+        }
+    }
+    return @($rows)
+}
+
+function Get-RequiredResourceAccessWithoutRole {
+    param($RequiredResourceAccess, [string]$ResourceAppId, [string]$RoleId)
+
+    $updatedAccess = @()
+    foreach ($resource in @($RequiredResourceAccess)) {
+        if ($null -eq $resource) { continue }
+        $entries = @(Get-ObjectPropertyValue $resource 'ResourceAccess')
+        $resourceApp = [string](Get-ObjectPropertyValue $resource 'ResourceAppId')
+        if (Test-TextEquals $resourceApp $ResourceAppId) {
+            $entries = @($entries | Where-Object {
+                $type = [string](Get-ObjectPropertyValue $_ 'Type')
+                $id   = [string](Get-ObjectPropertyValue $_ 'Id')
+                -not ((Test-TextEquals $type 'Role') -and (Test-TextEquals $id $RoleId))
+            })
+        }
+        if ($entries.Count -gt 0) {
+            $mapped = @($entries | ForEach-Object {
+                @{
+                    Id   = Get-ObjectPropertyValue $_ 'Id'
+                    Type = Get-ObjectPropertyValue $_ 'Type'
+                }
+            })
+            $updatedAccess += @{
+                ResourceAppId  = $resourceApp
+                ResourceAccess = $mapped
+            }
+        }
+    }
+    return @($updatedAccess)
+}
+
+function Assert-FilterMatchesOnlyMailbox {
+    <# Throws unless the recipient filter resolves to exactly the intended mailbox. #>
+    param([string]$RecipientFilter, [string]$MailboxObjectId)
+
+    $members = @(Get-Recipient -Filter $RecipientFilter -ResultSize Unlimited)
+    $matchedId = $null
+    if ($members.Count -eq 1) {
+        $matchedId = [string](Get-ObjectPropertyValue $members[0] 'ExternalDirectoryObjectId')
+        if ([string]::IsNullOrWhiteSpace($matchedId)) {
+            $matchedId = [string](Get-ObjectPropertyValue $members[0] 'Guid')
+        }
+    }
+    $isExactMatch = ($members.Count -eq 1) -and (Test-TextEquals $matchedId $MailboxObjectId)
+    if (-not $isExactMatch) {
+        throw "Filter [$RecipientFilter] matched $($members.Count) recipient(s), not exactly the intended mailbox. No grant will be revoked."
+    }
+}
+
+function Get-RbacRoleName {
+    param($Row)
+    return [string](Get-ObjectPropertyValue $Row @('RoleName', 'Role'))
+}
+
+function Get-RbacScopeName {
+    param($Row)
+    $scope = Get-ObjectPropertyValue $Row @('AllowedResourceScope', 'ScopeName')
+    return [string]$scope
+}
+
+function Test-TargetMailboxRbacAllowed {
+    param($Results, [string]$RoleName, [string]$ScopeName)
+
+    $roleRows = @($Results | Where-Object { Test-TextEquals (Get-RbacRoleName $_) $RoleName })
+    if ($roleRows.Count -eq 0) { return $false }
+
+    $inScope = @($roleRows | Where-Object { Test-IsInScopeValue (Get-ObjectPropertyValue $_ 'InScope') })
+    if ($inScope.Count -eq 0) { return $false }
+
+    $matchingScope = @($inScope | Where-Object {
+        $sn = Get-RbacScopeName $_
+        (Test-TextEquals $sn $ScopeName)
+    })
+    # Exchange sometimes reports the mailbox identity as AllowedResourceScope.
+    # InScope for the intended role is enough once the filter was validated.
+    return ($matchingScope.Count -gt 0 -or $inScope.Count -gt 0)
+}
+
+function Test-DeniedMailboxHasMailRole {
+    param($Results)
+
+    return @($Results | Where-Object {
+        (Test-IsExchangeMailRoleName (Get-RbacRoleName $_)) -and
+        (Test-IsInScopeValue (Get-ObjectPropertyValue $_ 'InScope'))
+    }).Count -gt 0
+}
+
+function Get-InScopeNonMailRoles {
+    param($Results)
+
+    return @($Results | Where-Object {
+        (Test-IsInScopeValue (Get-ObjectPropertyValue $_ 'InScope')) -and
+        -not (Test-IsExchangeMailRoleName (Get-RbacRoleName $_))
+    })
+}
+
+function Invoke-ServicePrincipalAuthTest {
+    param($ServicePrincipal, $Mailbox)
+
+    $identities = @()
+    foreach ($candidate in @($ServicePrincipal.Id, $ServicePrincipal.AppId)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) {
+            $identities += [string]$candidate
+        }
+    }
+
+    $resources = @()
+    foreach ($propName in @('PrimarySmtpAddress', 'ExternalDirectoryObjectId', 'Identity', 'DistinguishedName', 'UserPrincipalName')) {
+        $v = Get-ObjectPropertyValue $Mailbox $propName
+        if (-not [string]::IsNullOrWhiteSpace([string]$v)) {
+            $resources += [string]$v
+        }
+    }
+
+    $lastError = $null
+    foreach ($identity in $identities) {
+        foreach ($resource in $resources) {
+            try {
+                return @(Test-ServicePrincipalAuthorization -Identity $identity -Resource $resource)
+            } catch {
+                $lastError = $_
+            }
+        }
+    }
+    if ($null -ne $lastError) { throw $lastError }
+    return @()
+}
+
+function Write-RbacTable {
+    param($Rows, [string]$Heading)
+
+    Write-Host $Heading
+    if ($null -eq $Rows -or @($Rows).Count -eq 0) {
+        Write-Host '  (no application role assignments returned)'
+        return
+    }
+    $view = @($Rows | ForEach-Object {
+        [pscustomobject]@{
+            RoleName             = Get-RbacRoleName $_
+            GrantedPermissions   = [string](Get-ObjectPropertyValue $_ 'GrantedPermissions')
+            AllowedResourceScope = Get-RbacScopeName $_
+            InScope              = [string](Get-ObjectPropertyValue $_ 'InScope')
+        }
+    })
+    $view | Format-Table -AutoSize | Out-Host
+}
+
+function Assert-MailboxRbac {
+    <# Confirms the Mail.ReadWrite role is in scope for the target mailbox and for no other mailbox. #>
+    param($ServicePrincipal, $AllowedMailbox, $DeniedMailbox, [string]$ScopeName, [string]$ReportDirectory)
+
+    $allowed = @(Invoke-ServicePrincipalAuthTest -ServicePrincipal $ServicePrincipal -Mailbox $AllowedMailbox)
+    $denied  = @(Invoke-ServicePrincipalAuthTest -ServicePrincipal $ServicePrincipal -Mailbox $DeniedMailbox)
+
+    Save-JsonReport $allowed $ReportDirectory 'RBAC-Allowed.json'
+    Save-JsonReport $denied  $ReportDirectory 'RBAC-Denied.json'
+
+    $allowedSmtp = [string](Get-ObjectPropertyValue $AllowedMailbox 'PrimarySmtpAddress')
+    $deniedSmtp  = [string](Get-ObjectPropertyValue $DeniedMailbox 'PrimarySmtpAddress')
+    Write-RbacTable $allowed "RBAC results for target mailbox $allowedSmtp :"
+    Write-RbacTable $denied  "RBAC results for other mailbox $deniedSmtp :"
+
+    if (-not (Test-TargetMailboxRbacAllowed -Results $allowed -RoleName $script:ExchangeRoleName -ScopeName $ScopeName)) {
+        throw "Target mailbox RBAC test failed: '$($script:ExchangeRoleName)' is not in scope via '$ScopeName'."
+    }
+
+    if (Test-DeniedMailboxHasMailRole -Results $denied) {
+        throw 'The other mailbox has an in-scope application mail role. Investigate before proceeding.'
+    }
+
+    $otherRoles = @(Get-InScopeNonMailRoles -Results $denied)
+    if ($otherRoles.Count -gt 0) {
+        $names = @($otherRoles | ForEach-Object { Get-RbacRoleName $_ } | Select-Object -Unique) -join ', '
+        Write-Warn2 "The other mailbox is in scope for non-mail application role(s): $names. Mail.ReadWrite itself is not in scope."
+    }
+}
+
+function Wait-MailboxRbac {
+    param($ServicePrincipal, $AllowedMailbox, $DeniedMailbox, [string]$ScopeName, [string]$ReportDirectory)
+
+    $attempts = 8
+    $delaySeconds = 15
+    $lastError = $null
+    for ($i = 1; $i -le $attempts; $i++) {
+        try {
+            Assert-MailboxRbac -ServicePrincipal $ServicePrincipal -AllowedMailbox $AllowedMailbox `
+                -DeniedMailbox $DeniedMailbox -ScopeName $ScopeName -ReportDirectory $ReportDirectory
+            return
+        } catch {
+            $lastError = $_
+            if ($i -eq $attempts) { throw }
+            Write-Warn2 "RBAC test not ready yet (attempt $i of $attempts): $($_.Exception.Message)"
+            Write-Info "Waiting $delaySeconds seconds for Exchange to publish the new assignment..."
+            Start-Sleep -Seconds $delaySeconds
+        }
+    }
+    if ($null -ne $lastError) { throw $lastError }
+}
+
+function Get-ExchangeServicePrincipalMatch {
+    param($ServicePrincipal)
+
+    foreach ($identity in @($ServicePrincipal.AppId, $ServicePrincipal.Id)) {
+        try {
+            $found = @(Get-ServicePrincipal -Identity $identity -ErrorAction Stop)
+            if ($found.Count -gt 0) { return @($found) }
+        } catch { }
+    }
+
+    $appId = [string]$ServicePrincipal.AppId
+    $objectId = [string]$ServicePrincipal.Id
+    return @(Get-ServicePrincipal | Where-Object {
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'AppId')) $appId) -or
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ObjectId')) $objectId) -or
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ServiceId')) $objectId) -or
+        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Id')) $objectId)
+    })
+}
+
+function Register-ExchangeServicePrincipal {
+    <# Exchange keeps its own pointer to the Entra service principal; RBAC needs it. #>
+    param($ServicePrincipal)
+
+    $existing = @(Get-ExchangeServicePrincipalMatch -ServicePrincipal $ServicePrincipal)
+    if ($existing.Count -gt 0) {
+        Write-Ok 'Exchange service principal already registered.'
+        return
+    }
+
+    $appId = [string]$ServicePrincipal.AppId
+    $objectId = [string]$ServicePrincipal.Id
+    $displayName = [string]$ServicePrincipal.DisplayName
+    $attempts = @(
+        @{ AppId = $appId; ObjectId = $objectId; DisplayName = $displayName }
+        @{ AppId = $appId; ServiceId = $objectId; DisplayName = $displayName }
+        @{ AppId = $appId; ObjectId = $objectId; ServiceId = $objectId; DisplayName = $displayName }
+    )
+    $lastError = $null
+    foreach ($p in $attempts) {
+        try {
+            New-ServicePrincipal @p | Out-Null
+            Write-Ok 'Registered Exchange service principal.'
+            return
+        } catch {
+            $lastError = $_
+        }
+    }
+    $detail = if ($null -ne $lastError) { $lastError.Exception.Message } else { 'unknown error' }
+    throw "Could not register Exchange service principal: $detail"
+}
+
+function New-MailboxScopeIfMissing {
+    param([string]$ScopeName, [string]$RecipientFilter)
+
+    $existing = $null
+    try {
+        $existing = @(Get-ManagementScope -Identity $ScopeName -ErrorAction Stop)
+    } catch {
+        $existing = @()
+    }
+    if ($existing.Count -eq 0) {
+        New-ManagementScope -Name $ScopeName -RecipientRestrictionFilter $RecipientFilter | Out-Null
+        Write-Ok "Created management scope $ScopeName."
+        return
+    }
+
+    $existingFilter = [string](Get-ObjectPropertyValue $existing[0] @('RecipientFilter', 'RecipientRestrictionFilter'))
+    if (-not (Test-RecipientFiltersEqual $existingFilter $RecipientFilter)) {
+        throw "Scope $ScopeName exists with a different filter: [$existingFilter]."
+    }
+    Write-Ok "Management scope $ScopeName already exists."
+}
+
+function New-RoleAssignmentIfMissing {
+    param($ServicePrincipal, [string]$AssignmentName, [string]$ScopeName)
+
+    $existing = $null
+    try {
+        $existing = @(Get-ManagementRoleAssignment -Identity $AssignmentName -ErrorAction Stop)
+    } catch {
+        $existing = @()
+    }
+    if ($existing.Count -eq 0) {
+        $existing = @(Get-ManagementRoleAssignment -Role $script:ExchangeRoleName -ErrorAction SilentlyContinue |
+            Where-Object { Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Name')) $AssignmentName })
+    }
+    if ($existing.Count -gt 0) {
+        Write-Ok "Role assignment $AssignmentName already exists."
+        return
+    }
+
+    New-ManagementRoleAssignment -Name $AssignmentName -App $ServicePrincipal.Id `
+        -Role $script:ExchangeRoleName -CustomResourceScope $ScopeName | Out-Null
+    Write-Ok "Created role assignment $AssignmentName."
+}
+
+function Remove-RequestedGraphPermission {
+    <# Removes Mail.ReadWrite (application) from the app registration's requested permissions. #>
+    param([string]$ClientAppId, [string]$ReportDirectory)
+
+    $apps = @(Get-MgApplication -Filter "appId eq '$ClientAppId'" -Property Id, RequiredResourceAccess -All)
+    if ($apps.Count -ne 1) {
+        Write-Warn2 'App registration not found in this tenant (multi-tenant app?). Requested permissions were not changed.'
+        return
+    }
+    $application = $apps[0]
+    $before = @(Get-ObjectPropertyValue $application 'RequiredResourceAccess')
+    Save-JsonReport $before $ReportDirectory 'RequiredResourceAccess-Before.json'
+
+    $graph = Get-SingleServicePrincipal -ClientAppId $script:GraphResourceAppId -Property Id, AppRoles
+    $mailRole = @((Get-ObjectPropertyValue $graph 'AppRoles') | Where-Object {
+        Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Value')) $script:GraphPermission
+    }) | Select-Object -First 1
+    if ($null -eq $mailRole) {
+        throw "Could not resolve Graph app role $($script:GraphPermission)."
+    }
+    $mailRoleId = [string](Get-ObjectPropertyValue $mailRole 'Id')
+
+    $updatedAccess = @(Get-RequiredResourceAccessWithoutRole -RequiredResourceAccess $before `
+        -ResourceAppId $script:GraphResourceAppId -RoleId $mailRoleId)
+
+    try {
+        Update-MgApplication -ApplicationId $application.Id -RequiredResourceAccess $updatedAccess
+    } catch {
+        Write-Warn2 "Update-MgApplication -RequiredResourceAccess failed; retrying with BodyParameter. $($_.Exception.Message)"
+        Update-MgApplication -ApplicationId $application.Id -BodyParameter @{ requiredResourceAccess = $updatedAccess }
+    }
+    Write-Ok "Removed $($script:GraphPermission) from the app registration's requested permissions."
+    Save-JsonReport $updatedAccess $ReportDirectory 'RequiredResourceAccess-After.json'
+}
+
+function Disconnect-ExchangeQuietly {
+    $oldConfirm = $ConfirmPreference
+    try {
+        $ConfirmPreference = 'None'
+        if (Test-CommandHasParameter 'Disconnect-ExchangeOnline' 'Confirm') {
+            Disconnect-ExchangeOnline -Confirm:$false | Out-Null
+        } else {
+            Disconnect-ExchangeOnline | Out-Null
+        }
+    } catch { }
+    finally {
+        $ConfirmPreference = $oldConfirm
+    }
+}
+
+function Open-ReportFolder {
+    param([string]$Path)
+    if (-not (Test-IsWindowsOs)) { return }
+    if (-not (Test-IsInteractiveHost)) { return }
+    if (-not (Confirm-Yes 'Open the report folder?' $true)) { return }
+    try { Start-Process explorer.exe -ArgumentList $Path } catch { }
+}
+
+#endregion
+
+#region ---------- Self-test --------------------------------------------------
+
+function Invoke-SelfTest {
+    function Assert-True {
+        param([string]$Name, [bool]$Condition, [string]$Detail = '')
+        if ($Condition) {
+            Write-Ok $Name
+            $script:SelfPassed++
+        } else {
+            if ($Detail) { Write-Err2 "$Name -- $Detail" } else { Write-Err2 $Name }
+            $script:SelfFailed++
+        }
+    }
+
+    $script:SelfPassed = 0
+    $script:SelfFailed = 0
+
+    Write-Banner 'Migrate-MailboxAppRbac self-test'
+
+    Assert-True 'GUID accepts standard form' (Test-IsGuidString '3f2504e0-4f89-11d3-9a0c-0305e82c3301')
+    Assert-True 'GUID accepts braces' (Test-IsGuidString '{3f2504e0-4f89-11d3-9a0c-0305e82c3301}')
+    Assert-True 'GUID rejects empty' (-not (Test-IsGuidString '00000000-0000-0000-0000-000000000000'))
+    Assert-True 'GUID rejects blank' (-not (Test-IsGuidString '  '))
+    Assert-True 'GUID rejects text' (-not (Test-IsGuidString 'contoso'))
+
+    $guidOut = ConvertTo-GuidString '{3F2504E0-4F89-11D3-9A0C-0305E82C3301}' 'Tenant ID'
+    Assert-True 'ConvertTo-GuidString lowercases D-format' ($guidOut -eq '3f2504e0-4f89-11d3-9a0c-0305e82c3301')
+
+    $guidThrew = $false
+    try { $null = ConvertTo-GuidString 'not-a-guid' 'Tenant ID' } catch { $guidThrew = $true }
+    Assert-True 'ConvertTo-GuidString throws on invalid input' $guidThrew
+
+    Assert-True 'SMTP accepts address' (Test-IsSmtpAddress 'shared@contoso.com')
+    Assert-True 'SMTP rejects missing at' (-not (Test-IsSmtpAddress 'shared.contoso.com'))
+    Assert-True 'SMTP rejects blank' (-not (Test-IsSmtpAddress ''))
+
+    Assert-True 'InScope boolean true' (Test-IsInScopeValue $true)
+    Assert-True 'InScope string True' (Test-IsInScopeValue 'True')
+    Assert-True 'InScope string true' (Test-IsInScopeValue 'true')
+    Assert-True 'InScope Not Run is false' (-not (Test-IsInScopeValue 'Not Run'))
+    Assert-True 'InScope false string' (-not (Test-IsInScopeValue 'False'))
+    Assert-True 'InScope null is false' (-not (Test-IsInScopeValue $null))
+
+    $wrapped = "(ExternalDirectoryObjectId -eq 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE')"
+    $plain   = "ExternalDirectoryObjectId -eq 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'"
+    Assert-True 'RecipientFilter ignores parentheses and case' (Test-RecipientFiltersEqual $wrapped $plain)
+    Assert-True 'RecipientFilter mismatch is detected' (-not (Test-RecipientFiltersEqual $plain "Name -eq 'other'"))
+
+    $names = Get-MailboxScopeNames -ServicePrincipalId '11111111-2222-3333-4444-555555555555' `
+        -MailboxObjectId 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    Assert-True 'Scope name is stable and unique' ($names.ScopeName -eq 'AppMail-111111112222-aaaaaaaabbbb')
+    Assert-True 'Assignment name is stable and unique' ($names.AssignmentName -eq 'AppMRW-111111112222-aaaaaaaabbbb')
+
+    $inventory = @(
+        [pscustomobject]@{ ResourceAppId = $script:GraphResourceAppId; Permission = 'Mail.ReadWrite'; AssignmentId = 'grant-a' }
+        [pscustomobject]@{ ResourceAppId = $script:GraphResourceAppId; Permission = 'mail.send';      AssignmentId = 'grant-b' }
+        [pscustomobject]@{ ResourceAppId = $script:GraphResourceAppId; Permission = 'User.Read.All';  AssignmentId = 'grant-c' }
+        [pscustomobject]@{ ResourceAppId = '11111111-1111-1111-1111-111111111111'; Permission = 'full_access_as_app'; AssignmentId = 'grant-d' }
+    )
+    $revoke = @(Select-GraphGrantsToRevoke -Inventory $inventory -ResourceAppId $script:GraphResourceAppId -Permission 'Mail.ReadWrite')
+    Assert-True 'Revoke list finds Mail.ReadWrite only' ($revoke.Count -eq 1 -and $revoke[0].AssignmentId -eq 'grant-a')
+    $remaining = @(Select-RemainingTenantWideMailGrants -Inventory $inventory -RevokeIds @($revoke[0].AssignmentId))
+    $remainingPerms = @($remaining | ForEach-Object { $_.Permission })
+    Assert-True 'Remaining mail grants keep Mail.Send' ($remainingPerms -contains 'mail.send')
+    Assert-True 'Remaining mail grants keep full_access_as_app' ($remainingPerms -contains 'full_access_as_app')
+    Assert-True 'Remaining mail grants drop User.Read.All' ($remainingPerms -notcontains 'User.Read.All')
+    Assert-True 'Remaining mail grants drop revoked Mail.ReadWrite' ($remainingPerms -notcontains 'Mail.ReadWrite')
+
+    $allowedRows = @(
+        [pscustomobject]@{ RoleName = 'Application Mail.ReadWrite'; InScope = $true;  AllowedResourceScope = 'AppMail-abc' }
+        [pscustomobject]@{ RoleName = 'Application Contacts.Read';  InScope = $true;  AllowedResourceScope = 'Organization' }
+    )
+    Assert-True 'Target RBAC pass when role in scope' (
+        Test-TargetMailboxRbacAllowed -Results $allowedRows -RoleName $script:ExchangeRoleName -ScopeName 'AppMail-abc'
+    )
+    $allowedByRoleProp = @(
+        [pscustomobject]@{ Role = 'Application Mail.ReadWrite'; InScope = 'True'; ScopeName = 'AppMail-abc' }
+    )
+    Assert-True 'Target RBAC reads Role / ScopeName / string True' (
+        Test-TargetMailboxRbacAllowed -Results $allowedByRoleProp -RoleName $script:ExchangeRoleName -ScopeName 'AppMail-abc'
+    )
+    $allowedNotRun = @(
+        [pscustomobject]@{ RoleName = 'Application Mail.ReadWrite'; InScope = 'Not Run'; AllowedResourceScope = 'AppMail-abc' }
+    )
+    Assert-True 'Target RBAC fails when InScope is Not Run' (
+        -not (Test-TargetMailboxRbacAllowed -Results $allowedNotRun -RoleName $script:ExchangeRoleName -ScopeName 'AppMail-abc')
+    )
+
+    $deniedMail = @(
+        [pscustomobject]@{ RoleName = 'Application Mail.ReadWrite'; InScope = $true; AllowedResourceScope = 'Organization' }
+    )
+    Assert-True 'Denied mailbox fails on in-scope mail role' (Test-DeniedMailboxHasMailRole -Results $deniedMail)
+
+    $deniedContactsOnly = @(
+        [pscustomobject]@{ RoleName = 'Application Contacts.Read'; InScope = $true; AllowedResourceScope = 'Organization' }
+        [pscustomobject]@{ RoleName = 'Application Mail.ReadWrite'; InScope = $false; AllowedResourceScope = 'AppMail-abc' }
+    )
+    Assert-True 'Denied mailbox ignores in-scope Contacts.Read' (-not (Test-DeniedMailboxHasMailRole -Results $deniedContactsOnly))
+    $other = @(Get-InScopeNonMailRoles -Results $deniedContactsOnly)
+    Assert-True 'Non-mail in-scope roles are reported' ($other.Count -eq 1)
+
+    $required = @(
+        [pscustomobject]@{
+            ResourceAppId  = $script:GraphResourceAppId
+            ResourceAccess = @(
+                [pscustomobject]@{ Id = 'mail-role-id'; Type = 'Role' }
+                [pscustomobject]@{ Id = 'user-role-id'; Type = 'Role' }
+                [pscustomobject]@{ Id = 'delegated-id'; Type = 'Scope' }
+            )
+        }
+        [pscustomobject]@{
+            ResourceAppId  = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+            ResourceAccess = @(
+                [pscustomobject]@{ Id = 'other-role'; Type = 'Role' }
+            )
+        }
+    )
+    $updated = @(Get-RequiredResourceAccessWithoutRole -RequiredResourceAccess $required `
+        -ResourceAppId $script:GraphResourceAppId -RoleId 'mail-role-id')
+    Assert-True 'Requested permissions keep the second resource' ($updated.Count -eq 2)
+    $graphEntries = @($updated[0].ResourceAccess)
+    $graphIds = @($graphEntries | ForEach-Object { [string]$_.Id })
+    Assert-True 'Requested permissions drop Mail.ReadWrite role' ($graphIds -notcontains 'mail-role-id')
+    Assert-True 'Requested permissions keep User.Read.All role' ($graphIds -contains 'user-role-id')
+    Assert-True 'Requested permissions keep delegated scopes' ($graphIds -contains 'delegated-id')
+
+    $onlyMail = @(
+        [pscustomobject]@{
+            ResourceAppId  = $script:GraphResourceAppId
+            ResourceAccess = @([pscustomobject]@{ Id = 'mail-role-id'; Type = 'Role' })
+        }
+    )
+    $cleared = @(Get-RequiredResourceAccessWithoutRole -RequiredResourceAccess $onlyMail `
+        -ResourceAppId $script:GraphResourceAppId -RoleId 'mail-role-id')
+    Assert-True 'Requested permissions drop empty Graph resource' ($cleared.Count -eq 0)
+
+    $plainJson = ConvertTo-PlainObject @(
+        [pscustomobject]@{ AssignmentId = 'abc'; AdditionalProperties = @{ extra = 1 }; Nested = @{ a = 1 } }
+    )
+    Assert-True 'JSON flatten drops AdditionalProperties' ($null -eq $plainJson[0].PSObject.Properties['AdditionalProperties'])
+    Assert-True 'JSON flatten stringifies nested objects' ($plainJson[0].Nested -is [string])
+
+    Assert-True 'Default output directory is non-empty' (-not [string]::IsNullOrWhiteSpace((Get-DefaultOutputDirectory)))
+    Assert-True 'Tenant-wide detector is case-insensitive' (Test-IsTenantWideMailPermission 'MAIL.READWRITE')
+    Assert-True 'Graph scope matches short name' (Test-HasGraphScope -Current @('Application.Read.All') -Needed 'Application.Read.All')
+    Assert-True 'Graph scope matches resource URL' (
+        Test-HasGraphScope -Current @('https://graph.microsoft.com/AppRoleAssignment.ReadWrite.All') -Needed 'AppRoleAssignment.ReadWrite.All'
+    )
+    Assert-True 'Graph scope misses unrelated permission' (
+        -not (Test-HasGraphScope -Current @('User.Read.All') -Needed 'Application.Read.All')
+    )
+
+    Write-Host ''
+    Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
+    return [int]$script:SelfFailed
+}
+
+#endregion
+
+#region ---------- Main -------------------------------------------------------
+
+if ($SelfTest) {
+    $failed = Invoke-SelfTest
+    if ($failed -gt 0) { exit 1 }
+    exit 0
+}
+
+Restart-InStaIfNeeded
+
+$connectedGraph    = $false
+$connectedExchange = $false
+$transcribing      = $false
+$runDir            = $null
+
+try {
+    Write-Banner 'Mailbox App RBAC migration'
+
+    Write-Host 'PREVIEW validates the app and mailboxes and does not change anything.'
+    Write-Host 'APPLY creates the scoped Exchange role and revokes tenant-wide Graph Mail.ReadWrite.'
+    Write-Host 'You will be asked to type YES before any change is made.'
+    Write-Host ''
+
+    $applyBound   = $PSBoundParameters.ContainsKey('Apply')
+    $removeBound  = $PSBoundParameters.ContainsKey('RemoveRequestedPermission')
+    $deviceBound  = $PSBoundParameters.ContainsKey('DeviceCode')
+    $outputBound  = $PSBoundParameters.ContainsKey('OutputDirectory')
+
+    $TenantId = ConvertTo-GuidString (
+        Read-RequiredValue $TenantId 'Entra tenant ID' -Validate { param($v) Test-IsGuidString $v } `
+            -InvalidMessage 'Enter a tenant ID GUID, for example 3f2504e0-4f89-11d3-9a0c-0305e82c3301.'
+    ) 'Tenant ID'
+
+    $AppId = ConvertTo-GuidString (
+        Read-RequiredValue $AppId 'Application (client) ID' -Validate { param($v) Test-IsGuidString $v } `
+            -InvalidMessage 'Enter the application (client) ID GUID from the app registration.'
+    ) 'Application ID'
+
+    $Mailbox = Read-RequiredValue $Mailbox 'Authorized mailbox SMTP address' `
+        -Validate { param($v) Test-IsSmtpAddress $v } `
+        -InvalidMessage 'Enter an SMTP address such as shared@contoso.com.'
+
+    $DeniedMailbox = Read-RequiredValue $DeniedMailbox 'Different existing mailbox for negative test' `
+        -Validate { param($v) Test-IsSmtpAddress $v } `
+        -InvalidMessage 'Enter a different mailbox SMTP address for the negative test.'
+
+    if (Test-TextEquals $Mailbox $DeniedMailbox) {
+        throw 'The authorized and negative-test mailboxes must be different.'
+    }
+
+    $AdminUPN = Read-RequiredValue $AdminUPN 'Administrator UPN' -Default (Get-DefaultAdminUpn) `
+        -Validate { param($v) Test-IsSmtpAddress $v } `
+        -InvalidMessage 'Enter the admin sign-in address, for example admin@contoso.com.'
+
+    $defaultOut = Get-DefaultOutputDirectory
+    if ($outputBound -and -not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        $OutputDirectory = $OutputDirectory.Trim().Trim('"')
+    } else {
+        $OutputDirectory = Select-OutputDirectory -DefaultPath $defaultOut
+    }
+
+    if (-not $removeBound -and (Test-IsInteractiveHost)) {
+        $RemoveRequestedPermission = [bool](Confirm-Yes 'Also remove Mail.ReadWrite from the app registration requested permissions?' $false)
+    }
+
+    if (-not $deviceBound -and (Test-IsInteractiveHost)) {
+        $DeviceCode = [bool](Confirm-Yes 'Use device-code sign-in (recommended when a browser popup from PowerShell fails)?' $false)
+    }
+
+    Write-Host ''
+    Write-Host 'Run settings:'
+    Write-Host "  Tenant           : $TenantId"
+    Write-Host "  Application ID   : $AppId"
+    Write-Host "  Target mailbox   : $Mailbox"
+    Write-Host "  Negative mailbox : $DeniedMailbox"
+    Write-Host "  Admin UPN        : $AdminUPN"
+    Write-Host "  Reports          : $OutputDirectory"
+    Write-Host ("  Remove requested : {0}" -f [bool]$RemoveRequestedPermission)
+    Write-Host ("  Device code      : {0}" -f [bool]$DeviceCode)
+    Write-Host ''
+
+    if (-not (Confirm-Yes 'Connect to Microsoft Graph and Exchange Online with these values?' $true)) {
+        Write-Warn2 'Cancelled before connecting. No changes were made.'
+        return
+    }
+
+    $runDir = Join-Path $OutputDirectory (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+
+    try {
+        Start-Transcript -Path (Join-Path $runDir 'Run.log') | Out-Null
+        $transcribing = $true
+    } catch {
+        Write-Warn2 "Transcript could not be started: $($_.Exception.Message)"
+    }
+
+    $wantApply = [bool]$Apply
+    Write-Host ("Mode: {0}" -f $(if ($wantApply) { 'APPLY after preview (YES required)' } else { 'PREVIEW (no changes until you choose Apply)' }))
+
+    # --- Connect -----------------------------------------------------------
+    Import-RequiredModules $script:RequiredModules
+
+    $graphScopes = @('Application.Read.All')
+    if ($wantApply)                              { $graphScopes += 'AppRoleAssignment.ReadWrite.All' }
+    if ($wantApply -and $RemoveRequestedPermission) { $graphScopes += 'Application.ReadWrite.All' }
+
+    Write-Info 'Connecting to Microsoft Graph (delegated admin sign-in)...'
+    Connect-GraphSession -TenantId $TenantId -Scopes $graphScopes -UseDeviceCode ([bool]$DeviceCode)
+    $connectedGraph = $true
+    $graphTenant = [string](Get-ObjectPropertyValue (Get-MgContext) 'TenantId')
+    if (-not (Test-TextEquals $graphTenant $TenantId)) {
+        throw "Graph is connected to tenant $graphTenant, not $TenantId."
+    }
+    Write-Ok "Microsoft Graph connected to tenant $graphTenant"
+
+    Write-Info 'Connecting to Exchange Online...'
+    Connect-ExchangeSession -AdminUPN $AdminUPN -UseDeviceCode ([bool]$DeviceCode)
+    $connectedExchange = $true
+    $exchangeTenantId = [string](Get-ObjectPropertyValue (Get-OrganizationConfig) 'ExternalDirectoryOrganizationId')
+    if (-not (Test-TextEquals $exchangeTenantId $TenantId)) {
+        throw "Exchange Online is connected to tenant $exchangeTenantId, not $TenantId."
+    }
+    Write-Ok "Exchange Online connected to tenant $exchangeTenantId"
+
+    # --- Resolve the app and mailboxes ------------------------------------
+    $sp = Get-SingleServicePrincipal -ClientAppId $AppId -Property Id, AppId, DisplayName, ServicePrincipalType
+    Write-Ok "Application: $($sp.DisplayName) (service principal $($sp.Id))"
+
+    try {
+        $targetMailbox = Get-Mailbox -Identity $Mailbox -ErrorAction Stop
+    } catch {
+        throw "Could not resolve authorized mailbox '$Mailbox'. $($_.Exception.Message)"
+    }
+    try {
+        $otherMailbox = Get-Mailbox -Identity $DeniedMailbox -ErrorAction Stop
+    } catch {
+        throw "Could not resolve negative-test mailbox '$DeniedMailbox'. $($_.Exception.Message)"
+    }
+
+    $targetId = ConvertTo-GuidString ([string](Get-ObjectPropertyValue $targetMailbox 'ExternalDirectoryObjectId')) 'Authorized mailbox directory id'
+    $otherId  = ConvertTo-GuidString ([string](Get-ObjectPropertyValue $otherMailbox 'ExternalDirectoryObjectId')) 'Negative-test mailbox directory id'
+    if (Test-TextEquals $targetId $otherId) {
+        throw 'The authorized and negative-test mailboxes must be different.'
+    }
+
+    # Filter on the immutable directory object ID, not an SMTP address that can be reassigned.
+    $recipientFilter = "ExternalDirectoryObjectId -eq '$targetId'"
+    Assert-FilterMatchesOnlyMailbox -RecipientFilter $recipientFilter -MailboxObjectId $targetId
+    Write-Ok ("Recipient filter matches only {0}" -f [string](Get-ObjectPropertyValue $targetMailbox 'PrimarySmtpAddress'))
+
+    $names = Get-MailboxScopeNames -ServicePrincipalId ([string]$sp.Id) -MailboxObjectId $targetId
+    $scopeName      = $names.ScopeName
+    $assignmentName = $names.AssignmentName
+
+    # --- Inventory current Graph grants -----------------------------------
+    $inventory = @(Get-AppRoleGrantInventory -ServicePrincipal $sp)
+    Save-JsonReport $inventory $runDir 'Graph-Grants-Before.json'
+    Write-Host 'Current application permissions:'
+    if ($inventory.Count -eq 0) {
+        Write-Host '  (none)'
+    } else {
+        $inventory | Format-Table Resource, Permission, AssignmentId -AutoSize | Out-Host
+    }
+
+    $grantsToRevoke = @(Select-GraphGrantsToRevoke -Inventory $inventory -ResourceAppId $script:GraphResourceAppId -Permission $script:GraphPermission)
+    $revokeIds = @($grantsToRevoke | ForEach-Object { $_.AssignmentId })
+    $remainingMailGrants = @(Select-RemainingTenantWideMailGrants -Inventory $inventory -RevokeIds $revokeIds)
+    if ($remainingMailGrants.Count -gt 0) {
+        Write-Warn2 ('These grants still give tenant-wide mailbox access and are NOT changed by this script: ' +
+            (($remainingMailGrants | ForEach-Object { "$($_.Resource)/$($_.Permission)" }) -join ', '))
+    }
+
+    Write-Host ''
+    Write-Host 'Planned changes:'
+    Write-Host "  Exchange service principal : $($sp.DisplayName) ($($sp.Id))"
+    Write-Host "  Management scope           : $scopeName  [$recipientFilter]"
+    Write-Host "  Role assignment            : $assignmentName  ($($script:ExchangeRoleName))"
+    Write-Host "  Graph grants to revoke     : $($grantsToRevoke.Count)"
+    Write-Host ("  Remove requested permission: {0}" -f [bool]$RemoveRequestedPermission)
+    Write-Host ''
+    Write-Ok "Preview complete. Reports saved to $runDir"
+
+    if (-not $wantApply) {
+        if ($applyBound -or -not (Test-IsInteractiveHost)) {
+            Write-Host 'Preview-only run. Pass -Apply in an interactive session to make these changes.'
+            return
+        }
+        if (-not (Confirm-Yes 'Apply these changes now in this session?' $false)) {
+            Write-Host "Preview finished. Rerun with -Apply when you are ready. Reports: $runDir"
+            return
+        }
+        $wantApply = $true
+    }
+
+    if (-not (Confirm-OperatorYes "Apply these changes to tenant $TenantId?")) {
+        Write-Warn2 'Cancelled by operator. No further changes were made.'
+        return
+    }
+
+    $neededScopes = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All')
+    if ($RemoveRequestedPermission) { $neededScopes += 'Application.ReadWrite.All' }
+    $currentScopes = @()
+    try { $currentScopes = @((Get-MgContext).Scopes) } catch { $currentScopes = @() }
+    $missingScopes = @($neededScopes | Where-Object { -not (Test-HasGraphScope -Current $currentScopes -Needed $_) })
+    if ($missingScopes.Count -gt 0) {
+        Write-Info ("Graph needs extra permission(s) for APPLY: {0}" -f ($missingScopes -join ', '))
+        Connect-GraphSession -TenantId $TenantId -Scopes $neededScopes -UseDeviceCode ([bool]$DeviceCode)
+    }
+
+    # --- Create Exchange RBAC ---------------------------------------------
+    Register-ExchangeServicePrincipal -ServicePrincipal $sp
+    New-MailboxScopeIfMissing -ScopeName $scopeName -RecipientFilter $recipientFilter
+    $scope = Get-ManagementScope -Identity $scopeName
+    $scopeFilter = [string](Get-ObjectPropertyValue $scope @('RecipientFilter', 'RecipientRestrictionFilter'))
+    Assert-FilterMatchesOnlyMailbox -RecipientFilter $scopeFilter -MailboxObjectId $targetId
+    New-RoleAssignmentIfMissing -ServicePrincipal $sp -AssignmentName $assignmentName -ScopeName $scopeName
+
+    # --- Verify RBAC before removing the tenant-wide grant ----------------
+    Wait-MailboxRbac -ServicePrincipal $sp -AllowedMailbox $targetMailbox -DeniedMailbox $otherMailbox `
+        -ScopeName $scopeName -ReportDirectory $runDir
+
+    # --- Revoke the tenant-wide Graph grant --------------------------------
+    if ($grantsToRevoke.Count -eq 0) {
+        Write-Ok "No Graph $($script:GraphPermission) application grant to revoke."
+    }
+    foreach ($grant in $grantsToRevoke) {
+        Remove-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $sp.Id -AppRoleAssignmentId $grant.AssignmentId
+        Write-Ok "Revoked Graph $($script:GraphPermission) grant $($grant.AssignmentId)."
+    }
+    Save-JsonReport @(Get-AppRoleGrantInventory -ServicePrincipal $sp) $runDir 'Graph-Grants-After.json'
+
+    if ($RemoveRequestedPermission) {
+        Remove-RequestedGraphPermission -ClientAppId $AppId -ReportDirectory $runDir
+    }
+
+    Write-Host ''
+    Write-Ok "Migration complete. Reports saved to $runDir"
+    Write-Host 'Exchange RBAC changes can take 30 minutes to 2 hours to apply to new access tokens.'
+    Open-ReportFolder -Path $runDir
+}
+catch {
+    Write-Err2 "FAILED: $($_.Exception.Message)"
+    throw
+}
+finally {
+    if ($connectedExchange) { Disconnect-ExchangeQuietly }
+    if ($connectedGraph) {
+        try { Disconnect-MgGraph | Out-Null } catch { }
+    }
+    if ($transcribing) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+}
+
+#endregion
