@@ -66,7 +66,8 @@
     Graph grant. If omitted, the script previews and then asks.
 
 .PARAMETER TenantId
-    Entra tenant ID (GUID). Prompted if omitted.
+    Entra tenant ID (GUID). Optional. Press Enter at the prompt to detect it
+    from your Graph sign-in.
 
 .PARAMETER AppId
     Application (client) ID of the app to migrate (GUID). Prompted if omitted.
@@ -272,6 +273,75 @@ function Get-ObjectPropertyValue {
     return $null
 }
 
+function Get-GuidPropertyFromObject {
+    param($Object, [string[]]$Name)
+
+    if ($null -eq $Object) { return '' }
+    foreach ($n in @($Name)) {
+        $s = [string](Get-ObjectPropertyValue $Object $n)
+        if (Test-IsGuidString $s) { return (ConvertTo-GuidString $s $n) }
+    }
+    foreach ($p in @($Object.PSObject.Properties)) {
+        if ($null -eq $p -or [string]::IsNullOrWhiteSpace($p.Name)) { continue }
+        if ($p.Name -notmatch '(?i)Tenant|ExternalDirectory|AzureAD') { continue }
+        if (Test-TextEquals $p.Name 'Guid') { continue }
+        $s = [string]$p.Value
+        if (Test-IsGuidString $s) { return (ConvertTo-GuidString $s $p.Name) }
+    }
+    return ''
+}
+
+function Get-ExchangeTenantId {
+    for ($i = 1; $i -le 2; $i++) {
+        try {
+            foreach ($org in @(Get-OrganizationConfig -ErrorAction Stop)) {
+                $id = Get-GuidPropertyFromObject -Object $org -Name @(
+                    'ExternalDirectoryOrganizationId'
+                    'AzureADTenantId'
+                    'TenantId'
+                    'ExternalDirectoryObjectId'
+                )
+                if (-not [string]::IsNullOrWhiteSpace($id)) { return $id }
+            }
+        } catch {
+            Write-Warn2 "Get-OrganizationConfig attempt ${i}: $($_.Exception.Message)"
+        }
+        if ($i -lt 2) {
+            Write-Info 'Waiting for Exchange Online organization details...'
+            Start-Sleep -Seconds 2
+        }
+    }
+    return ''
+}
+
+function Assert-SameTenant {
+    param([string]$Expected, [string]$Actual, [string]$Source)
+    if ([string]::IsNullOrWhiteSpace($Actual)) {
+        Write-Warn2 "Could not read a tenant ID from $Source. Continuing with Graph tenant $Expected."
+        return
+    }
+    if (-not (Test-TextEquals $Actual $Expected)) {
+        throw "$Source is connected to tenant $Actual, not $Expected."
+    }
+}
+
+function Resolve-TenantIdFromGraph {
+    param([string]$ExpectedTenantId)
+    $ctx = Get-MgContext
+    $graphTenant = Get-GuidPropertyFromObject -Object $ctx -Name @('TenantId', 'Tenant')
+    if ([string]::IsNullOrWhiteSpace($graphTenant)) {
+        throw 'Graph sign-in did not return a tenant ID. Sign in again.'
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedTenantId)) {
+        Write-Ok "Detected Entra tenant $graphTenant from your Graph sign-in."
+        return $graphTenant
+    }
+    if (-not (Test-TextEquals $graphTenant $ExpectedTenantId)) {
+        throw "Graph is connected to tenant $graphTenant, not $ExpectedTenantId. Sign in with an account in that tenant, or leave Tenant ID blank to use the signed-in tenant."
+    }
+    return (ConvertTo-GuidString $ExpectedTenantId 'Tenant ID')
+}
+
 function Test-IsInScopeValue {
     param($Value)
     if ($null -eq $Value) { return $false }
@@ -440,6 +510,25 @@ function Read-RequiredValue {
             continue
         }
         return $entered
+    }
+}
+
+function Read-OptionalTenantId {
+    param([string]$Value)
+    if (-not [string]::IsNullOrWhiteSpace($Value)) {
+        return (ConvertTo-GuidString $Value 'Tenant ID')
+    }
+    while ($true) {
+        try {
+            $entered = Read-HostSafe 'Entra tenant ID [detect after you sign in]'
+        } catch {
+            return ''
+        }
+        if ([string]::IsNullOrWhiteSpace($entered)) { return '' }
+        if (Test-IsGuidString $entered) {
+            return (ConvertTo-GuidString $entered 'Tenant ID')
+        }
+        Write-Warn2 'Enter a tenant GUID, or press Enter to detect it after you sign in.'
     }
 }
 
@@ -783,13 +872,16 @@ function Restart-InCompatiblePowerShell {
             '-ExecutionPolicy', 'Bypass'
             '-File', $PSCommandPath
             '-SkipStaRestart'
-            '-TenantId', $TenantId
             '-AppId', $AppId
             '-Mailbox', $Mailbox
             '-DeniedMailbox', $DeniedMailbox
             '-AdminUPN', $AdminUPN
             '-OutputDirectory', $OutputDirectory
         )
+        if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
+            $argList += '-TenantId'
+            $argList += $TenantId
+        }
         if ($RemoveRequestedPermission) { $argList += '-RemoveRequestedPermission' }
         if ($DeviceCode) { $argList += '-DeviceCode' }
         if ($Apply) { $argList += '-Apply' }
@@ -876,7 +968,8 @@ function Connect-GraphSession {
 
     if ($UseDeviceCode) { Disable-GraphInteractiveBroker }
 
-    $params = @{ TenantId = $TenantId; Scopes = @($Scopes) }
+    $params = @{ Scopes = @($Scopes) }
+    if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $params['TenantId'] = $TenantId }
     if (Test-CommandHasParameter 'Connect-MgGraph' 'NoWelcome') { $params['NoWelcome'] = $true }
     if (Test-CommandHasParameter 'Connect-MgGraph' 'ContextScope') { $params['ContextScope'] = 'Process' }
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-MgGraph' 'UseDeviceCode')) {
@@ -909,9 +1002,6 @@ function Connect-ExchangeSession {
     if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'ShowBanner') { $params['ShowBanner'] = $false }
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
         $params['Device'] = $true
-    }
-    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'SkipLoadingFormatData') {
-        $params['SkipLoadingFormatData'] = $true
     }
 
     try {
@@ -1552,6 +1642,25 @@ function Invoke-SelfTest {
         $env:PSModulePath = $oldPath
     }
 
+    $blankOrg = [pscustomobject]@{
+        ExternalDirectoryOrganizationId = ''
+        Guid = '11111111-1111-1111-1111-111111111111'
+    }
+    Assert-True 'Blank Exchange org directory id is not a tenant' (
+        [string]::IsNullOrWhiteSpace((Get-GuidPropertyFromObject $blankOrg @('ExternalDirectoryOrganizationId')))
+    )
+    $namedOrg = [pscustomobject]@{
+        ExternalDirectoryOrganizationId = ''
+        AzureADTenantId = 'e18c199f-7bc4-489e-b810-eddee385899b'
+        Guid = '11111111-1111-1111-1111-111111111111'
+    }
+    Assert-True 'Falls back to AzureADTenantId when ExternalDirectoryOrganizationId is empty' (
+        (Get-GuidPropertyFromObject $namedOrg @('ExternalDirectoryOrganizationId', 'AzureADTenantId')) -eq 'e18c199f-7bc4-489e-b810-eddee385899b'
+    )
+    Assert-True 'Exchange Guid is not used as the Entra tenant' (
+        [string]::IsNullOrWhiteSpace((Get-GuidPropertyFromObject $blankOrg @('ExternalDirectoryOrganizationId')))
+    )
+
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
     return [int]$script:SelfFailed
@@ -1587,10 +1696,7 @@ try {
     $deviceBound  = $PSBoundParameters.ContainsKey('DeviceCode')
     $outputBound  = $PSBoundParameters.ContainsKey('OutputDirectory')
 
-    $TenantId = ConvertTo-GuidString (
-        Read-RequiredValue $TenantId 'Entra tenant ID' -Validate { param($v) Test-IsGuidString $v } `
-            -InvalidMessage 'Enter a tenant ID GUID, for example 3f2504e0-4f89-11d3-9a0c-0305e82c3301.'
-    ) 'Tenant ID'
+    $TenantId = Read-OptionalTenantId $TenantId
 
     $AppId = ConvertTo-GuidString (
         Read-RequiredValue $AppId 'Application (client) ID' -Validate { param($v) Test-IsGuidString $v } `
@@ -1630,7 +1736,7 @@ try {
 
     Write-Host ''
     Write-Host 'Run settings:'
-    Write-Host "  Tenant           : $TenantId"
+    Write-Host ("  Tenant           : {0}" -f $(if ($TenantId) { $TenantId } else { '(detect after Graph sign-in)' }))
     Write-Host "  Application ID   : $AppId"
     Write-Host "  Target mailbox   : $Mailbox"
     Write-Host "  Negative mailbox : $DeniedMailbox"
@@ -1674,20 +1780,19 @@ try {
     Write-Info 'Connecting to Microsoft Graph (delegated admin sign-in)...'
     Connect-GraphSession -TenantId $TenantId -Scopes $graphScopes -UseDeviceCode ([bool]$DeviceCode)
     $connectedGraph = $true
-    $graphTenant = [string](Get-ObjectPropertyValue (Get-MgContext) 'TenantId')
-    if (-not (Test-TextEquals $graphTenant $TenantId)) {
-        throw "Graph is connected to tenant $graphTenant, not $TenantId."
-    }
-    Write-Ok "Microsoft Graph connected to tenant $graphTenant"
+    $TenantId = Resolve-TenantIdFromGraph -ExpectedTenantId $TenantId
+    Write-Ok "Microsoft Graph connected to tenant $TenantId"
 
     Write-Info 'Connecting to Exchange Online...'
     Connect-ExchangeSession -AdminUPN $AdminUPN -UseDeviceCode ([bool]$DeviceCode)
     $connectedExchange = $true
-    $exchangeTenantId = [string](Get-ObjectPropertyValue (Get-OrganizationConfig) 'ExternalDirectoryOrganizationId')
-    if (-not (Test-TextEquals $exchangeTenantId $TenantId)) {
-        throw "Exchange Online is connected to tenant $exchangeTenantId, not $TenantId."
+    $exchangeTenantId = Get-ExchangeTenantId
+    Assert-SameTenant -Expected $TenantId -Actual $exchangeTenantId -Source 'Exchange Online'
+    if ([string]::IsNullOrWhiteSpace($exchangeTenantId)) {
+        Write-Ok "Exchange Online connected (tenant ID not returned by Get-OrganizationConfig; using Graph tenant $TenantId)."
+    } else {
+        Write-Ok "Exchange Online connected to tenant $exchangeTenantId"
     }
-    Write-Ok "Exchange Online connected to tenant $exchangeTenantId"
 
     # --- Resolve the app and mailboxes ------------------------------------
     $sp = Get-SingleServicePrincipal -ClientAppId $AppId -Property Id, AppId, DisplayName, ServicePrincipalType
