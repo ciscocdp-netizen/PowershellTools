@@ -38,6 +38,9 @@
       - Does not treat ConPTY / powershell.exe -File as non-interactive.
         [Console]::IsInputRedirected is true in Windows Terminal and VS Code
         even when you can type; the script still calls Read-Host.
+      - Windows PowerShell 5.1 with Microsoft.Graph 2.x no longer dies.
+        The script imports Graph 1.x if it is installed, otherwise relaunches
+        in pwsh with the values already entered, or offers to install Graph 1.x.
       - Re-prompts on blank or invalid input instead of throwing.
       - After preview, offers to apply without starting a second run (and
         reconnects Graph with write scopes if needed).
@@ -584,21 +587,191 @@ function Save-JsonReport {
     Write-Info "Wrote $FileName"
 }
 
+function Enable-Tls12 {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol =
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+}
+
+function Select-CompatibleModuleVersion {
+    param(
+        $Modules,
+        [int]$PsMajor
+    )
+
+    $available = @($Modules)
+    if ($available.Count -eq 0) { return $null }
+    if ($PsMajor -ge 7) {
+        return @($available | Sort-Object Version -Descending)[0]
+    }
+    $v1 = @($available | Where-Object { $_.Version.Major -lt 2 } | Sort-Object Version -Descending)
+    if ($v1.Count -gt 0) { return $v1[0] }
+    return $null
+}
+
+function Get-GraphModuleToImport {
+    param([string]$Name)
+    $available = @(Get-Module -ListAvailable -Name $Name)
+    return (Select-CompatibleModuleVersion -Modules $available -PsMajor $PSVersionTable.PSVersion.Major)
+}
+
+function Test-WindowsPowerShellNeedsGraphV1 {
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return $false }
+    foreach ($name in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Applications')) {
+        $chosen = Get-GraphModuleToImport -Name $name
+        if ($null -ne $chosen) { continue }
+        $any = @(Get-Module -ListAvailable -Name $name)
+        if ($any.Count -gt 0) { return $true }
+    }
+    return $false
+}
+
+function Get-PwshExecutable {
+    foreach ($name in @('pwsh.exe', 'pwsh')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+            return $cmd.Source
+        }
+    }
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')
+        (Join-Path $env:ProgramFiles 'PowerShell\7-preview\pwsh.exe')
+    )
+    $x86 = ${env:ProgramFiles(x86)}
+    if (-not [string]::IsNullOrWhiteSpace($x86)) {
+        $candidates += (Join-Path $x86 'PowerShell\7\pwsh.exe')
+    }
+    foreach ($p in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+    return $null
+}
+
+function ConvertTo-ProcessArgumentString {
+    param([string[]]$Argument)
+    $parts = @()
+    foreach ($a in @($Argument)) {
+        if ($null -eq $a) { continue }
+        $s = [string]$a
+        if ($s -match '[\s"]') {
+            $parts += ('"{0}"' -f ($s -replace '"', '\"'))
+        } else {
+            $parts += $s
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Install-GraphV1Modules {
+    Write-Info 'Installing Microsoft.Graph 1.x (Windows PowerShell 5.1 compatible) for CurrentUser...'
+    Enable-Tls12
+    try {
+        $nuget = Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue
+        if ($null -eq $nuget -or $nuget.Version -lt [version]'2.8.5.201') {
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+        }
+    } catch {
+        Write-Warn2 "NuGet provider: $($_.Exception.Message)"
+    }
+    try {
+        $gallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
+        if ($null -ne $gallery -and $gallery.InstallationPolicy -ne 'Trusted') {
+            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+        }
+    } catch {
+        Write-Warn2 "PSGallery trust: $($_.Exception.Message)"
+    }
+
+    foreach ($name in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Applications')) {
+        Write-Info "Installing $name (maximum 1.x)..."
+        Install-Module -Name $name -MaximumVersion 1.99.99 -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+    }
+    return $true
+}
+
+function Restart-InCompatiblePowerShell {
+    param(
+        [string]$TenantId,
+        [string]$AppId,
+        [string]$Mailbox,
+        [string]$DeniedMailbox,
+        [string]$AdminUPN,
+        [string]$OutputDirectory,
+        [bool]$RemoveRequestedPermission,
+        [bool]$DeviceCode,
+        [bool]$Apply
+    )
+
+    if (-not (Test-WindowsPowerShellNeedsGraphV1)) { return }
+
+    Write-Warn2 ("Microsoft.Graph 2.x cannot load in Windows PowerShell {0}." -f $PSVersionTable.PSVersion)
+
+    $pwsh = Get-PwshExecutable
+    if ($pwsh -and -not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        Write-Info "Relaunching in PowerShell 7 ($pwsh) with the values you entered..."
+        $argList = @(
+            '-NoProfile'
+            '-ExecutionPolicy', 'Bypass'
+            '-File', $PSCommandPath
+            '-SkipStaRestart'
+            '-TenantId', $TenantId
+            '-AppId', $AppId
+            '-Mailbox', $Mailbox
+            '-DeniedMailbox', $DeniedMailbox
+            '-AdminUPN', $AdminUPN
+            '-OutputDirectory', $OutputDirectory
+        )
+        if ($RemoveRequestedPermission) { $argList += '-RemoveRequestedPermission' }
+        if ($DeviceCode) { $argList += '-DeviceCode' }
+        if ($Apply) { $argList += '-Apply' }
+
+        $proc = Start-Process -FilePath $pwsh -ArgumentList (ConvertTo-ProcessArgumentString $argList) -Wait -PassThru -NoNewWindow
+        if ($null -ne $proc) { exit $proc.ExitCode }
+        exit 1
+    }
+
+    Write-Host 'PowerShell 7 (pwsh) was not found. Graph 1.x can be installed for this Windows PowerShell 5.1 session.'
+    if (Confirm-Yes 'Install Microsoft.Graph 1.x (CurrentUser) now?' $true) {
+        [void](Install-GraphV1Modules)
+        return
+    }
+
+    throw @"
+Microsoft.Graph 2.x requires PowerShell 7+. This session is Windows PowerShell $($PSVersionTable.PSVersion).
+Install PowerShell 7 and rerun, or install Graph 1.x in this session:
+
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  Install-Module Microsoft.Graph.Authentication -MaximumVersion 1.99.99 -Scope CurrentUser -Force -AllowClobber
+  Install-Module Microsoft.Graph.Applications -MaximumVersion 1.99.99 -Scope CurrentUser -Force -AllowClobber
+
+Then rerun this script.
+"@
+}
+
 function Import-RequiredModules {
     param([string[]]$Names)
 
     foreach ($name in $Names) {
+        if ($name -like 'Microsoft.Graph*') {
+            $mod = Get-GraphModuleToImport -Name $name
+            if ($null -eq $mod) {
+                $available = @(Get-Module -ListAvailable -Name $name)
+                if ($available.Count -eq 0) {
+                    throw "Missing module $name. Run 'Install-Module $name -Scope CurrentUser', then rerun."
+                }
+                throw ("Microsoft.Graph 2.x requires PowerShell 7+. This session is Windows PowerShell {0}. " +
+                    "Rerun from pwsh, or install Graph 1.x with " +
+                    "'Install-Module $name -MaximumVersion 1.99.99 -Scope CurrentUser'.") -f $PSVersionTable.PSVersion
+            }
+            Import-Module $name -RequiredVersion $mod.Version -ErrorAction Stop
+            Write-Ok "Imported $name $($mod.Version)"
+            continue
+        }
+
         $available = @(Get-Module -ListAvailable -Name $name)
         if ($available.Count -eq 0) {
             throw "Missing module $name. Run 'Install-Module $name -Scope CurrentUser', then rerun."
-        }
-        if ($name -like 'Microsoft.Graph*' -and $PSVersionTable.PSVersion.Major -lt 7) {
-            $newest = @($available | Sort-Object Version -Descending)[0]
-            if ($newest.Version.Major -ge 2) {
-                throw ("Microsoft.Graph 2.x requires PowerShell 7+. This session is Windows PowerShell {0}. " +
-                    "Install Microsoft.Graph 1.28.0 (Install-Module Microsoft.Graph -RequiredVersion 1.28.0 -Scope CurrentUser) " +
-                    "or run this script in pwsh.") -f $PSVersionTable.PSVersion
-            }
         }
         Import-Module $name -ErrorAction Stop
         Write-Ok "Imported $name"
@@ -1279,6 +1452,22 @@ function Invoke-SelfTest {
     )
     Assert-True 'Interactive host is allowed for ConsoleHost-style sessions' (Test-IsInteractiveHost -eq $true)
 
+    $v1and2 = @(
+        [pscustomobject]@{ Version = [version]'2.25.0' }
+        [pscustomobject]@{ Version = [version]'1.28.0' }
+        [pscustomobject]@{ Version = [version]'1.27.0' }
+    )
+    $picked51 = Select-CompatibleModuleVersion -Modules $v1and2 -PsMajor 5
+    $picked7  = Select-CompatibleModuleVersion -Modules $v1and2 -PsMajor 7
+    $pickedOnly2 = Select-CompatibleModuleVersion -Modules @([pscustomobject]@{ Version = [version]'2.25.0' }) -PsMajor 5
+    Assert-True 'PS 5.1 prefers Graph 1.x when 2.x is also installed' ($null -ne $picked51 -and $picked51.Version.ToString() -eq '1.28.0')
+    Assert-True 'PS 7 prefers newest Graph including 2.x' ($null -ne $picked7 -and $picked7.Version.ToString() -eq '2.25.0')
+    Assert-True 'PS 5.1 with only Graph 2.x has no compatible module' ($null -eq $pickedOnly2)
+    Assert-True 'Process argument quoting keeps paths with spaces as one token' (
+        (ConvertTo-ProcessArgumentString @('-File', 'C:\Program Files\Migrate-MailboxAppRbac.ps1')) -eq
+        '-File "C:\Program Files\Migrate-MailboxAppRbac.ps1"'
+    )
+
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
     return [int]$script:SelfFailed
@@ -1371,6 +1560,12 @@ try {
         Write-Warn2 'Cancelled before connecting. No changes were made.'
         return
     }
+
+    Enable-Tls12
+    Restart-InCompatiblePowerShell -TenantId $TenantId -AppId $AppId -Mailbox $Mailbox `
+        -DeniedMailbox $DeniedMailbox -AdminUPN $AdminUPN -OutputDirectory $OutputDirectory `
+        -RemoveRequestedPermission ([bool]$RemoveRequestedPermission) `
+        -DeviceCode ([bool]$DeviceCode) -Apply ([bool]$Apply)
 
     $runDir = Join-Path $OutputDirectory (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
