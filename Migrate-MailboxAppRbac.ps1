@@ -31,6 +31,9 @@
 
     Uses delegated administrator sign-in, never the target application's credentials.
     Commercial cloud only. Windows PowerShell 5.1 or PowerShell 7+.
+    Exchange RBAC for Applications needs ExchangeOnlineManagement 3.2+ (REST)
+    and an admin in Organization Management. Older 2.x modules can Get-Mailbox
+    but do not load Get-ServicePrincipal.
 
     Fixes versus the original script:
       - Prompts for Apply, RemoveRequestedPermission, output folder, and device
@@ -60,6 +63,10 @@
         retried with device code.
       - JSON reports flatten Graph objects so ConvertTo-Json cannot throw on
         AdditionalProperties.
+      - After Exchange connects, Get-ServicePrincipal / New-ServicePrincipal
+        are required. If they are missing (old ExchangeOnlineManagement or an
+        RPS session), the script installs 3.2+ into a private folder and
+        reconnects with REST instead of throwing CommandNotFound.
 
 .PARAMETER Apply
     After preview and a YES confirmation, make the RBAC changes and revoke the
@@ -140,6 +147,7 @@ $script:RequiredModules    = @(
     'Microsoft.Graph.Authentication',
     'Microsoft.Graph.Applications'
 )
+$script:MinExchangeOnlineManagementVersion = [version]'3.2.0'
 # Other permissions that would still give the app tenant-wide mailbox access.
 $script:TenantWideMailPermissions = @(
     'Mail.Read', 'Mail.ReadBasic', 'Mail.ReadBasic.All', 'Mail.ReadWrite', 'Mail.Send',
@@ -910,6 +918,11 @@ function Import-RequiredModules {
             continue
         }
 
+        if ($name -eq 'ExchangeOnlineManagement') {
+            Import-NewestExchangeOnlineManagement
+            continue
+        }
+
         $available = @(Get-Module -ListAvailable -Name $name)
         if ($available.Count -eq 0) {
             throw "Missing module $name. Run 'Install-Module $name -Scope CurrentUser', then rerun."
@@ -973,16 +986,175 @@ function Connect-GraphSession {
     }
 }
 
+function Test-VersionAtLeast {
+    param($Version, $Minimum)
+    if ($null -eq $Version -or $null -eq $Minimum) { return $false }
+    try {
+        return ([version]$Version -ge [version]$Minimum)
+    } catch {
+        return $false
+    }
+}
+
+function Get-MissingCommandNames {
+    param([string[]]$Name)
+    $missing = @()
+    foreach ($n in @($Name)) {
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        if ($null -eq (Get-Command $n -ErrorAction SilentlyContinue)) {
+            $missing += $n
+        }
+    }
+    return @($missing)
+}
+
+function Get-ExchangeApplicationRbacCommandNames {
+    return @(
+        'Get-ServicePrincipal'
+        'New-ServicePrincipal'
+        'Test-ServicePrincipalAuthorization'
+    )
+}
+
+function Get-ImportedModuleVersion {
+    param([string]$Name)
+    $mod = @(Get-Module -Name $Name | Sort-Object Version -Descending | Select-Object -First 1)
+    if ($mod.Count -eq 0 -or $null -eq $mod[0]) { return $null }
+    return $mod[0].Version
+}
+
+function Get-ExchangeConnectionMethod {
+    if ($null -eq (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue)) {
+        return 'Unknown'
+    }
+    try {
+        $info = @(Get-ConnectionInformation -ErrorAction Stop) | Select-Object -First 1
+        $method = [string](Get-ObjectPropertyValue $info @('ConnectionMethod', 'ConnectionType'))
+        if (-not [string]::IsNullOrWhiteSpace($method)) { return $method }
+    } catch { }
+    return 'Unknown'
+}
+
+function Test-ExchangeConnectionIsRps {
+    return ((Get-ExchangeConnectionMethod) -match '(?i)RPS|WinRM|RemotePowerShell')
+}
+
+function Get-MissingExchangeRbacMessage {
+    param([string[]]$MissingCommand)
+    $ver = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
+    $verText = if ($null -ne $ver) { $ver.ToString() } else { 'unknown' }
+    $method = Get-ExchangeConnectionMethod
+    $missing = @($MissingCommand) -join ', '
+    $min = $script:MinExchangeOnlineManagementVersion
+    return @"
+Exchange RBAC for Applications cmdlets are not in this session ($missing).
+Imported ExchangeOnlineManagement: $verText. Connection: $method.
+
+These cmdlets need ExchangeOnlineManagement $min or later and a REST (not RPS/WinRM) session. The signed-in admin must be in Organization Management, or another role that includes Get-ServicePrincipal and New-ServicePrincipal.
+
+Install a current module without replacing an older all-users copy:
+
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  Install-Module ExchangeOnlineManagement -MinimumVersion $min -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck
+
+Then rerun this script and sign in as an Exchange Administrator.
+"@
+}
+
+function Get-ExchangeOnlinePrivateRoot {
+    $base = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $env:TEMP }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = (Get-Location).Path }
+    return (Join-Path $base 'MailboxAppRbac\EXO')
+}
+
+function Import-NewestExchangeOnlineManagement {
+    $available = @(Get-Module -ListAvailable -Name ExchangeOnlineManagement | Sort-Object Version -Descending)
+    if ($available.Count -eq 0) {
+        throw "Missing module ExchangeOnlineManagement. Run 'Install-Module ExchangeOnlineManagement -Scope CurrentUser', then rerun."
+    }
+    $min = $script:MinExchangeOnlineManagementVersion
+    $preferred = @($available | Where-Object { Test-VersionAtLeast $_.Version $min } | Select-Object -First 1)
+    $chosen = if ($preferred.Count -gt 0) { $preferred[0] } else { $available[0] }
+    foreach ($m in @(Get-Module -Name ExchangeOnlineManagement)) {
+        if ($null -eq $m) { continue }
+        if ($m.Version -ne $chosen.Version) {
+            try { Remove-Module -ModuleInfo $m -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    Import-Module ExchangeOnlineManagement -RequiredVersion $chosen.Version -ErrorAction Stop
+    Write-Ok "Imported ExchangeOnlineManagement $($chosen.Version)"
+    if (-not (Test-VersionAtLeast $chosen.Version $min)) {
+        Write-Warn2 "ExchangeOnlineManagement $($chosen.Version) is older than $min. Get-ServicePrincipal needs $min+."
+    }
+}
+
+function Save-ExchangeOnlineManagementToPrivatePath {
+    $root = Get-ExchangeOnlinePrivateRoot
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    Write-Info "Downloading ExchangeOnlineManagement $($script:MinExchangeOnlineManagementVersion)+ into $root..."
+    Save-Module -Name ExchangeOnlineManagement -Path $root -MinimumVersion $script:MinExchangeOnlineManagementVersion -Force -ErrorAction Stop
+    Add-ModulePathFirst $root
+    return $root
+}
+
+function Install-ExchangeOnlineManagementCurrent {
+    Write-Info "Installing ExchangeOnlineManagement $($script:MinExchangeOnlineManagementVersion)+ (RBAC for Applications)..."
+    Initialize-PsGallery
+    try {
+        $root = Save-ExchangeOnlineManagementToPrivatePath
+        Write-Ok "ExchangeOnlineManagement is available from $root"
+    } catch {
+        Write-Warn2 "Save-Module into a private folder failed: $($_.Exception.Message)"
+        $params = @{
+            Name           = 'ExchangeOnlineManagement'
+            MinimumVersion = $script:MinExchangeOnlineManagementVersion.ToString()
+            Scope          = 'CurrentUser'
+            Force          = $true
+            AllowClobber   = $true
+            ErrorAction    = 'Stop'
+        }
+        if (Test-CommandHasParameter 'Install-Module' 'SkipPublisherCheck') {
+            $params['SkipPublisherCheck'] = $true
+        }
+        Install-Module @params
+        Write-Ok 'ExchangeOnlineManagement installed for CurrentUser.'
+    }
+    Import-NewestExchangeOnlineManagement
+}
+
+function Get-ExchangeRbacConnectCommandNames {
+    return @(
+        'Get-OrganizationConfig'
+        'Get-Mailbox'
+        'Get-Recipient'
+        'Get-ManagementScope'
+        'New-ManagementScope'
+        'Get-ManagementRoleAssignment'
+        'New-ManagementRoleAssignment'
+        'Get-ServicePrincipal'
+        'New-ServicePrincipal'
+        'Test-ServicePrincipalAuthorization'
+    )
+}
+
 function Connect-ExchangeSession {
     param(
         [string]$AdminUPN,
-        [bool]$UseDeviceCode
+        [bool]$UseDeviceCode,
+        [string[]]$CommandName
     )
 
     $params = @{ UserPrincipalName = $AdminUPN }
     if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'ShowBanner') { $params['ShowBanner'] = $false }
+    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'UseRPSSession') {
+        $params['UseRPSSession'] = $false
+    }
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
         $params['Device'] = $true
+    }
+    if ((@($CommandName).Count -gt 0) -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'CommandName')) {
+        $params['CommandName'] = @($CommandName)
     }
 
     try {
@@ -998,6 +1170,57 @@ function Connect-ExchangeSession {
             throw
         }
     }
+}
+
+function Repair-ExchangeApplicationRbacSession {
+    param(
+        [string]$AdminUPN,
+        [bool]$UseDeviceCode
+    )
+
+    $needed = @(Get-ExchangeApplicationRbacCommandNames)
+    $missing = @(Get-MissingCommandNames -Name $needed)
+    if ($missing.Count -eq 0) {
+        Write-Ok 'Exchange RBAC for Applications cmdlets are available.'
+        return
+    }
+
+    $ver = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
+    $verText = if ($null -ne $ver) { $ver.ToString() } else { 'unknown' }
+    $method = Get-ExchangeConnectionMethod
+    Write-Warn2 ("Missing Exchange cmdlet(s): {0} (module {1}, connection {2})." -f ($missing -join ', '), $verText, $method)
+
+    $needInstall = -not (Test-VersionAtLeast $ver $script:MinExchangeOnlineManagementVersion)
+    $needReconnect = $needInstall -or (Test-ExchangeConnectionIsRps)
+    if (-not $needReconnect) {
+        throw (Get-MissingExchangeRbacMessage -MissingCommand $missing)
+    }
+
+    if ($needInstall) {
+        $shouldInstall = $true
+        if (Test-IsInteractiveHost) {
+            $shouldInstall = Confirm-Yes (
+                "Install ExchangeOnlineManagement {0}+ now so Get-ServicePrincipal is available? You will sign in to Exchange again." -f $script:MinExchangeOnlineManagementVersion
+            ) $true
+        }
+        if (-not $shouldInstall) {
+            throw (Get-MissingExchangeRbacMessage -MissingCommand $missing)
+        }
+        Disconnect-ExchangeQuietly
+        Install-ExchangeOnlineManagementCurrent
+    } else {
+        Write-Info 'Reconnecting to Exchange Online with REST (not Remote PowerShell)...'
+        Disconnect-ExchangeQuietly
+    }
+
+    Connect-ExchangeSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode `
+        -CommandName (Get-ExchangeRbacConnectCommandNames)
+    $missing = @(Get-MissingCommandNames -Name $needed)
+    if ($missing.Count -eq 0) {
+        Write-Ok 'Exchange RBAC for Applications cmdlets are available.'
+        return
+    }
+    throw (Get-MissingExchangeRbacMessage -MissingCommand $missing)
 }
 
 function Get-SingleServicePrincipal {
@@ -1284,6 +1507,11 @@ function Wait-MailboxRbac {
 function Get-ExchangeServicePrincipalMatch {
     param($ServicePrincipal)
 
+    $missing = @(Get-MissingCommandNames -Name @('Get-ServicePrincipal'))
+    if ($missing.Count -gt 0) {
+        throw (Get-MissingExchangeRbacMessage -MissingCommand $missing)
+    }
+
     foreach ($identity in @($ServicePrincipal.AppId, $ServicePrincipal.Id)) {
         try {
             $found = @(Get-ServicePrincipal -Identity $identity -ErrorAction Stop)
@@ -1293,12 +1521,16 @@ function Get-ExchangeServicePrincipalMatch {
 
     $appId = [string]$ServicePrincipal.AppId
     $objectId = [string]$ServicePrincipal.Id
-    return @(Get-ServicePrincipal | Where-Object {
-        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'AppId')) $appId) -or
-        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ObjectId')) $objectId) -or
-        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ServiceId')) $objectId) -or
-        (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Id')) $objectId)
-    })
+    try {
+        return @(Get-ServicePrincipal -ErrorAction Stop | Where-Object {
+            (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'AppId')) $appId) -or
+            (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ObjectId')) $objectId) -or
+            (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'ServiceId')) $objectId) -or
+            (Test-TextEquals ([string](Get-ObjectPropertyValue $_ 'Id')) $objectId)
+        })
+    } catch {
+        return @()
+    }
 }
 
 function Register-ExchangeServicePrincipal {
@@ -1648,6 +1880,27 @@ function Invoke-SelfTest {
         $applyPrompt -eq 'Apply these changes to tenant e18c199f-7bc4-489e-b810-eddee385899b?'
     )
 
+    Assert-True 'EXO 3.2 meets RBAC for Applications minimum' (
+        Test-VersionAtLeast ([version]'3.2.0') $script:MinExchangeOnlineManagementVersion
+    )
+    Assert-True 'EXO 2.0.5 is below RBAC for Applications minimum' (
+        -not (Test-VersionAtLeast ([version]'2.0.5') $script:MinExchangeOnlineManagementVersion)
+    )
+    Assert-True 'Null module version is not new enough' (-not (Test-VersionAtLeast $null $script:MinExchangeOnlineManagementVersion))
+    $rbacCmds = @(Get-ExchangeApplicationRbacCommandNames)
+    Assert-True 'RBAC cmdlet list includes Get-ServicePrincipal' ($rbacCmds -contains 'Get-ServicePrincipal')
+    Assert-True 'RBAC cmdlet list includes New-ServicePrincipal' ($rbacCmds -contains 'New-ServicePrincipal')
+    $missingFake = @(Get-MissingCommandNames -Name @('Get-Command', 'MailboxAppRbac-NoSuchCmdlet'))
+    Assert-True 'Missing cmdlet detector keeps unknown names' ($missingFake -contains 'MailboxAppRbac-NoSuchCmdlet')
+    Assert-True 'Missing cmdlet detector ignores loaded names' ($missingFake -notcontains 'Get-Command')
+    $rpsInfo = [pscustomobject]@{ ConnectionMethod = 'RPS' }
+    Assert-True 'RPS connection method is detected' (
+        ([string](Get-ObjectPropertyValue $rpsInfo 'ConnectionMethod') -match '(?i)RPS')
+    )
+    $missingMsg = Get-MissingExchangeRbacMessage -MissingCommand @('Get-ServicePrincipal')
+    Assert-True 'Missing RBAC message names Get-ServicePrincipal' ($missingMsg -match 'Get-ServicePrincipal')
+    Assert-True 'Missing RBAC message names Organization Management' ($missingMsg -match 'Organization Management')
+
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
     return [int]$script:SelfFailed
@@ -1784,6 +2037,7 @@ try {
     } else {
         Write-Ok "Exchange Online connected to tenant $exchangeTenantId"
     }
+    Repair-ExchangeApplicationRbacSession -AdminUPN $AdminUPN -UseDeviceCode ([bool]$DeviceCode)
 
     # --- Resolve the app and mailboxes ------------------------------------
     $sp = Get-SingleServicePrincipal -ClientAppId $AppId -Property Id, AppId, DisplayName, ServicePrincipalType
@@ -1871,6 +2125,7 @@ try {
     }
 
     # --- Create Exchange RBAC ---------------------------------------------
+    Repair-ExchangeApplicationRbacSession -AdminUPN $AdminUPN -UseDeviceCode ([bool]$DeviceCode)
     Register-ExchangeServicePrincipal -ServicePrincipal $sp
     New-MailboxScopeIfMissing -ScopeName $scopeName -RecipientFilter $recipientFilter
     $scope = Get-ManagementScope -Identity $scopeName
