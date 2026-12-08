@@ -258,6 +258,34 @@ function Test-TextEquals {
     return [string]::Equals([string]$Left, [string]$Right, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-ItemCount {
+    <#
+        StrictMode 2 in Windows PowerShell 5.1 throws PropertyNotFoundStrict on
+        @($null).Count because @($null) stays $null, and a [string] has Length
+        but not Count. Always use this for possibly-empty command lists.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Array]) { return [int]$Value.Length }
+    if ($Value -is [System.Collections.ICollection]) { return [int]$Value.Count }
+    $arr = @($Value)
+    if ($null -eq $arr) { return 0 }
+    if ($arr -is [System.Array]) { return [int]$arr.Length }
+    return 1
+}
+
+function Get-NonEmptyStrings {
+    param($Value)
+    $out = @()
+    if ($null -eq $Value) { return $out }
+    foreach ($item in @($Value)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$item)) {
+            $out += [string]$item
+        }
+    }
+    return $out
+}
+
 function Test-HasGraphScope {
     param([string[]]$Current, [string]$Needed)
     if ([string]::IsNullOrWhiteSpace($Needed)) { return $false }
@@ -1153,8 +1181,9 @@ function Connect-ExchangeSession {
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
         $params['Device'] = $true
     }
-    if ((@($CommandName).Count -gt 0) -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'CommandName')) {
-        $params['CommandName'] = @($CommandName)
+    $requestedCommands = @(Get-NonEmptyStrings $CommandName)
+    if ((Get-ItemCount $requestedCommands) -gt 0 -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'CommandName')) {
+        $params['CommandName'] = $requestedCommands
     }
 
     try {
@@ -1900,6 +1929,10 @@ function Invoke-SelfTest {
     $missingMsg = Get-MissingExchangeRbacMessage -MissingCommand @('Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Get-ServicePrincipal' ($missingMsg -match 'Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Organization Management' ($missingMsg -match 'Organization Management')
+    Assert-True 'Null command list counts as empty under StrictMode' ((Get-ItemCount $null) -eq 0)
+    Assert-True 'Empty array counts as empty' ((Get-ItemCount @()) -eq 0)
+    Assert-True 'Single command name counts as 1' ((Get-ItemCount @('Get-ServicePrincipal')) -eq 1)
+    Assert-True 'Unspecified CommandName splat is omitted' ((Get-ItemCount (Get-NonEmptyStrings $null)) -eq 0)
 
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
