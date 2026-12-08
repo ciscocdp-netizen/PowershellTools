@@ -63,11 +63,9 @@
         retried with device code.
       - JSON reports flatten Graph objects so ConvertTo-Json cannot throw on
         AdditionalProperties.
-      - After Exchange connects, Get-ServicePrincipal / New-ServicePrincipal
-        are required. If they are missing, the script downloads a current
-        ExchangeOnlineManagement into a private folder and relaunches PowerShell.
-        Importing 3.11 over 3.2 in the same process fails with DisableWAM
-        because the old Get-ConnectionContext DLL cannot be unloaded.
+      - Windows PowerShell 5.1 uses ExchangeOnlineManagement 3.6.0. 3.7+
+        netFramework psm1 always passes -DisableWAM to Get-ConnectionContext,
+        which fails on 5.1. PowerShell 7 may use 3.11+.
 
 .PARAMETER Apply
     After preview and a YES confirmation, make the RBAC changes and revoke the
@@ -154,7 +152,11 @@ $script:RequiredModules    = @(
     'Microsoft.Graph.Applications'
 )
 $script:MinExchangeOnlineManagementVersion = [version]'3.2.0'
-$script:PreferredExchangeOnlineManagementVersion = [version]'3.5.0'
+# 3.7.0+ netFramework Connect-ExchangeOnline always calls Get-ConnectionContext
+# -DisableWAM. That cmdlet from an older DLL (or some 5.1 hosts) does not have
+# the parameter. Pin Windows PowerShell 5.1 to 3.6.0, the last build before that.
+$script:WindowsPowerShellExoVersion = [version]'3.6.0'
+$script:ExchangeOnlineDisableWamSince = [version]'3.7.0'
 # Other permissions that would still give the app tenant-wide mailbox access.
 $script:TenantWideMailPermissions = @(
     'Mail.Read', 'Mail.ReadBasic', 'Mail.ReadBasic.All', 'Mail.ReadWrite', 'Mail.Send',
@@ -896,7 +898,6 @@ function Restart-InCompatiblePowerShell {
             '-ExecutionPolicy', 'Bypass'
             '-File', $PSCommandPath
             '-SkipStaRestart'
-            '-SkipExchangeModuleUpgrade'
             '-AppId', $AppId
             '-Mailbox', $Mailbox
             '-DeniedMailbox', $DeniedMailbox
@@ -1030,6 +1031,49 @@ function Test-VersionAtLeast {
     } catch {
         return $false
     }
+}
+
+function Get-PowerShellMajorVersion {
+    return [int]$PSVersionTable.PSVersion.Major
+}
+
+function Test-Psm1PassesDisableWamToConnectionContext {
+    param(
+        [string]$Text,
+        [string]$Path
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Path) -and (Test-Path -LiteralPath $Path)) {
+        $Text = [IO.File]::ReadAllText($Path)
+    }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    return [bool]($Text -match '(?s)Get-ConnectionContext.{0,2500}-DisableWAM')
+}
+
+function Test-ExchangeOnlineVersionCompatibleWithHost {
+    param($Version, [int]$PsMajor)
+    if ($null -eq $Version) { return $false }
+    try {
+        $v = [version]$Version
+    } catch {
+        return $false
+    }
+    if ($v -lt $script:MinExchangeOnlineManagementVersion) { return $false }
+    if ($PsMajor -ge 7) { return $true }
+    return ($v -lt $script:ExchangeOnlineDisableWamSince)
+}
+
+function Select-CompatibleExchangeOnlineModule {
+    param($Modules, [int]$PsMajor)
+    $ok = @($Modules | Where-Object {
+        $null -ne $_ -and (Test-ExchangeOnlineVersionCompatibleWithHost $_.Version $PsMajor)
+    } | Sort-Object Version -Descending)
+    if ((Get-ItemCount $ok) -eq 0 -or $null -eq $ok[0]) { return $null }
+    return $ok[0]
+}
+
+function Get-ExchangeOnlineVersionToDownload {
+    if ((Get-PowerShellMajorVersion) -ge 7) { return $null }
+    return $script:WindowsPowerShellExoVersion
 }
 
 function Get-MissingCommandNames {
@@ -1239,9 +1283,12 @@ function Import-NewestExchangeOnlineManagement {
     if ((Get-ItemCount $available) -eq 0) {
         throw "Missing module ExchangeOnlineManagement. Run 'Install-Module ExchangeOnlineManagement -Scope CurrentUser', then rerun."
     }
-    $min = $script:MinExchangeOnlineManagementVersion
-    $preferred = @($available | Where-Object { Test-VersionAtLeast $_.Version $min } | Select-Object -First 1)
-    $chosen = if ((Get-ItemCount $preferred) -gt 0 -and $null -ne $preferred[0]) { $preferred[0] } else { $available[0] }
+    $psMajor = Get-PowerShellMajorVersion
+    $chosen = Select-CompatibleExchangeOnlineModule -Modules $available -PsMajor $psMajor
+    if ($null -eq $chosen) {
+        $chosen = $available[0]
+        Write-Warn2 ("No host-safe ExchangeOnlineManagement is installed. Windows PowerShell 5.1 cannot use 3.7+ (DisableWAM). Will try {0}." -f $chosen.Version)
+    }
     foreach ($m in @(Get-Module -Name ExchangeOnlineManagement)) {
         if ($null -eq $m) { continue }
         if ($m.Version -ne $chosen.Version) {
@@ -1250,8 +1297,8 @@ function Import-NewestExchangeOnlineManagement {
     }
     Import-Module ExchangeOnlineManagement -RequiredVersion $chosen.Version -ErrorAction Stop
     Write-Ok "Imported ExchangeOnlineManagement $($chosen.Version)"
-    if (-not (Test-VersionAtLeast $chosen.Version $min)) {
-        Write-Warn2 "ExchangeOnlineManagement $($chosen.Version) is older than $min. Get-ServicePrincipal needs $min+."
+    if (-not (Test-ExchangeOnlineVersionCompatibleWithHost $chosen.Version $psMajor)) {
+        Write-Warn2 "ExchangeOnlineManagement $($chosen.Version) is not safe on Windows PowerShell $($PSVersionTable.PSVersion) (DisableWAM / Get-ConnectionContext)."
     }
 }
 
@@ -1265,7 +1312,11 @@ function Save-ExchangeOnlineManagementToPrivatePath {
         Force       = $true
         ErrorAction = 'Stop'
     }
-    if ($Latest) {
+    $pin = Get-ExchangeOnlineVersionToDownload
+    if ($null -ne $pin) {
+        Write-Info "Downloading ExchangeOnlineManagement $($pin) (Windows PowerShell 5.1-safe, no DisableWAM) into $root..."
+        $save['RequiredVersion'] = $pin.ToString()
+    } elseif ($Latest) {
         Write-Info "Downloading the latest ExchangeOnlineManagement into $root..."
     } else {
         Write-Info "Downloading ExchangeOnlineManagement $($script:MinExchangeOnlineManagementVersion)+ into $root..."
@@ -1310,23 +1361,41 @@ function Install-ExchangeOnlineManagementCurrent {
 
 function Import-ExchangeOnlineManagementForRbac {
     Initialize-ExchangeOnlineModulePath
-    $newest = Get-NewestAvailableExchangeOnlineVersion
-    $preferred = $script:PreferredExchangeOnlineManagementVersion
-    if (-not $SkipExchangeModuleUpgrade -and -not (Test-VersionAtLeast $newest $preferred)) {
-        $current = if ($null -ne $newest) { $newest.ToString() } else { 'not installed' }
+    $psMajor = Get-PowerShellMajorVersion
+    $available = @(Get-Module -ListAvailable -Name ExchangeOnlineManagement)
+    $chosen = Select-CompatibleExchangeOnlineModule -Modules $available -PsMajor $psMajor
+    $needDownload = ($null -eq $chosen) -or -not (Test-VersionAtLeast $chosen.Version ([version]'3.5.0'))
+    if (-not $SkipExchangeModuleUpgrade -and $needDownload) {
+        $current = if ($null -ne $chosen) { $chosen.Version.ToString() } else {
+            $n = Get-NewestAvailableExchangeOnlineVersion
+            if ($null -ne $n) { "$n (not safe on this PowerShell host)" } else { 'not installed' }
+        }
+        $target = Get-ExchangeOnlineVersionToDownload
+        $targetText = if ($null -ne $target) { $target.ToString() } else { 'latest' }
         $shouldInstall = $true
         if (Test-IsInteractiveHost) {
             $shouldInstall = Confirm-Yes (
-                "ExchangeOnlineManagement $current is older than $preferred. Download the latest module before connecting (recommended for Get-ServicePrincipal)?"
+                "Download ExchangeOnlineManagement $targetText before connecting? Current usable version: $current."
             ) $true
         }
         if ($shouldInstall) {
             Initialize-PsGallery
-            [void](Save-ExchangeOnlineManagementToPrivatePath -Latest)
+            [void](Save-ExchangeOnlineManagementToPrivatePath)
             Initialize-ExchangeOnlineModulePath
         }
     }
     Import-NewestExchangeOnlineManagement
+
+    $imported = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
+    if (-not (Test-ExchangeOnlineVersionCompatibleWithHost $imported $psMajor)) {
+        if ($SkipExchangeModuleUpgrade) {
+            throw ("ExchangeOnlineManagement $imported cannot connect on Windows PowerShell $($PSVersionTable.PSVersion). Use 3.6.0 or PowerShell 7. Get-ConnectionContext does not accept -DisableWAM in this session.")
+        }
+        Write-Warn2 "Imported ExchangeOnlineManagement $imported is not safe on this host. Downloading $($script:WindowsPowerShellExoVersion) and relaunching."
+        Initialize-PsGallery
+        [void](Save-ExchangeOnlineManagementToPrivatePath)
+        Restart-ScriptInNewProcess
+    }
 }
 
 function Get-ExchangeRbacConnectCommandNames {
@@ -1359,9 +1428,6 @@ function Connect-ExchangeSession {
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
         $params['Device'] = $true
     }
-    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'DisableWAM') {
-        $params['DisableWAM'] = $true
-    }
     $requestedCommands = @(Get-NonEmptyStrings $CommandName)
     if ((Get-ItemCount $requestedCommands) -gt 0 -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'CommandName')) {
         $params['CommandName'] = $requestedCommands
@@ -1372,8 +1438,14 @@ function Connect-ExchangeSession {
     } catch {
         $msg = [string]$_.Exception.Message
         if (Test-IsExchangeAssemblyMismatchError $msg) {
-            throw ("ExchangeOnlineManagement loaded mixed versions (Get-ConnectionContext does not have -DisableWAM). " +
-                "Close this window and rerun the script so only the newer module loads. $($msg)")
+            Write-Warn2 'Connect-ExchangeOnline passed -DisableWAM to Get-ConnectionContext, which this session does not have. That is ExchangeOnlineManagement 3.7+ on Windows PowerShell 5.1.'
+            if ($SkipExchangeModuleUpgrade) {
+                throw ("Use ExchangeOnlineManagement $($script:WindowsPowerShellExoVersion) or PowerShell 7. $msg")
+            }
+            Disconnect-ExchangeQuietly
+            Initialize-PsGallery
+            [void](Save-ExchangeOnlineManagementToPrivatePath)
+            Restart-ScriptInNewProcess
         }
         if ($params.ContainsKey('CommandName')) {
             Write-Warn2 "Exchange connect with an explicit cmdlet list failed: $msg"
@@ -1385,8 +1457,14 @@ function Connect-ExchangeSession {
             } catch {
                 $msg = [string]$_.Exception.Message
                 if (Test-IsExchangeAssemblyMismatchError $msg) {
-                    throw ("ExchangeOnlineManagement loaded mixed versions (Get-ConnectionContext does not have -DisableWAM). " +
-                        "Close this window and rerun the script so only the newer module loads. $($msg)")
+                    Write-Warn2 'Connect-ExchangeOnline passed -DisableWAM to Get-ConnectionContext, which this session does not have.'
+                    if ($SkipExchangeModuleUpgrade) {
+                        throw ("Use ExchangeOnlineManagement $($script:WindowsPowerShellExoVersion) or PowerShell 7. $msg")
+                    }
+                    Disconnect-ExchangeQuietly
+                    Initialize-PsGallery
+                    [void](Save-ExchangeOnlineManagementToPrivatePath)
+                    Restart-ScriptInNewProcess
                 }
             }
         }
@@ -1455,15 +1533,19 @@ function Repair-ExchangeApplicationRbacSession {
     }
 
     $imported = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
-    $newest = Get-NewestAvailableExchangeOnlineVersion
-    $alreadyNewest = (Test-VersionAtLeast $imported $newest) -and (Test-VersionAtLeast $imported $script:PreferredExchangeOnlineManagementVersion)
-    if ($SkipExchangeModuleUpgrade -or $alreadyNewest) {
+    $psMajor = Get-PowerShellMajorVersion
+    $moduleIsHostSafe = Test-ExchangeOnlineVersionCompatibleWithHost $imported $psMajor
+    if ($SkipExchangeModuleUpgrade -or ($moduleIsHostSafe -and (Test-VersionAtLeast $imported ([version]'3.5.0')))) {
         throw (Get-MissingExchangeRbacMessage -MissingCommand $missing -AdminUPN $AdminUPN)
     }
 
+    $target = Get-ExchangeOnlineVersionToDownload
+    $targetText = if ($null -ne $target) { $target.ToString() } else { 'latest' }
     $shouldInstall = $true
     if (Test-IsInteractiveHost) {
-        $shouldInstall = Confirm-Yes 'Download the latest ExchangeOnlineManagement module and relaunch this script? The current session cannot unload the old module.' $true
+        $shouldInstall = Confirm-Yes (
+            "Download ExchangeOnlineManagement $targetText and relaunch this script? The current session cannot unload the old module."
+        ) $true
     }
     if (-not $shouldInstall) {
         throw (Get-MissingExchangeRbacMessage -MissingCommand $missing -AdminUPN $AdminUPN)
@@ -1471,7 +1553,7 @@ function Repair-ExchangeApplicationRbacSession {
 
     Disconnect-ExchangeQuietly
     Initialize-PsGallery
-    [void](Save-ExchangeOnlineManagementToPrivatePath -Latest)
+    [void](Save-ExchangeOnlineManagementToPrivatePath)
     Restart-ScriptInNewProcess
 }
 
@@ -2167,9 +2249,53 @@ function Invoke-SelfTest {
     Assert-True 'Unrelated Exchange error is not a DLL mismatch' (
         -not (Test-IsExchangeAssemblyMismatchError 'Get-ServicePrincipal is not recognized')
     )
-    Assert-True 'EXO 3.11 meets preferred RBAC module version' (
-        Test-VersionAtLeast ([version]'3.11.1') $script:PreferredExchangeOnlineManagementVersion
+    Assert-True 'PS 5.1 rejects EXO 3.11.1 because of DisableWAM' (
+        -not (Test-ExchangeOnlineVersionCompatibleWithHost ([version]'3.11.1') 5)
     )
+    Assert-True 'PS 5.1 accepts EXO 3.6.0' (
+        Test-ExchangeOnlineVersionCompatibleWithHost ([version]'3.6.0') 5
+    )
+    Assert-True 'PS 5.1 accepts EXO 3.5.1' (
+        Test-ExchangeOnlineVersionCompatibleWithHost ([version]'3.5.1') 5
+    )
+    Assert-True 'PS 7 accepts EXO 3.11.1' (
+        Test-ExchangeOnlineVersionCompatibleWithHost ([version]'3.11.1') 7
+    )
+    $exoCandidates = @(
+        [pscustomobject]@{ Version = [version]'3.11.1' }
+        [pscustomobject]@{ Version = [version]'3.6.0' }
+        [pscustomobject]@{ Version = [version]'3.2.0' }
+    )
+    $picked51 = Select-CompatibleExchangeOnlineModule -Modules $exoCandidates -PsMajor 5
+    Assert-True 'PS 5.1 selects 3.6.0 not 3.11.1' ($null -ne $picked51 -and $picked51.Version.ToString() -eq '3.6.0')
+    $picked7 = Select-CompatibleExchangeOnlineModule -Modules $exoCandidates -PsMajor 7
+    Assert-True 'PS 7 selects newest EXO including 3.11.1' ($null -ne $picked7 -and $picked7.Version.ToString() -eq '3.11.1')
+    $sample311 = @'
+$ConnectionContext = Get-ConnectionContext -ExchangeEnvironmentName $ExchangeEnvironmentName `
+    -AccessToken $AccessToken -DisableWAM:$DisableWAM -LogDirectoryPath $LogDirectoryPath.Value
+'@
+    $sample36 = @'
+$ConnectionContext = Get-ConnectionContext -ExchangeEnvironmentName $ExchangeEnvironmentName `
+    -AccessToken $AccessToken
+'@
+    Assert-True '3.11-style psm1 passes DisableWAM to Get-ConnectionContext' (
+        Test-Psm1PassesDisableWamToConnectionContext -Text $sample311
+    )
+    Assert-True '3.6-style psm1 does not pass DisableWAM' (
+        -not (Test-Psm1PassesDisableWamToConnectionContext -Text $sample36)
+    )
+
+    $exo311Psm1 = '/tmp/exo-inspect/ExchangeOnlineManagement/3.11.1/netFramework/ExchangeOnlineManagement.psm1'
+    $exo36Psm1  = '/tmp/exo-inspect/ExchangeOnlineManagement/3.6.0/netFramework/ExchangeOnlineManagement.psm1'
+    if ((Test-Path -LiteralPath $exo311Psm1) -and (Test-Path -LiteralPath $exo36Psm1)) {
+        Assert-True 'Published 3.11.1 netFramework psm1 passes DisableWAM' (
+            Test-Psm1PassesDisableWamToConnectionContext -Path $exo311Psm1
+        )
+        Assert-True 'Published 3.6.0 netFramework psm1 does not pass DisableWAM' (
+            -not (Test-Psm1PassesDisableWamToConnectionContext -Path $exo36Psm1)
+        )
+    }
+
     Assert-True 'Private Exchange module root is non-empty' (
         -not [string]::IsNullOrWhiteSpace((Get-ExchangeOnlinePrivateRoot))
     )
