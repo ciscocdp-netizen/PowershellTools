@@ -5,11 +5,11 @@
     Exchange Online RBAC for Applications, scoped to a single mailbox.
 
 .DESCRIPTION
-    Fully interactive. Run with no parameters: the script prompts for every
-    missing value (tenant, app, mailboxes, admin UPN, report folder, device-code
-    sign-in, and whether to stop requesting Mail.ReadWrite). It always previews
-    first. After a successful preview you can apply in the same session — you
-    do not have to reconnect.
+    Fully interactive. Run with no parameters: the script prompts for the app,
+    mailboxes, admin UPN, report folder, device-code sign-in, and whether to
+    stop requesting Mail.ReadWrite. The Entra tenant is read from your Graph
+    sign-in; you do not enter it. It always previews first. After a successful
+    preview you can apply in the same session — you do not have to reconnect.
 
     PREVIEW (default): connects, validates every input, records the app's current
     grants, and prints what would change. Nothing is modified.
@@ -66,8 +66,8 @@
     Graph grant. If omitted, the script previews and then asks.
 
 .PARAMETER TenantId
-    Entra tenant ID (GUID). Optional. Press Enter at the prompt to detect it
-    from your Graph sign-in.
+    Optional pin. If omitted, the tenant is taken from Get-MgContext after you
+    sign in. If supplied, Graph must connect to this tenant.
 
 .PARAMETER AppId
     Application (client) ID of the app to migrate (GUID). Prompted if omitted.
@@ -510,25 +510,6 @@ function Read-RequiredValue {
             continue
         }
         return $entered
-    }
-}
-
-function Read-OptionalTenantId {
-    param([string]$Value)
-    if (-not [string]::IsNullOrWhiteSpace($Value)) {
-        return (ConvertTo-GuidString $Value 'Tenant ID')
-    }
-    while ($true) {
-        try {
-            $entered = Read-HostSafe 'Entra tenant ID [detect after you sign in]'
-        } catch {
-            return ''
-        }
-        if ([string]::IsNullOrWhiteSpace($entered)) { return '' }
-        if (Test-IsGuidString $entered) {
-            return (ConvertTo-GuidString $entered 'Tenant ID')
-        }
-        Write-Warn2 'Enter a tenant GUID, or press Enter to detect it after you sign in.'
     }
 }
 
@@ -1696,7 +1677,11 @@ try {
     $deviceBound  = $PSBoundParameters.ContainsKey('DeviceCode')
     $outputBound  = $PSBoundParameters.ContainsKey('OutputDirectory')
 
-    $TenantId = Read-OptionalTenantId $TenantId
+    if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
+        $TenantId = ConvertTo-GuidString $TenantId 'Tenant ID'
+    } else {
+        $TenantId = ''
+    }
 
     $AppId = ConvertTo-GuidString (
         Read-RequiredValue $AppId 'Application (client) ID' -Validate { param($v) Test-IsGuidString $v } `
