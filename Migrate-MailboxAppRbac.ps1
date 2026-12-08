@@ -64,9 +64,10 @@
       - JSON reports flatten Graph objects so ConvertTo-Json cannot throw on
         AdditionalProperties.
       - After Exchange connects, Get-ServicePrincipal / New-ServicePrincipal
-        are required. If they are missing (old ExchangeOnlineManagement or an
-        RPS session), the script installs 3.2+ into a private folder and
-        reconnects with REST instead of throwing CommandNotFound.
+        are required. If they are missing, the script downloads a current
+        ExchangeOnlineManagement into a private folder and relaunches PowerShell.
+        Importing 3.11 over 3.2 in the same process fails with DisableWAM
+        because the old Get-ConnectionContext DLL cannot be unloaded.
 
 .PARAMETER Apply
     After preview and a YES confirmation, make the RBAC changes and revoke the
@@ -101,6 +102,10 @@
 .PARAMETER SkipStaRestart
     Do not relaunch Windows PowerShell in STA. Used internally after a relaunch.
 
+.PARAMETER SkipExchangeModuleUpgrade
+    Do not download a newer ExchangeOnlineManagement or relaunch after an
+    upgrade. Used internally after a relaunch so a 3.2 DLL is not mixed with 3.11.
+
 .PARAMETER SelfTest
     Run helper regression tests and exit. Does not connect to Graph or Exchange.
 
@@ -132,6 +137,7 @@ param(
     [switch]$RemoveRequestedPermission,
     [switch]$DeviceCode,
     [switch]$SkipStaRestart,
+    [switch]$SkipExchangeModuleUpgrade,
     [switch]$SelfTest
 )
 
@@ -148,6 +154,7 @@ $script:RequiredModules    = @(
     'Microsoft.Graph.Applications'
 )
 $script:MinExchangeOnlineManagementVersion = [version]'3.2.0'
+$script:PreferredExchangeOnlineManagementVersion = [version]'3.5.0'
 # Other permissions that would still give the app tenant-wide mailbox access.
 $script:TenantWideMailPermissions = @(
     'Mail.Read', 'Mail.ReadBasic', 'Mail.ReadBasic.All', 'Mail.ReadWrite', 'Mail.Send',
@@ -637,7 +644,7 @@ function Restart-InStaIfNeeded {
         '-SkipStaRestart'
     )
     foreach ($key in @($PSBoundParameters.Keys)) {
-        if ($key -eq 'SkipStaRestart') { continue }
+        if ($key -eq 'SkipStaRestart' -or $key -eq 'SkipExchangeModuleUpgrade') { continue }
         $val = $PSBoundParameters[$key]
         if ($val -is [switch]) {
             if ($val.IsPresent) { $argList += "-$key" }
@@ -889,6 +896,7 @@ function Restart-InCompatiblePowerShell {
             '-ExecutionPolicy', 'Bypass'
             '-File', $PSCommandPath
             '-SkipStaRestart'
+            '-SkipExchangeModuleUpgrade'
             '-AppId', $AppId
             '-Mailbox', $Mailbox
             '-DeniedMailbox', $DeniedMailbox
@@ -947,7 +955,7 @@ function Import-RequiredModules {
         }
 
         if ($name -eq 'ExchangeOnlineManagement') {
-            Import-NewestExchangeOnlineManagement
+            Import-ExchangeOnlineManagementForRbac
             continue
         }
 
@@ -1164,7 +1172,69 @@ function Get-ExchangeOnlinePrivateRoot {
     return (Join-Path $base 'MailboxAppRbac\EXO')
 }
 
+function Initialize-ExchangeOnlineModulePath {
+    $root = Get-ExchangeOnlinePrivateRoot
+    if (-not [string]::IsNullOrWhiteSpace($root) -and (Test-Path -LiteralPath $root)) {
+        Add-ModulePathFirst $root
+    }
+}
+
+function Get-NewestAvailableExchangeOnlineVersion {
+    $available = @(Get-Module -ListAvailable -Name ExchangeOnlineManagement | Sort-Object Version -Descending)
+    if ((Get-ItemCount $available) -eq 0 -or $null -eq $available[0]) { return $null }
+    return $available[0].Version
+}
+
+function Test-IsExchangeAssemblyMismatchError {
+    param([string]$Message)
+    return ([string]$Message -match '(?i)DisableWAM')
+}
+
+function Restart-ScriptInNewProcess {
+    param([bool]$ApplyNow = $false)
+
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        throw 'Cannot relaunch this script because $PSCommandPath is empty. Close this window and run the script again so the new ExchangeOnlineManagement module loads by itself.'
+    }
+
+    $exe = Join-Path -Path $PSHOME -ChildPath 'powershell.exe'
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $pwshCmd = Get-Command -Name pwsh -ErrorAction SilentlyContinue
+        if ($pwshCmd) { $exe = $pwshCmd.Source }
+    }
+
+    $argList = @()
+    if (Test-IsWindowsOs -and $PSVersionTable.PSEdition -ne 'Core') {
+        $argList += '-STA'
+    }
+    $argList += @(
+        '-NoProfile'
+        '-ExecutionPolicy', 'Bypass'
+        '-File', $PSCommandPath
+        '-SkipStaRestart'
+        '-SkipExchangeModuleUpgrade'
+        '-AppId', $AppId
+        '-Mailbox', $Mailbox
+        '-DeniedMailbox', $DeniedMailbox
+        '-AdminUPN', $AdminUPN
+        '-OutputDirectory', $OutputDirectory
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
+        $argList += '-TenantId'
+        $argList += $TenantId
+    }
+    if ($RemoveRequestedPermission) { $argList += '-RemoveRequestedPermission' }
+    if ($DeviceCode) { $argList += '-DeviceCode' }
+    if ($ApplyNow -or [bool]$Apply) { $argList += '-Apply' }
+
+    Write-Info 'Relaunching in a new PowerShell process so the new Exchange module can load. The old module DLL cannot be unloaded from this session.'
+    $proc = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $argList) -Wait -PassThru -NoNewWindow
+    if ($null -ne $proc) { exit $proc.ExitCode }
+    exit 1
+}
+
 function Import-NewestExchangeOnlineManagement {
+    Initialize-ExchangeOnlineModulePath
     $available = @(Get-Module -ListAvailable -Name ExchangeOnlineManagement | Sort-Object Version -Descending)
     if ((Get-ItemCount $available) -eq 0) {
         throw "Missing module ExchangeOnlineManagement. Run 'Install-Module ExchangeOnlineManagement -Scope CurrentUser', then rerun."
@@ -1238,6 +1308,27 @@ function Install-ExchangeOnlineManagementCurrent {
     Import-NewestExchangeOnlineManagement
 }
 
+function Import-ExchangeOnlineManagementForRbac {
+    Initialize-ExchangeOnlineModulePath
+    $newest = Get-NewestAvailableExchangeOnlineVersion
+    $preferred = $script:PreferredExchangeOnlineManagementVersion
+    if (-not $SkipExchangeModuleUpgrade -and -not (Test-VersionAtLeast $newest $preferred)) {
+        $current = if ($null -ne $newest) { $newest.ToString() } else { 'not installed' }
+        $shouldInstall = $true
+        if (Test-IsInteractiveHost) {
+            $shouldInstall = Confirm-Yes (
+                "ExchangeOnlineManagement $current is older than $preferred. Download the latest module before connecting (recommended for Get-ServicePrincipal)?"
+            ) $true
+        }
+        if ($shouldInstall) {
+            Initialize-PsGallery
+            [void](Save-ExchangeOnlineManagementToPrivatePath -Latest)
+            Initialize-ExchangeOnlineModulePath
+        }
+    }
+    Import-NewestExchangeOnlineManagement
+}
+
 function Get-ExchangeRbacConnectCommandNames {
     return @(
         'Get-OrganizationConfig'
@@ -1268,6 +1359,9 @@ function Connect-ExchangeSession {
     if ($UseDeviceCode -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'Device')) {
         $params['Device'] = $true
     }
+    if (Test-CommandHasParameter 'Connect-ExchangeOnline' 'DisableWAM') {
+        $params['DisableWAM'] = $true
+    }
     $requestedCommands = @(Get-NonEmptyStrings $CommandName)
     if ((Get-ItemCount $requestedCommands) -gt 0 -and (Test-CommandHasParameter 'Connect-ExchangeOnline' 'CommandName')) {
         $params['CommandName'] = $requestedCommands
@@ -1277,6 +1371,10 @@ function Connect-ExchangeSession {
         Connect-ExchangeOnline @params
     } catch {
         $msg = [string]$_.Exception.Message
+        if (Test-IsExchangeAssemblyMismatchError $msg) {
+            throw ("ExchangeOnlineManagement loaded mixed versions (Get-ConnectionContext does not have -DisableWAM). " +
+                "Close this window and rerun the script so only the newer module loads. $($msg)")
+        }
         if ($params.ContainsKey('CommandName')) {
             Write-Warn2 "Exchange connect with an explicit cmdlet list failed: $msg"
             Write-Info 'Retrying Exchange connect with the default cmdlet set...'
@@ -1286,6 +1384,10 @@ function Connect-ExchangeSession {
                 return
             } catch {
                 $msg = [string]$_.Exception.Message
+                if (Test-IsExchangeAssemblyMismatchError $msg) {
+                    throw ("ExchangeOnlineManagement loaded mixed versions (Get-ConnectionContext does not have -DisableWAM). " +
+                        "Close this window and rerun the script so only the newer module loads. $($msg)")
+                }
             }
         }
         $looksLikeBroker = $msg -match 'window handle|WAM|broker|interactive browser|user canceled|user cancelled'
@@ -1352,22 +1454,25 @@ function Repair-ExchangeApplicationRbacSession {
         return
     }
 
-    $shouldInstall = $true
-    if (Test-IsInteractiveHost) {
-        $shouldInstall = Confirm-Yes 'Download the latest ExchangeOnlineManagement module and sign in to Exchange again?' $true
-    }
-    if ($shouldInstall) {
-        Disconnect-ExchangeQuietly
-        Install-ExchangeOnlineManagementCurrent -Latest
-        Connect-ExchangeRbacSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode
-        $missing = @(Wait-ExchangeApplicationRbacCmdlets -Seconds 5)
-        if ((Get-ItemCount $missing) -eq 0) {
-            Write-Ok 'Exchange RBAC for Applications cmdlets are available after updating ExchangeOnlineManagement.'
-            return
-        }
+    $imported = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
+    $newest = Get-NewestAvailableExchangeOnlineVersion
+    $alreadyNewest = (Test-VersionAtLeast $imported $newest) -and (Test-VersionAtLeast $imported $script:PreferredExchangeOnlineManagementVersion)
+    if ($SkipExchangeModuleUpgrade -or $alreadyNewest) {
+        throw (Get-MissingExchangeRbacMessage -MissingCommand $missing -AdminUPN $AdminUPN)
     }
 
-    throw (Get-MissingExchangeRbacMessage -MissingCommand $missing -AdminUPN $AdminUPN)
+    $shouldInstall = $true
+    if (Test-IsInteractiveHost) {
+        $shouldInstall = Confirm-Yes 'Download the latest ExchangeOnlineManagement module and relaunch this script? The current session cannot unload the old module.' $true
+    }
+    if (-not $shouldInstall) {
+        throw (Get-MissingExchangeRbacMessage -MissingCommand $missing -AdminUPN $AdminUPN)
+    }
+
+    Disconnect-ExchangeQuietly
+    Initialize-PsGallery
+    [void](Save-ExchangeOnlineManagementToPrivatePath -Latest)
+    Restart-ScriptInNewProcess
 }
 
 function Get-SingleServicePrincipal {
@@ -2055,6 +2160,18 @@ function Invoke-SelfTest {
     )
     Assert-True 'Blank URI has no connection method' (
         [string]::IsNullOrWhiteSpace((Get-ExchangeConnectionMethodFromUri ''))
+    )
+    Assert-True 'DisableWAM mismatch is detected' (
+        Test-IsExchangeAssemblyMismatchError "Get-ConnectionContext : A parameter cannot be found that matches parameter name 'DisableWAM'."
+    )
+    Assert-True 'Unrelated Exchange error is not a DLL mismatch' (
+        -not (Test-IsExchangeAssemblyMismatchError 'Get-ServicePrincipal is not recognized')
+    )
+    Assert-True 'EXO 3.11 meets preferred RBAC module version' (
+        Test-VersionAtLeast ([version]'3.11.1') $script:PreferredExchangeOnlineManagementVersion
+    )
+    Assert-True 'Private Exchange module root is non-empty' (
+        -not [string]::IsNullOrWhiteSpace((Get-ExchangeOnlinePrivateRoot))
     )
     Assert-True 'Null command list counts as empty under StrictMode' ((Get-ItemCount $null) -eq 0)
     Assert-True 'Empty array counts as empty' ((Get-ItemCount @()) -eq 0)
