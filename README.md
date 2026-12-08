@@ -18,9 +18,9 @@ See **[Get-ServerInventoryReport.md](Get-ServerInventoryReport.md)** for require
 **[Test-CVE-2026-118148DomainControllers.ps1](Test-CVE-2026-118148DomainControllers.ps1)** checks each domain controller against the November 2026 AD DS elevation-of-privilege baselines (CVE-2026-118148).
 
 - Interactive by default: pick one or more forest domains, then optionally pick which DCs to check
-- Kerberos WinRM (Negotiate fallback), optional alternate credentials
+- Tries WinRM Kerberos, then WMI/DCOM (no TrustedHosts). If this PC is not joined to the target domain, enter that domain's admin credentials when prompted
 - Writes a timestamped CSV and returns one object per DC (`Patched`, `BelowBaseline`, `PendingRestart`, …)
-- Use `-NonInteractive` for scheduled runs; omit `-DomainName` to scan the whole forest
+- Use `-NonInteractive` for scheduled runs; omit `-DomainName` to scan the whole forest. Pass `-Credential` when the logon account cannot reach the DCs
 
 ```powershell
 .\Test-CVE-2026-118148DomainControllers.ps1
@@ -28,4 +28,4 @@ See **[Get-ServerInventoryReport.md](Get-ServerInventoryReport.md)** for require
 .\Test-CVE-2026-118148DomainControllers.ps1 -NonInteractive -CsvPath C:\Reports\DC-Patch-Audit.csv
 ```
 
-Requires RSAT ActiveDirectory and WinRM to each DC. See [MSRC CVE-2026-118148](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-118148).
+Requires RSAT ActiveDirectory. WinRM is preferred; WMI/DCOM (RPC) is used when Kerberos/WinRM cannot reach the DC. See [MSRC CVE-2026-118148](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-118148).
