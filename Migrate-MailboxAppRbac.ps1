@@ -35,6 +35,9 @@
     Fixes versus the original script:
       - Prompts for Apply, RemoveRequestedPermission, output folder, and device
         code instead of only the string parameters.
+      - Does not treat ConPTY / powershell.exe -File as non-interactive.
+        [Console]::IsInputRedirected is true in Windows Terminal and VS Code
+        even when you can type; the script still calls Read-Host.
       - Re-prompts on blank or invalid input instead of throwing.
       - After preview, offers to apply without starting a second run (and
         reconnects Graph with write scopes if needed).
@@ -167,24 +170,28 @@ function Test-IsWindowsOs {
 }
 
 function Test-IsInteractiveHost {
+    # ConPTY (Windows Terminal, VS Code, Windows 11 console) and
+    # powershell.exe -File often report [Console]::IsInputRedirected = $true
+    # even though Read-Host works. Do not treat that as non-interactive.
     try {
         if ($Host.Name -eq 'ServerRemoteHost') { return $false }
-        if (-not [Environment]::UserInteractive) { return $false }
-    } catch {
-        return $false
-    }
-
-    try {
-        foreach ($arg in @([Environment]::GetCommandLineArgs())) {
-            if ([string]$arg -match '^(?i)-noni(nteractive)?$') { return $false }
-        }
-    } catch { }
-
-    try {
-        if ([Console]::IsInputRedirected) { return $false }
     } catch { }
 
     return $true
+}
+
+function Read-GuiInput {
+    param([string]$Prompt)
+    if (-not (Test-IsWindowsOs)) { return $null }
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        return [Microsoft.VisualBasic.Interaction]::InputBox(
+            $Prompt,
+            'Mailbox App RBAC migration'
+        )
+    } catch {
+        return $null
+    }
 }
 
 function Read-HostSafe {
@@ -192,7 +199,9 @@ function Read-HostSafe {
     try {
         return Read-Host $Prompt
     } catch {
-        throw "This step needs an interactive console. Pass the missing values as parameters, or run without -NonInteractive."
+        $gui = Read-GuiInput -Prompt $Prompt
+        if ($null -ne $gui) { return $gui }
+        throw "Could not prompt for '$Prompt'. Pass the value as a parameter, or run from a Windows PowerShell console (not -NonInteractive)."
     }
 }
 
@@ -358,9 +367,12 @@ function Confirm-Yes {
         [string]$Prompt,
         [bool]$DefaultYes = $true
     )
-    if (-not (Test-IsInteractiveHost)) { return $DefaultYes }
     $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
-    $a = Read-HostSafe "$Prompt [$hint]"
+    try {
+        $a = Read-HostSafe "$Prompt [$hint]"
+    } catch {
+        return $DefaultYes
+    }
     if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
     return [bool]($a -match '^(?i:y(es)?)$')
 }
@@ -368,10 +380,11 @@ function Confirm-Yes {
 function Confirm-OperatorYes {
     param([string]$Message)
 
-    if (-not (Test-IsInteractiveHost)) {
-        throw 'APPLY requires an interactive YES confirmation. Re-run in a console and type YES.'
+    try {
+        $answer = Read-HostSafe "$Message Type YES to continue"
+    } catch {
+        throw 'APPLY requires typing YES in a console that can prompt. Re-run from Windows PowerShell (not -NonInteractive).'
     }
-    $answer = Read-HostSafe "$Message Type YES to continue"
     return ([string]$answer -ceq 'YES')
 }
 
@@ -390,29 +403,31 @@ function Read-RequiredValue {
         if ($null -eq $Validate -or (& $Validate $candidate)) {
             return $candidate
         }
-        if (-not (Test-IsInteractiveHost)) {
-            throw "$InvalidMessage ($Prompt)"
-        }
         Write-Warn2 $InvalidMessage
     }
 
-    if (-not (Test-IsInteractiveHost)) {
-        if (-not [string]::IsNullOrWhiteSpace($Default)) {
-            $fallback = $Default.Trim().Trim('"')
-            if ($null -eq $Validate -or (& $Validate $fallback)) { return $fallback }
-        }
-        throw "$Prompt is required. Pass it as a parameter or run in an interactive Windows PowerShell session."
-    }
-
+    $emptyStreak = 0
     while ($true) {
         $hint = ''
         if (-not [string]::IsNullOrWhiteSpace($Default)) { $hint = " [$Default]" }
-        $entered = Read-HostSafe "$Prompt$hint"
+        try {
+            $entered = Read-HostSafe "$Prompt$hint"
+        } catch {
+            if (-not [string]::IsNullOrWhiteSpace($Default)) {
+                $fallback = $Default.Trim().Trim('"')
+                if ($null -eq $Validate -or (& $Validate $fallback)) { return $fallback }
+            }
+            throw "$Prompt is required. Pass it as a parameter, or run from a Windows PowerShell console that can prompt."
+        }
         if ([string]::IsNullOrWhiteSpace($entered) -and -not [string]::IsNullOrWhiteSpace($Default)) {
             $entered = $Default
         }
         if ([string]::IsNullOrWhiteSpace($entered)) {
+            $emptyStreak++
             Write-Warn2 "$Prompt is required."
+            if ($emptyStreak -ge 3) {
+                throw "$Prompt is required. Pass it as a parameter, or run from a Windows PowerShell console that can prompt."
+            }
             continue
         }
         $entered = $entered.Trim().Trim('"')
@@ -1262,6 +1277,7 @@ function Invoke-SelfTest {
     Assert-True 'Graph scope misses unrelated permission' (
         -not (Test-HasGraphScope -Current @('User.Read.All') -Needed 'Application.Read.All')
     )
+    Assert-True 'Interactive host is allowed for ConsoleHost-style sessions' (Test-IsInteractiveHost -eq $true)
 
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
