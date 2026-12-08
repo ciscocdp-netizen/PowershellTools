@@ -1642,6 +1642,12 @@ function Invoke-SelfTest {
         [string]::IsNullOrWhiteSpace((Get-GuidPropertyFromObject $blankOrg @('ExternalDirectoryOrganizationId')))
     )
 
+    $applyPromptTenant = 'e18c199f-7bc4-489e-b810-eddee385899b'
+    $applyPrompt = "Apply these changes to tenant {0}?" -f $applyPromptTenant
+    Assert-True 'Apply YES prompt interpolates tenant without treating ? as part of the variable' (
+        $applyPrompt -eq 'Apply these changes to tenant e18c199f-7bc4-489e-b810-eddee385899b?'
+    )
+
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
     return [int]$script:SelfFailed
@@ -1849,7 +1855,7 @@ try {
         $wantApply = $true
     }
 
-    if (-not (Confirm-OperatorYes "Apply these changes to tenant $TenantId?")) {
+    if (-not (Confirm-OperatorYes ("Apply these changes to tenant {0}?" -f $TenantId))) {
         Write-Warn2 'Cancelled by operator. No further changes were made.'
         return
     }
