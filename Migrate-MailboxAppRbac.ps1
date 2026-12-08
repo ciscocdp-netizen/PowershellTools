@@ -1111,21 +1111,41 @@ function Get-ExchangeConnectionMethodFromUri {
     return ''
 }
 
+function Test-IsExchangeRbacServicePrincipalCmdletName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return @(
+        'Get-ServicePrincipal'
+        'New-ServicePrincipal'
+        'Remove-ServicePrincipal'
+        'Set-ServicePrincipal'
+        'Test-ServicePrincipalAuthorization'
+    ) -contains $Name
+}
+
 function Get-LoadedServicePrincipalCommandNames {
     $names = @()
-    foreach ($cmd in @(Get-Command -Name '*ServicePrincipal*' -ErrorAction SilentlyContinue)) {
-        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace([string]$cmd.Name)) {
-            $names += [string]$cmd.Name
+    foreach ($needed in @(Get-ExchangeApplicationRbacCommandNames)) {
+        if ($null -ne (Get-Command $needed -ErrorAction SilentlyContinue)) {
+            $names += $needed
         }
     }
-    foreach ($mod in @(Get-Module | Where-Object { $_.Name -match '(?i)tmpEXO|ExchangeOnline' })) {
-        foreach ($cmd in @(Get-Command -Module $mod.Name -Name '*ServicePrincipal*' -ErrorAction SilentlyContinue)) {
-            if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace([string]$cmd.Name)) {
+    foreach ($mod in @(Get-Module | Where-Object { $_.Name -like 'tmpEXO*' })) {
+        foreach ($cmd in @(Get-Command -Module $mod.Name -ErrorAction SilentlyContinue)) {
+            if ($null -ne $cmd -and (Test-IsExchangeRbacServicePrincipalCmdletName $cmd.Name)) {
                 $names += [string]$cmd.Name
             }
         }
     }
     return @($names | Select-Object -Unique)
+}
+
+function Get-TmpExoCmdletCount {
+    $count = 0
+    foreach ($mod in @(Get-Module | Where-Object { $_.Name -like 'tmpEXO*' })) {
+        $count += (Get-ItemCount @(Get-Command -Module $mod.Name -ErrorAction SilentlyContinue))
+    }
+    return [int]$count
 }
 
 function Get-ExchangeConnectionSnapshot {
@@ -1185,25 +1205,18 @@ function Get-MissingExchangeRbacMessage {
     )
     $ver = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
     $verText = if ($null -ne $ver) { $ver.ToString() } else { 'unknown' }
-    $snap = Get-ExchangeConnectionSnapshot
-    $missing = @($MissingCommand) -join ', '
-    $spCmds = [string]$snap.ServicePrincipalCommands
-    if ([string]::IsNullOrWhiteSpace($spCmds)) { $spCmds = '(none)' }
-    $mods = [string]$snap.Modules
-    if ([string]::IsNullOrWhiteSpace($mods)) { $mods = '(none)' }
+    $tmpCount = Get-TmpExoCmdletCount
     $member = $AdminUPN
     if ([string]::IsNullOrWhiteSpace($member)) { $member = '<admin-upn>' }
+    $missing = @($MissingCommand) -join ', '
     return @"
-Exchange RBAC for Applications cmdlets are not in this session ($missing).
-Imported ExchangeOnlineManagement: $verText. Connection: $($snap.Method).
-Loaded Exchange modules: $mods
-ServicePrincipal commands visible: $spCmds
+Exchange connected (ExchangeOnlineManagement $verText, $tmpCount REST cmdlets loaded) but did not send $missing.
 
-Get-Mailbox can work while Get-ServicePrincipal does not. Exchange only sends those cmdlets if this account is in Organization Management (or has the Role Management role).
+That is an Exchange admin-role gap, not a module problem. Microsoft 365 Exchange Administrator is not enough. The account must be in the Exchange role group Organization Management (or have the Role Management role).
 
-In Exchange admin center: Roles > admin roles > Organization Management > add this user, wait a few minutes, then rerun.
+In Exchange admin center: Roles > admin roles > Organization Management > add $member, wait a few minutes, then rerun.
 
-Or from an account that already has Organization Management:
+Or from an account already in that role group:
 
   Add-RoleGroupMember -Identity 'Organization Management' -Member $member
 "@
@@ -2234,6 +2247,13 @@ function Invoke-SelfTest {
     $missingMsg = Get-MissingExchangeRbacMessage -MissingCommand @('Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Get-ServicePrincipal' ($missingMsg -match 'Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Organization Management' ($missingMsg -match 'Organization Management')
+    Assert-True 'Missing RBAC message does not dump Graph cmdlets' ($missingMsg -notmatch 'Get-MgServicePrincipal')
+    Assert-True 'Get-MgServicePrincipal is not an Exchange RBAC cmdlet' (
+        -not (Test-IsExchangeRbacServicePrincipalCmdletName 'Get-MgServicePrincipal')
+    )
+    Assert-True 'Get-ServicePrincipal is an Exchange RBAC cmdlet' (
+        Test-IsExchangeRbacServicePrincipalCmdletName 'Get-ServicePrincipal'
+    )
     Assert-True 'RPS URI is classified as RPS' (
         (Get-ExchangeConnectionMethodFromUri 'https://outlook.office365.com/powershell-liveid/') -eq 'RPS'
     )
