@@ -40,7 +40,8 @@
         even when you can type; the script still calls Read-Host.
       - Windows PowerShell 5.1 with Microsoft.Graph 2.x no longer dies.
         The script imports Graph 1.x if it is installed, otherwise relaunches
-        in pwsh with the values already entered, or offers to install Graph 1.x.
+        in pwsh with the values already entered, or downloads Graph 1.x into a
+        private folder (so catalog-signed Graph 2.x is not replaced).
       - Re-prompts on blank or invalid input instead of throwing.
       - After preview, offers to apply without starting a second run (and
         reconnects Graph with write scopes if needed).
@@ -663,8 +664,27 @@ function ConvertTo-ProcessArgumentString {
     return ($parts -join ' ')
 }
 
-function Install-GraphV1Modules {
-    Write-Info 'Installing Microsoft.Graph 1.x (Windows PowerShell 5.1 compatible) for CurrentUser...'
+function Get-GraphV1ModuleRoot {
+    $base = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $env:TEMP }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = (Get-Location).Path }
+    return (Join-Path $base 'MailboxAppRbac\GraphV1')
+}
+
+function Add-ModulePathFirst {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $sep = [IO.Path]::PathSeparator
+    $parts = @()
+    $parts += $Path
+    foreach ($p in @($env:PSModulePath -split [regex]::Escape($sep))) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        if (-not (Test-TextEquals $p $Path)) { $parts += $p }
+    }
+    $env:PSModulePath = ($parts -join $sep)
+}
+
+function Initialize-PsGallery {
     Enable-Tls12
     try {
         $nuget = Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue
@@ -682,12 +702,60 @@ function Install-GraphV1Modules {
     } catch {
         Write-Warn2 "PSGallery trust: $($_.Exception.Message)"
     }
+}
 
+function Save-GraphV1ModulesToPrivatePath {
+    $root = Get-GraphV1ModuleRoot
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
     foreach ($name in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Applications')) {
-        Write-Info "Installing $name (maximum 1.x)..."
-        Install-Module -Name $name -MaximumVersion 1.99.99 -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+        Write-Info "Downloading $name 1.x into $root (does not replace Graph 2.x)..."
+        Save-Module -Name $name -Path $root -MaximumVersion 1.99.99 -Force -ErrorAction Stop
     }
-    return $true
+    Add-ModulePathFirst $root
+    return $root
+}
+
+function Install-GraphV1FromGallery {
+    foreach ($name in @('Microsoft.Graph.Authentication', 'Microsoft.Graph.Applications')) {
+        Write-Info "Installing $name 1.x side-by-side with Graph 2.x..."
+        $params = @{
+            Name           = $name
+            MaximumVersion = '1.99.99'
+            Scope          = 'CurrentUser'
+            Force          = $true
+            AllowClobber   = $true
+            ErrorAction    = 'Stop'
+        }
+        if (Test-CommandHasParameter 'Install-Module' 'SkipPublisherCheck') {
+            $params['SkipPublisherCheck'] = $true
+        }
+        Install-Module @params
+    }
+}
+
+function Install-GraphV1Modules {
+    Write-Info 'Installing Microsoft.Graph 1.x (Windows PowerShell 5.1 compatible)...'
+    Initialize-PsGallery
+
+    # Prefer a private folder so catalog-signed Graph 2.x (2.36.1+) is not replaced.
+    try {
+        $root = Save-GraphV1ModulesToPrivatePath
+        Write-Ok "Graph 1.x is available from $root"
+        return $true
+    } catch {
+        Write-Warn2 "Save-Module into a private folder failed: $($_.Exception.Message)"
+    }
+
+    try {
+        Install-GraphV1FromGallery
+        Write-Ok 'Graph 1.x installed for CurrentUser (publisher check skipped when the parameter exists).'
+        return $true
+    } catch {
+        throw ("Could not install Microsoft.Graph 1.x next to 2.x. $($_.Exception.Message) " +
+            "If the error mentions catalog signing, this script should have used -SkipPublisherCheck " +
+            "or a private module folder. Install PowerShell 7 (pwsh) and rerun, or run: " +
+            "Install-Module Microsoft.Graph.Authentication -MaximumVersion 1.99.99 -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck")
+    }
 }
 
 function Restart-InCompatiblePowerShell {
@@ -1467,6 +1535,22 @@ function Invoke-SelfTest {
         (ConvertTo-ProcessArgumentString @('-File', 'C:\Program Files\Migrate-MailboxAppRbac.ps1')) -eq
         '-File "C:\Program Files\Migrate-MailboxAppRbac.ps1"'
     )
+
+    $oldPath = $env:PSModulePath
+    $sep = [IO.Path]::PathSeparator
+    $probe = Join-Path ([IO.Path]::GetTempPath().TrimEnd('\', '/')) 'MailboxAppRbacGraphV1Test'
+    try {
+        Add-ModulePathFirst $probe
+        $prefix = $probe + $sep
+        Assert-True 'Private Graph path is prepended to PSModulePath' (
+            $env:PSModulePath.StartsWith($prefix) -or $env:PSModulePath.StartsWith($probe)
+        )
+        Add-ModulePathFirst $probe
+        $starts = @($env:PSModulePath -split [regex]::Escape($sep) | Where-Object { $_ -eq $probe })
+        Assert-True 'Private Graph path is not prepended twice' ($starts.Count -eq 1)
+    } finally {
+        $env:PSModulePath = $oldPath
+    }
 
     Write-Host ''
     Write-Host "Self-test: $($script:SelfPassed) passed, $($script:SelfFailed) failed."
