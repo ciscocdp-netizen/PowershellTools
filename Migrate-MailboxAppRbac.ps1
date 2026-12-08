@@ -1212,11 +1212,11 @@ function Get-MissingExchangeRbacMessage {
     return @"
 Exchange connected (ExchangeOnlineManagement $verText, $tmpCount REST cmdlets loaded) but did not send $missing.
 
-That is an Exchange admin-role gap, not a module problem. Microsoft 365 Exchange Administrator is not enough. The account must be in the Exchange role group Organization Management (or have the Role Management role).
+Entra Global Administrator does not grant those Exchange cmdlets. Microsoft 365 Exchange Administrator does not either. Exchange only sends Get-ServicePrincipal if this mailbox is in the Exchange role group Organization Management (or has the Role Management role).
 
-In Exchange admin center: Roles > admin roles > Organization Management > add $member, wait a few minutes, then rerun.
+In Exchange admin center: Roles > admin roles > Organization Management > add $member, wait a few minutes, sign in to Exchange again.
 
-Or from an account already in that role group:
+Or run:
 
   Add-RoleGroupMember -Identity 'Organization Management' -Member $member
 "@
@@ -1508,8 +1508,25 @@ function Connect-ExchangeRbacSession {
         [string]$AdminUPN,
         [bool]$UseDeviceCode
     )
-    Connect-ExchangeSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode `
-        -CommandName (Get-ExchangeRbacConnectCommandNames)
+    # Do not pass -CommandName. Get-ServicePrincipal is REST-only; an explicit
+    # CommandName list can load Get-Mailbox and omit the RBAC-for-apps cmdlets.
+    Connect-ExchangeSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode
+}
+
+function Test-IsOrganizationManagementMember {
+    param([string]$AdminUPN)
+    $members = @(Get-RoleGroupMember -Identity 'Organization Management' -ErrorAction Stop)
+    $upnLeft = ''
+    if ($AdminUPN -match '@') { $upnLeft = $AdminUPN.Split('@')[0] }
+    foreach ($m in $members) {
+        foreach ($prop in @('WindowsLiveID', 'PrimarySmtpAddress', 'UserPrincipalName', 'Name', 'Identity', 'Alias')) {
+            $v = [string](Get-ObjectPropertyValue $m $prop)
+            if ([string]::IsNullOrWhiteSpace($v)) { continue }
+            if (Test-TextEquals $v $AdminUPN) { return $true }
+            if ((-not [string]::IsNullOrWhiteSpace($upnLeft)) -and (Test-TextEquals $v $upnLeft)) { return $true }
+        }
+    }
+    return $false
 }
 
 function Repair-ExchangeApplicationRbacSession {
@@ -1536,13 +1553,58 @@ function Repair-ExchangeApplicationRbacSession {
         Write-Info ("Loaded Exchange modules: {0}" -f $snap.Modules)
     }
 
-    Write-Info 'Reconnecting to Exchange Online with REST and requesting Get-ServicePrincipal...'
-    Disconnect-ExchangeQuietly
-    Connect-ExchangeRbacSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode
-    $missing = @(Wait-ExchangeApplicationRbacCmdlets -Seconds 5)
-    if ((Get-ItemCount $missing) -eq 0) {
-        Write-Ok 'Exchange RBAC for Applications cmdlets are available after reconnecting.'
-        return
+    $orgMember = $null
+    try {
+        $orgMember = Test-IsOrganizationManagementMember -AdminUPN $AdminUPN
+        if ($orgMember) {
+            Write-Warn2 'This account is in Exchange Organization Management, but Get-ServicePrincipal was still not sent.'
+        } else {
+            Write-Warn2 'This account is not in the Exchange role group Organization Management. Entra Global Administrator does not put you there.'
+        }
+    } catch {
+        Write-Warn2 "Could not read Organization Management members: $($_.Exception.Message)"
+    }
+
+    if ($orgMember -eq $false -and ($null -ne (Get-Command Add-RoleGroupMember -ErrorAction SilentlyContinue))) {
+        $shouldAdd = $false
+        if (Test-IsInteractiveHost) {
+            $shouldAdd = Confirm-Yes (
+                "Add $AdminUPN to Exchange Organization Management so Get-ServicePrincipal can load?"
+            ) $true
+        }
+        if ($shouldAdd) {
+            $addParams = @{
+                Identity    = 'Organization Management'
+                Member      = $AdminUPN
+                ErrorAction = 'Stop'
+            }
+            if (Test-CommandHasParameter 'Add-RoleGroupMember' 'BypassSecurityGroupManagerCheck') {
+                $addParams['BypassSecurityGroupManagerCheck'] = $true
+            }
+            try {
+                Add-RoleGroupMember @addParams
+            } catch {
+                throw ("Could not add $AdminUPN to Organization Management: $($_.Exception.Message). An Entra Global Administrator still has to be added to that Exchange role group.")
+            }
+            Write-Ok "Added $AdminUPN to Organization Management. Reconnecting to Exchange..."
+            Disconnect-ExchangeQuietly
+            Connect-ExchangeRbacSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode
+            $missing = @(Wait-ExchangeApplicationRbacCmdlets -Seconds 8)
+            if ((Get-ItemCount $missing) -eq 0) {
+                Write-Ok 'Exchange RBAC for Applications cmdlets are available after adding Organization Management.'
+                return
+            }
+            Write-Warn2 'Still missing Get-ServicePrincipal. Wait a few minutes for Exchange RBAC to publish, then rerun.'
+        }
+    } else {
+        Write-Info 'Reconnecting to Exchange Online without a restricted cmdlet list...'
+        Disconnect-ExchangeQuietly
+        Connect-ExchangeRbacSession -AdminUPN $AdminUPN -UseDeviceCode $UseDeviceCode
+        $missing = @(Wait-ExchangeApplicationRbacCmdlets -Seconds 5)
+        if ((Get-ItemCount $missing) -eq 0) {
+            Write-Ok 'Exchange RBAC for Applications cmdlets are available after reconnecting.'
+            return
+        }
     }
 
     $imported = Get-ImportedModuleVersion 'ExchangeOnlineManagement'
@@ -2247,6 +2309,7 @@ function Invoke-SelfTest {
     $missingMsg = Get-MissingExchangeRbacMessage -MissingCommand @('Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Get-ServicePrincipal' ($missingMsg -match 'Get-ServicePrincipal')
     Assert-True 'Missing RBAC message names Organization Management' ($missingMsg -match 'Organization Management')
+    Assert-True 'Missing RBAC message says Global Administrator is not enough' ($missingMsg -match 'Global Administrator')
     Assert-True 'Missing RBAC message does not dump Graph cmdlets' ($missingMsg -notmatch 'Get-MgServicePrincipal')
     Assert-True 'Get-MgServicePrincipal is not an Exchange RBAC cmdlet' (
         -not (Test-IsExchangeRbacServicePrincipalCmdletName 'Get-MgServicePrincipal')
