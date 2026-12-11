@@ -1,10 +1,10 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Combined AD computer report and live server inventory (software, hardware, ping)
-    with optional CSV import. Writes a formatted Excel workbook from the UAC template.
-    A nested progress bar and per-stage stats (current host, n/N, elapsed, ETA)
-    show where the run is: load, AD, ping, WinRM, fallback, and report write.
+    Combined AD computer report and live server inventory, plus a local JSON
+    collector. On a server, -CollectLocal reads this box only (no domain, no
+    WinRM) and writes JSON to a network share. On a management host, the same
+    script builds the Excel / CSV / JSON report.
 
 .DESCRIPTION
     Best of both worlds from Get-ServerSoftwareInventory.ps1 and
@@ -15,19 +15,25 @@
          replication metadata for UAC / lastLogonTimestamp / pwdLastSet).
       3. Parallel ICMP ping.
       4. Live inventory of reachable hosts:
-           - WinRM first (hardware + installed software + Windows roles in one hop).
+           - Local JSON first (this script with -CollectLocal as a scheduled
+             task on each server). Software and roles do not need WinRM.
+           - WinRM next (hardware + installed software + Windows roles in one hop).
              Certificate errors are ignored (self-signed, CN mismatch, untrusted CA).
            - WMI/CIM DCOM fallback for hardware and Win32_ServerFeature roles
            - Remote Registry (RPC) fallback for software
          Software is read from Uninstall registry keys (not Win32_Product).
          Roles come from Get-WindowsFeature (Role / Role Service / Feature) when
          Server Manager is present, otherwise Win32_ServerFeature.
-      5. Excel output using ADComputerReportTemplateUAC.xlsx:
+      5. Excel, CSV, and JSON output using ADComputerReportTemplateUAC.xlsx:
            Computers          - template columns plus live/AD extras
            SoftwareInventory  - one row per installed application
            RolesInventory     - one row per installed Windows role / feature
            ServerStatus       - ping / inventory outcome per computer
            Summary            - run totals
+         The JSON file nests software and roles under each computer so the
+         server name appears once; those child objects do not repeat
+         ComputerName. Dates are YY-MM-DD. CSV and Excel stay flat
+         (one row per application / role).
 
     CSV import is column-flexible. The sample Computers.csv headers are all
     recognised (Name, DNSHostName, Enabled, LastLogon, OperatingSystem, OU,
@@ -108,6 +114,60 @@
     Use WinRM over HTTPS (port 5986). Certificate validation is skipped either way
     (self-signed, name mismatch, untrusted CA, revocation).
 
+.PARAMETER LocalInventoryPath
+    Folder (or a single file) of <ServerName>_YY-MM-DD.json snapshots written by
+    this script with -CollectLocal on each server. Matching hosts get software,
+    roles, and hardware from JSON instead of WinRM.
+
+.PARAMETER CollectLocal
+    Non-interactive collect on this computer only (scheduled-task mode).
+    No prompts, no domain, no AD, no WinRM. Writes
+    <ServerName>_YY-MM-DD.json plus Software and Roles CSV files
+    (<ServerName>_YY-MM-DD_Software.csv / _Roles.csv) to -SharePath and exits.
+
+.PARAMETER SharePath
+    Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
+    This is the primary output, not a copy. The combined report reads the same path.
+    If the share cannot be reached, JSON is written in the directory from which
+    the script was run (or next to the script when that directory is System32).
+
+.PARAMETER KeepHistory
+    With -CollectLocal, also write a timestamped JSON copy.
+
+.PARAMETER AlsoCsv
+    With -CollectLocal, Software and Roles CSV files are written by default.
+    Pass -AlsoCsv:$false to write JSON only.
+
+.PARAMETER RegisterScheduledTask
+    Install a daily SYSTEM task that runs this script with -CollectLocal,
+    then exit. Uses -ControlFile when you pass one; otherwise the task
+    command line includes -SharePath.
+
+.PARAMETER UnregisterScheduledTask
+    Remove the scheduled task named by -TaskName and exit.
+
+.PARAMETER TaskName
+    Scheduled task name. Default: Collect-LocalServerInventory
+
+.PARAMETER DailyAt
+    Daily start time for -RegisterScheduledTask. Default: 02:00
+
+.PARAMETER RunNow
+    After registering the task, start it immediately.
+
+.PARAMETER LocalInventoryMaxAgeDays
+    Ignore local JSON older than this many days. 0 (default) accepts any age
+    (stale files still produce a warning after 14 days).
+
+.PARAMETER SkipWinRM
+    Do not call Invoke-Command / WinRM. Use this when WinRM is blocked and
+    software / roles are collected locally. Ping and WMI fallback still run
+    unless you also pass -SkipLiveInventory or -SkipRemoteFallback.
+
+.PARAMETER SkipRemoteFallback
+    Do not fall back to WMI / Remote Registry after WinRM (or when -SkipWinRM
+    is set). Pair with -LocalInventoryPath when DCOM/RPC is also blocked.
+
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1
     Interactive: choose CSV or AD, then generate the workbook.
@@ -136,11 +196,46 @@
     .\Get-ServerInventoryReport.ps1 -ComputerName srv01,srv02.contoso.com -Credential (Get-Credential)
     Inventory two hosts using explicit credentials.
 
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain contoso.com -CsvKeyField DNSHostName -LocalInventoryPath '\\fileserver\ServerInventory$' -SkipWinRM
+    AD + ping + local JSON software/roles. No WinRM (use when WinRM is blocked).
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
+    On a server, no control file: collect this box and write <ServerName>_YY-MM-DD.json plus Software/Roles CSV to the share.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile .\ServerInventory.control.json
+    Same collect, with SharePath (and DailyAt) read from the control file.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -SharePath '\\fileserver\ServerInventory$' -RunNow
+    Daily SYSTEM task with no control file; the task command line has -SharePath.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json -RunNow
+    Daily SYSTEM task that runs -CollectLocal using the control file.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -ControlFile .\ServerInventory.control.json
+    Non-interactive combined report from the JSON control file.
+
+.PARAMETER ControlFile
+    Optional. For local collect it only needs SharePath. You can omit it and
+    pass -SharePath instead. If omitted, ServerInventory.control.json is still
+    loaded when it sits next to the script or under %ProgramData%\ServerInventory.
+    Command-line values override the file.
+
+.PARAMETER WriteControlFile
+    Write (or refresh) a control JSON with the current settings and exit.
+
 .NOTES
     Requires    : RSAT ActiveDirectory module (unless -SkipAdLookup)
                   ImportExcel module (Excel output; CSV copies are always written)
     PowerShell  : 5.1
     Template    : ADComputerReportTemplateUAC.xlsx beside this script
+    Local JSON  : -CollectLocal is non-interactive (scheduled task: collect, write JSON, exit)
+    Control     : optional; SharePath on the command line is enough
 #>
 
 [CmdletBinding()]
@@ -187,11 +282,54 @@ param(
 
     [bool]$LiveEnabledOnly = $true,
 
-    [switch]$WinRMUseSSL
+    [switch]$WinRMUseSSL,
+
+    [string]$LocalInventoryPath,
+
+    [int]$LocalInventoryMaxAgeDays = 0,
+
+    [switch]$SkipWinRM,
+
+    [switch]$SkipRemoteFallback,
+
+    [string]$ControlFile,
+
+    [switch]$WriteControlFile,
+
+    [switch]$CollectLocal,
+
+    [string]$SharePath,
+
+    [switch]$KeepHistory,
+
+    [switch]$AlsoCsv,
+
+    [switch]$RegisterScheduledTask,
+
+    [switch]$UnregisterScheduledTask,
+
+    [string]$TaskName = 'Collect-LocalServerInventory',
+
+    [string]$DailyAt = '02:00',
+
+    [switch]$RunNow
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Continue'
+$script:BoundParams = @{}
+foreach ($k in @($PSBoundParameters.Keys)) {
+    $script:BoundParams[$k] = $PSBoundParameters[$k]
+}
+$script:ControlApplied = @{}
+$script:ControlVariables = @{}
+$script:ControlFileUsed = ''
+$script:ControlObject = $null
+$script:ReportOutputFolder = ''
+$script:CollectorMode = $false
+$script:CollectShareFailed = $false
+$script:NonInteractiveHost = $false
+$script:NonInteractiveHostChecked = $false
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -236,9 +374,63 @@ function Convert-ToDate {
     param($Value)
     if ($null -eq $Value -or $Value -eq '') { return $null }
     if ($Value -is [datetime]) { return $Value }
+    $s = [string]$Value
+    if ($s -match '^(\d{2})-(\d{2})-(\d{2})$') {
+        try {
+            return Get-Date -Year (2000 + [int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3])
+        } catch { }
+    }
+    if ($s -match '^(\d{4})(\d{2})(\d{2})$') {
+        try {
+            return Get-Date -Year ([int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3])
+        } catch { }
+    }
     $dto = New-Object datetime
-    if ([datetime]::TryParse([string]$Value, [ref]$dto)) { return $dto }
+    if ([datetime]::TryParse($s, [ref]$dto)) { return $dto }
     return Convert-ADFileTime $Value
+}
+
+function Format-JsonDate {
+    param($Value)
+    if ($null -eq $Value -or $Value -eq '') { return $null }
+    $s = [string]$Value
+    if ($s -match '^\d{2}-\d{2}-\d{2}$') { return $s }
+    $dt = Convert-ToDate $Value
+    if ($dt -is [datetime]) { return $dt.ToString('yy-MM-dd') }
+    return $s
+}
+
+function New-JsonArray {
+    param($List)
+    if ($null -eq $List) { return ,(New-Object object[] 0) }
+    $n = 0
+    try { $n = [int]$List.Count } catch { $n = 0 }
+    if ($n -le 0) { return ,(New-Object object[] 0) }
+    return ,(@($List.ToArray()))
+}
+
+function Add-JsonChildIndex {
+    param($Index, [string]$Key, $Row)
+    if ([string]::IsNullOrWhiteSpace($Key) -or $null -eq $Row) { return }
+    $k = $Key.Trim()
+    if (-not $Index.ContainsKey($k)) {
+        $Index[$k] = New-Object System.Collections.ArrayList
+    }
+    [void]$Index[$k].Add($Row)
+}
+
+function Get-JsonChildRows {
+    param($Index, [string[]]$Keys)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($k in $Keys) {
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        $trim = $k.Trim()
+        if (-not $seen.Add($trim)) { continue }
+        if ($Index.ContainsKey($trim) -and $Index[$trim].Count -gt 0) {
+            return ,(@($Index[$trim].ToArray()))
+        }
+    }
+    return ,(New-Object object[] 0)
 }
 
 function Convert-ToBool {
@@ -417,6 +609,8 @@ function New-ComputerRecord {
         InventoryMethod               = ''
         AppCount                      = $null
         InventoryError                = ''
+        LocalInventoryCollected       = $null
+        LocalInventoryFile            = ''
         Target                        = ''
         CsvKeyField                   = ''
         CsvKeyValue                   = ''
@@ -458,13 +652,15 @@ $script:ComputerColumns = $script:TemplateColumns + @(
     'Cores', 'LogicalProcessors', 'RAMGB', 'DiskC_SizeGB', 'DiskC_FreeGB',
     'LastBootTime', 'UptimeDays', 'DomainRole', 'InstalledRoles', 'WindowsFeatures',
     'RoleCount', 'FeatureCount', 'HotfixCount',
-    'Shares', 'InventoryMethod', 'AppCount', 'InventoryError'
+    'Shares', 'InventoryMethod', 'AppCount', 'InventoryError',
+    'LocalInventoryCollected', 'LocalInventoryFile'
 )
 
 $script:DateColumns = @(
     'UACChangeTime', 'LastLogon', 'LastLogonChangeTime', 'PasswordLastSet',
     'PasswordLastSetChangeTime', 'WhenChanged', 'WhenCreated', 'LastLogonDisplay',
-    'ActivityDate', 'AccountExpirationDate', 'LapsExpiration', 'LastBootTime'
+    'ActivityDate', 'AccountExpirationDate', 'LapsExpiration', 'LastBootTime',
+    'LocalInventoryCollected'
 )
 
 $script:CsvAliasMap = @{
@@ -884,7 +1080,31 @@ function Add-ReplicationMetadataToRecord {
     }
 }
 
+function Test-NonInteractiveHost {
+    if ($script:NonInteractiveHostChecked) { return [bool]$script:NonInteractiveHost }
+    $ni = $false
+    try {
+        if (-not [Environment]::UserInteractive) { $ni = $true }
+    } catch { }
+    if (-not $ni) {
+        foreach ($a in [Environment]::GetCommandLineArgs()) {
+            if ($a -eq '-NonInteractive' -or $a -eq '-noninteractive') { $ni = $true; break }
+        }
+    }
+    if (-not $ni) {
+        try {
+            if ([Console]::IsInputRedirected) { $ni = $true }
+        } catch { }
+    }
+    $script:NonInteractiveHost = $ni
+    $script:NonInteractiveHostChecked = $true
+    return $ni
+}
+
 function Get-CsvPathInteractive {
+    if (Test-NonInteractiveHost) {
+        throw 'No interactive console. Pass -ComputerCsv or use -CollectLocal to inventory this server.'
+    }
     $path = $null
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
@@ -904,6 +1124,7 @@ function Get-CsvPathInteractive {
 
 function Confirm-Yes {
     param([string]$Prompt, [bool]$DefaultYes = $true)
+    if (Test-NonInteractiveHost) { return $DefaultYes }
     $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
     $a = Read-Host "$Prompt [$hint]"
     if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
@@ -1128,6 +1349,10 @@ function Resolve-DomainControllerName {
 
 function Select-DomainInteractive {
     param([string]$Current)
+
+    if (Test-NonInteractiveHost) {
+        throw 'No interactive console. Pass -Domain for a report, or use -CollectLocal to inventory this server (no domain needed).'
+    }
 
     $domains = @(Get-ForestDomainNames)
     Write-Host ''
@@ -1378,6 +1603,9 @@ $script:RemoteInventoryBlock = {
 
     $marker = @{
         __Marker          = $true
+        Name              = $env:COMPUTERNAME
+        DNSHostName       = ''
+        Domain            = ''
         AppCount          = 0
         Manufacturer      = ''
         Model             = ''
@@ -1409,8 +1637,21 @@ $script:RemoteInventoryBlock = {
     if ($DoHardware) {
         try {
             $cs = Get-CimOrWmi -Class 'Win32_ComputerSystem'
+            if ($cs.Name) { $marker.Name = [string]$cs.Name }
             $marker.Manufacturer = [string]$cs.Manufacturer
             $marker.Model = [string]$cs.Model
+            $csDomain = ''
+            try { $csDomain = [string]$cs.Domain } catch { $csDomain = '' }
+            $csDns = ''
+            try { $csDns = [string]$cs.DNSHostName } catch { $csDns = '' }
+            if ($csDomain) { $marker.Domain = $csDomain }
+            if ($csDns -and $csDns -like '*.*') {
+                $marker.DNSHostName = $csDns
+            } elseif ($csDns -and $csDomain -and $csDomain -notmatch '^(WORKGROUP|)$') {
+                $marker.DNSHostName = "$csDns.$csDomain"
+            } elseif ($cs.Name -and $csDomain -and $csDomain -notmatch '^(WORKGROUP|)$') {
+                $marker.DNSHostName = "$($cs.Name).$csDomain"
+            }
             if ($cs.TotalPhysicalMemory) {
                 $marker.RAMGB = [math]::Round(([double]$cs.TotalPhysicalMemory) / 1GB, 2)
             }
@@ -2043,6 +2284,1120 @@ function Apply-HardwareMarker {
     }
 }
 
+function Test-InventorySucceeded {
+    param($Record)
+    $m = [string](Get-PropValue $Record 'InventoryMethod')
+    if ([string]::IsNullOrWhiteSpace($m)) { return $false }
+    if ($m -eq 'Failed') { return $false }
+    return $true
+}
+
+function ConvertFrom-JsonToken {
+    param($Token)
+    if ($null -eq $Token) { return $null }
+    if ($Token -is [System.Collections.IDictionary]) {
+        $o = New-Object PSObject
+        foreach ($k in @($Token.Keys)) {
+            Add-Member -InputObject $o -NotePropertyName ([string]$k) -NotePropertyValue (ConvertFrom-JsonToken $Token[$k]) -Force
+        }
+        return $o
+    }
+    if ($Token -is [System.Collections.IEnumerable] -and $Token -isnot [string]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $Token) { [void]$list.Add((ConvertFrom-JsonToken $item)) }
+        return @($list.ToArray())
+    }
+    return $Token
+}
+
+function ConvertFrom-Utf8JsonFile {
+    param([string]$Path)
+    $text = [System.IO.File]::ReadAllText($Path)
+    try {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $ser.RecursionLimit = 100
+        $raw = $ser.DeserializeObject($text)
+        return (ConvertFrom-JsonToken $raw)
+    } catch {
+        return ($text | ConvertFrom-Json)
+    }
+}
+
+function Test-JsonChildArrayName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name -eq 'software' -or $Name -eq 'roles')
+}
+
+function Test-JsonArrayName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return @('software', 'roles', 'computers', 'status') -contains $Name
+}
+
+function Remove-JsonChildHostFields {
+    param($Plain)
+    if ($null -eq $Plain) { return $null }
+    if ($Plain -isnot [System.Collections.IDictionary]) { return $Plain }
+    $drop = @(
+        'ComputerName', 'Computer', 'DNSHostName', 'IPAddress',
+        'OperatingSystem', 'PSComputerName', 'Target'
+    )
+    $keysToDrop = @($Plain.Keys | Where-Object { $drop -contains [string]$_ })
+    foreach ($k in $keysToDrop) { $null = $Plain.Remove($k) }
+    return $Plain
+}
+
+function Convert-JsonChildCollection {
+    param($Plain)
+    $list = New-Object System.Collections.ArrayList
+    if ($null -ne $Plain) {
+        if ($Plain -is [System.Collections.IDictionary]) {
+            [void]$list.Add((Remove-JsonChildHostFields $Plain))
+        } elseif ($Plain -is [System.Collections.IEnumerable] -and $Plain -isnot [string]) {
+            foreach ($item in $Plain) {
+                [void]$list.Add((Remove-JsonChildHostFields $item))
+            }
+        } else {
+            [void]$list.Add((Remove-JsonChildHostFields $Plain))
+        }
+    }
+    Write-Output -NoEnumerate $list
+    return
+}
+
+function Convert-ToPlainNamedValue {
+    param([string]$Name, $Value)
+    $plain = Convert-ToPlainObject $Value
+    if (Test-JsonChildArrayName $Name) {
+        $children = Convert-JsonChildCollection $plain
+        Write-Output -NoEnumerate $children
+        return
+    }
+    if (Test-JsonArrayName $Name) {
+        $list = New-Object System.Collections.ArrayList
+        if ($null -ne $plain) {
+            if ($plain -is [System.Collections.IDictionary]) {
+                [void]$list.Add($plain)
+            } elseif ($plain -is [System.Collections.IEnumerable] -and $plain -isnot [string]) {
+                foreach ($item in $plain) { [void]$list.Add($item) }
+            } else {
+                [void]$list.Add($plain)
+            }
+        }
+        Write-Output -NoEnumerate $list
+        return
+    }
+    return $plain
+}
+
+function Convert-ToPlainObject {
+    param($InputObject)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [string] -or $InputObject -is [bool] -or $InputObject -is [char]) {
+        return $InputObject
+    }
+    if ($InputObject -is [byte] -or $InputObject -is [int16] -or $InputObject -is [uint16] -or
+        $InputObject -is [int] -or $InputObject -is [uint32] -or $InputObject -is [int64] -or
+        $InputObject -is [uint64] -or $InputObject -is [double] -or $InputObject -is [decimal] -or
+        $InputObject -is [single]) {
+        return $InputObject
+    }
+    if ($InputObject -is [datetime]) {
+        return (Format-JsonDate $InputObject)
+    }
+    if ($InputObject -is [enum]) { return [string]$InputObject }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $h = @{}
+        foreach ($k in $InputObject.Keys) {
+            $name = [string]$k
+            $h[$name] = Convert-ToPlainNamedValue -Name $name -Value $InputObject[$k]
+        }
+        return $h
+    }
+    if ($InputObject -is [System.Collections.IEnumerable] -and $InputObject -isnot [string]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $InputObject) {
+            [void]$list.Add((Convert-ToPlainObject $item))
+        }
+        # Empty enumerables unroll to $null on return; keep a real JSON array.
+        Write-Output -NoEnumerate $list
+        return
+    }
+    $h = @{}
+    foreach ($p in $InputObject.PSObject.Properties) {
+        if ($p.Name -like '_*') { continue }
+        if ($p.MemberType -ne 'NoteProperty' -and $p.MemberType -ne 'Property') { continue }
+        try { $h[$p.Name] = Convert-ToPlainNamedValue -Name $p.Name -Value $p.Value } catch { }
+    }
+    return $h
+}
+
+function Format-JsonString {
+    param([string]$Json)
+    if ([string]::IsNullOrWhiteSpace($Json)) { return $Json }
+    $indent = 0
+    $sb = New-Object System.Text.StringBuilder
+    $inString = $false
+    $escaped = $false
+    foreach ($ch in $Json.ToCharArray()) {
+        if ($inString) {
+            [void]$sb.Append($ch)
+            if ($escaped) { $escaped = $false }
+            elseif ($ch -eq '\') { $escaped = $true }
+            elseif ($ch -eq '"') { $inString = $false }
+            continue
+        }
+        switch ($ch) {
+            '"' { $inString = $true; [void]$sb.Append($ch) }
+            '{' {
+                [void]$sb.Append($ch)
+                $indent++
+                [void]$sb.AppendLine()
+                [void]$sb.Append(('  ' * $indent))
+            }
+            '[' {
+                [void]$sb.Append($ch)
+                $indent++
+                [void]$sb.AppendLine()
+                [void]$sb.Append(('  ' * $indent))
+            }
+            '}' {
+                $indent--
+                [void]$sb.AppendLine()
+                [void]$sb.Append(('  ' * $indent))
+                [void]$sb.Append($ch)
+            }
+            ']' {
+                $indent--
+                [void]$sb.AppendLine()
+                [void]$sb.Append(('  ' * $indent))
+                [void]$sb.Append($ch)
+            }
+            ',' {
+                [void]$sb.Append($ch)
+                [void]$sb.AppendLine()
+                [void]$sb.Append(('  ' * $indent))
+            }
+            ':' { [void]$sb.Append(': ') }
+            default {
+                if ($ch -notmatch '\s') { [void]$sb.Append($ch) }
+            }
+        }
+    }
+    return $sb.ToString()
+}
+
+function Convert-PlainToCompactJson {
+    param($Plain)
+    if ($null -eq $Plain) { return 'null' }
+    if ($Plain -is [string]) {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('"')
+        foreach ($ch in $Plain.ToCharArray()) {
+            switch ($ch) {
+                '"' { [void]$sb.Append('\"') }
+                '\' { [void]$sb.Append('\\') }
+                "`b" { [void]$sb.Append('\b') }
+                "`f" { [void]$sb.Append('\f') }
+                "`n" { [void]$sb.Append('\n') }
+                "`r" { [void]$sb.Append('\r') }
+                "`t" { [void]$sb.Append('\t') }
+                default {
+                    $code = [int]$ch
+                    if ($code -lt 32) { [void]$sb.Append(('\u{0:x4}' -f $code)) }
+                    else { [void]$sb.Append($ch) }
+                }
+            }
+        }
+        [void]$sb.Append('"')
+        return $sb.ToString()
+    }
+    if ($Plain -is [bool]) {
+        if ($Plain) { return 'true' } else { return 'false' }
+    }
+    if ($Plain -is [byte] -or $Plain -is [int16] -or $Plain -is [uint16] -or
+        $Plain -is [int] -or $Plain -is [uint32] -or $Plain -is [int64] -or
+        $Plain -is [uint64] -or $Plain -is [double] -or $Plain -is [decimal] -or
+        $Plain -is [single]) {
+        return ([string]$Plain)
+    }
+    if ($Plain -is [System.Collections.IDictionary]) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($k in $Plain.Keys) {
+            $keyJson = Convert-PlainToCompactJson ([string]$k)
+            $valJson = Convert-PlainToCompactJson $Plain[$k]
+            [void]$parts.Add($keyJson + ':' + $valJson)
+        }
+        return '{' + ($parts -join ',') + '}'
+    }
+    if ($Plain -is [System.Collections.IEnumerable]) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($item in $Plain) {
+            [void]$parts.Add((Convert-PlainToCompactJson $item))
+        }
+        return '[' + ($parts -join ',') + ']'
+    }
+    return (Convert-PlainToCompactJson ([string]$Plain))
+}
+
+function ConvertTo-Utf8Json {
+    param($InputObject)
+    $plain = Convert-ToPlainObject $InputObject
+    $json = $null
+    try {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $ser.RecursionLimit = 100
+        $json = $ser.Serialize($plain)
+    } catch {
+        $json = Convert-PlainToCompactJson $plain
+    }
+    return (Format-JsonString $json)
+}
+
+function Write-Utf8File {
+    param([string]$Path, [string]$Content)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $enc = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($Path, $Content, $enc)
+}
+
+function Get-LocalInventoryCollectedTime {
+    param($Snapshot)
+    $raw = Get-PropValue $Snapshot @('collected', 'Collected', 'collectedUtc', 'CollectedUtc', 'collectedLocal', 'CollectedLocal')
+    $computer = Get-PropValue $Snapshot @('computer', 'Computer')
+    if ($null -eq $raw) { $raw = Get-PropValue $computer @('Collected', 'collected', 'CollectedUtc', 'collectedUtc') }
+    return Convert-ToDate $raw
+}
+
+function Convert-LocalInventoryItems {
+    param($Value)
+    if ($null -eq $Value) { return @() }
+    if ($Value -is [string]) { return @() }
+    return @($Value)
+}
+
+function Import-LocalInventorySnapshots {
+    param(
+        [string]$Path,
+        [int]$MaxAgeDays
+    )
+
+    $files = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $files.Add((Resolve-Path -LiteralPath $Path).Path)
+    } elseif (Test-Path -LiteralPath $Path -PathType Container) {
+        Get-ChildItem -LiteralPath $Path -Filter '*.json' -File -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { $files.Add($_.FullName) }
+    } else {
+        throw "Local inventory path not found: $Path"
+    }
+
+    $cutoff = $null
+    if ($MaxAgeDays -gt 0) {
+        $cutoff = (Get-Date).AddDays(-$MaxAgeDays)
+    }
+    $warnAge = (Get-Date).AddDays(-14)
+    $list = New-Object System.Collections.Generic.List[object]
+    $skippedKind = 0
+    $skippedAge = 0
+    $failed = 0
+    $idx = 0
+    $total = $files.Count
+    foreach ($file in $files) {
+        $idx++
+        if ($idx % 10 -eq 0 -or $idx -eq $total -or $idx -eq 1) {
+            Update-RunProgress -Stage 'Local JSON inventory' -Current $idx -Total ([Math]::Max(1, $total)) -Item (Split-Path -Leaf $file)
+        }
+        $obj = $null
+        try { $obj = ConvertFrom-Utf8JsonFile -Path $file } catch { $failed++; continue }
+        if ($null -eq $obj) { $failed++; continue }
+        $kind = [string](Get-PropValue $obj @('kind', 'Kind'))
+        if ($kind -and $kind -ne 'LocalServerInventory') {
+            $skippedKind++
+            continue
+        }
+        $computer = Get-PropValue $obj @('computer', 'Computer')
+        if ($null -eq $computer) { $failed++; continue }
+        $when = Get-LocalInventoryCollectedTime $obj
+        if ($cutoff -and $when -and $when -lt $cutoff) {
+            $skippedAge++
+            continue
+        }
+        if ($when -and $when -lt $warnAge) {
+            Write-Warning ("Local inventory for {0} is older than 14 days ({1}): {2}" -f (Get-PropValue $computer 'Name'), $when, $file)
+        }
+        Add-Member -InputObject $obj -NotePropertyName 'SourceFile' -NotePropertyValue $file -Force
+        $list.Add($obj)
+    }
+    return @{
+        Snapshots   = $list
+        FileCount   = $files.Count
+        SkippedKind = $skippedKind
+        SkippedAge  = $skippedAge
+        Failed      = $failed
+    }
+}
+
+function Add-LocalInventoryIndexKey {
+    param($Index, [string]$Key, $Snapshot)
+    if ([string]::IsNullOrWhiteSpace($Key)) { return }
+    $k = $Key.Trim()
+    if ([string]::IsNullOrWhiteSpace($k)) { return }
+    if ($Index.ContainsKey($k)) {
+        $existingWhen = Get-LocalInventoryCollectedTime $Index[$k]
+        $newWhen = Get-LocalInventoryCollectedTime $Snapshot
+        if ($newWhen -and (-not $existingWhen -or $newWhen -gt $existingWhen)) {
+            $Index[$k] = $Snapshot
+        }
+        return
+    }
+    $Index[$k] = $Snapshot
+}
+
+function Build-LocalInventoryIndex {
+    param($Snapshots)
+    $index = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($snap in $Snapshots) {
+        $computer = Get-PropValue $snap @('computer', 'Computer')
+        $name = [string](Get-PropValue $computer @('Name', 'ComputerName'))
+        $dns = [string](Get-PropValue $computer @('DNSHostName', 'dNSHostName'))
+        Add-LocalInventoryIndexKey $index $name $snap
+        Add-LocalInventoryIndexKey $index $dns $snap
+        if ($dns -like '*.*') {
+            Add-LocalInventoryIndexKey $index (($dns -split '\.')[0]) $snap
+        }
+        $ips = [string](Get-PropValue $computer @('LiveIPs', 'IPAddress'))
+        if ($ips) {
+            foreach ($ip in @($ips -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                Add-LocalInventoryIndexKey $index $ip $snap
+            }
+        }
+    }
+    return $index
+}
+
+function Resolve-LocalInventorySnapshot {
+    param($Record, $Index)
+    $candidates = @(
+        [string]$Record.DNSHostName
+        [string]$Record.Target
+        [string]$Record.Name
+        [string]$Record.SamAccountName
+        [string](Get-PropValue $Record 'CsvKeyValue')
+        [string]$Record.PingIP
+        [string]$Record.IPv4Address
+    )
+    foreach ($c in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        $trim = $c.Trim().TrimEnd('$')
+        if ($Index.ContainsKey($trim)) { return $Index[$trim] }
+        if ($trim -like '*.*' ) {
+            $short = ($trim -split '\.')[0]
+            if ($Index.ContainsKey($short)) { return $Index[$short] }
+        }
+    }
+    return $null
+}
+
+function Apply-LocalInventorySnapshot {
+    param(
+        $Record,
+        $Snapshot,
+        $SoftwareList,
+        $RolesList,
+        [bool]$DoSoftware,
+        [bool]$DoHardware,
+        [bool]$DoRoles
+    )
+
+    $computer = Get-PropValue $Snapshot @('computer', 'Computer')
+    if ($null -eq $computer) { return $false }
+
+    if ($DoHardware) {
+        Apply-HardwareMarker -Record $Record -Item $computer
+        $err = Get-PropValue $computer 'InventoryError'
+        if ($err) {
+            $prev = [string]$Record.InventoryError
+            $Record.InventoryError = if ($prev) { "$prev | $err" } else { [string]$err }
+        }
+    }
+
+    $Record.InventoryMethod = 'Local'
+    $Record.LocalInventoryCollected = Get-LocalInventoryCollectedTime $Snapshot
+    $Record.LocalInventoryFile = [string](Get-PropValue $Snapshot 'SourceFile')
+
+    $name = [string](Get-PropValue $computer 'Name')
+    $dns = [string](Get-PropValue $computer 'DNSHostName')
+    $os = [string](Get-PropValue $computer 'OperatingSystem')
+    $ip = [string](Get-PropValue $computer @('LiveIPs', 'IPAddress'))
+    if ($ip -and $ip.Contains(';')) { $ip = ($ip -split ';' | Select-Object -First 1).Trim() }
+    if ([string]::IsNullOrWhiteSpace($Record.Name) -and $name) { $Record.Name = $name }
+    if ([string]::IsNullOrWhiteSpace($Record.DNSHostName) -and $dns) { $Record.DNSHostName = $dns }
+
+    $collected = Format-JsonDate $Record.LocalInventoryCollected
+
+    $swSource = Get-PropValue $computer @('software', 'Software')
+    if ($null -eq $swSource) { $swSource = Get-PropValue $Snapshot @('software', 'Software') }
+    $roleSource = Get-PropValue $computer @('roles', 'Roles')
+    if ($null -eq $roleSource) { $roleSource = Get-PropValue $Snapshot @('roles', 'Roles') }
+
+    if ($DoSoftware) {
+        foreach ($item in (Convert-LocalInventoryItems $swSource)) {
+            [void]$SoftwareList.Add([PSCustomObject]@{
+                ComputerName    = $(if ($Record.Name) { $Record.Name } else { Get-PropValue $item 'ComputerName' })
+                DNSHostName     = $(if ($Record.DNSHostName) { $Record.DNSHostName } else { Get-PropValue $item 'DNSHostName' })
+                IPAddress       = $(if ($Record.PingIP) { $Record.PingIP } elseif ($ip) { $ip } else { Get-PropValue $item 'IPAddress' })
+                OperatingSystem = $(if ($Record.OperatingSystem) { $Record.OperatingSystem } elseif ($os) { $os } else { Get-PropValue $item 'OperatingSystem' })
+                DisplayName     = Get-PropValue $item 'DisplayName'
+                DisplayVersion  = Get-PropValue $item 'DisplayVersion'
+                Publisher       = Get-PropValue $item 'Publisher'
+                InstallDate     = Get-PropValue $item 'InstallDate'
+                InstallLocation = Get-PropValue $item 'InstallLocation'
+                Architecture    = Get-PropValue $item 'Architecture'
+                KeyName         = Get-PropValue $item 'KeyName'
+                Method          = 'Local'
+                CollectedUtc    = $(if (Get-PropValue $item 'CollectedUtc') { Get-PropValue $item 'CollectedUtc' } else { $collected })
+            })
+        }
+    }
+
+    if ($DoRoles) {
+        foreach ($item in (Convert-LocalInventoryItems $roleSource)) {
+            [void]$RolesList.Add([PSCustomObject]@{
+                ComputerName    = $(if ($Record.Name) { $Record.Name } else { Get-PropValue $item 'ComputerName' })
+                DNSHostName     = $(if ($Record.DNSHostName) { $Record.DNSHostName } else { Get-PropValue $item 'DNSHostName' })
+                IPAddress       = $(if ($Record.PingIP) { $Record.PingIP } elseif ($ip) { $ip } else { Get-PropValue $item 'IPAddress' })
+                OperatingSystem = $(if ($Record.OperatingSystem) { $Record.OperatingSystem } elseif ($os) { $os } else { Get-PropValue $item 'OperatingSystem' })
+                Name            = Get-PropValue $item 'Name'
+                DisplayName     = Get-PropValue $item 'DisplayName'
+                FeatureType     = Get-PropValue $item 'FeatureType'
+                Parent          = Get-PropValue $item 'Parent'
+                Path            = Get-PropValue $item 'Path'
+                InstallState    = Get-PropValue $item 'InstallState'
+                Method          = 'Local'
+                CollectedUtc    = $(if (Get-PropValue $item 'CollectedUtc') { Get-PropValue $item 'CollectedUtc' } else { $collected })
+            })
+        }
+    }
+
+    return $true
+}
+
+function Select-ExportObject {
+    param(
+        $InputObject,
+        [string[]]$Columns
+    )
+    $h = [ordered]@{}
+    foreach ($c in $Columns) {
+        $val = Get-PropValue $InputObject $c
+        if ($c -in $script:DateColumns -or $c -eq 'InstallDate' -or $c -eq 'CollectedUtc' -or $c -eq 'CollectedLocal' -or $c -eq 'Collected') {
+            $fmt = Format-JsonDate $val
+            if ($fmt) { $val = $fmt }
+        }
+        $h[$c] = $val
+    }
+    return [PSCustomObject]$h
+}
+
+function Test-ParamProvided {
+    param([string]$Name)
+    if ($script:BoundParams -and $script:BoundParams.ContainsKey($Name)) { return $true }
+    if ($script:ControlApplied -and $script:ControlApplied.ContainsKey($Name)) { return $true }
+    return $false
+}
+
+function Expand-ControlString {
+    param([string]$Value, [int]$Passes = 6)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $Value }
+    $s = $Value
+    for ($i = 0; $i -lt $Passes; $i++) {
+        $s = [Environment]::ExpandEnvironmentVariables($s)
+        $guard = 0
+        while ($s -match '%([A-Za-z0-9_]+)%' -and $guard -lt 20) {
+            $guard++
+            $token = $Matches[1]
+            $rep = [Environment]::GetEnvironmentVariable($token)
+            if ([string]::IsNullOrEmpty($rep)) { break }
+            $s = $s.Replace(('%' + $token + '%'), $rep)
+        }
+        $next = [Environment]::ExpandEnvironmentVariables($s)
+        if ($next -eq $s) { break }
+        $s = $next
+    }
+    return $s
+}
+
+function Set-ControlVariables {
+    param($Variables)
+    $map = [ordered]@{}
+    if ($null -ne $Variables) {
+        if ($Variables -is [System.Collections.IDictionary]) {
+            foreach ($k in $Variables.Keys) { $map[[string]$k] = [string]$Variables[$k] }
+        } else {
+            foreach ($p in $Variables.PSObject.Properties) {
+                if ($p.Name -like '_*') { continue }
+                $map[$p.Name] = [string]$p.Value
+            }
+        }
+    }
+    foreach ($pass in 1..4) {
+        foreach ($k in @($map.Keys)) {
+            $map[$k] = Expand-ControlString $map[$k]
+            [Environment]::SetEnvironmentVariable($k, $map[$k], 'Process')
+        }
+    }
+    $script:ControlVariables = $map
+}
+
+function Resolve-ControlFilePath {
+    param(
+        [string]$Explicit,
+        [string]$ScriptDir,
+        [switch]$ForWrite
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
+        return (Expand-ControlString $Explicit)
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($ScriptDir) { $candidates.Add((Join-Path $ScriptDir 'ServerInventory.control.json')) }
+    $prog = Join-Path $env:ProgramData 'ServerInventory'
+    $candidates.Add((Join-Path $prog 'ServerInventory.control.json'))
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    if ($ForWrite) {
+        if ($OutputFolder) { return (Join-Path $OutputFolder 'ServerInventory.control.json') }
+        return (Join-Path $prog 'ServerInventory.control.json')
+    }
+    return $null
+}
+
+function Get-ControlSection {
+    param($Root, [string]$Name)
+    if ($null -eq $Root) { return $null }
+    return (Get-PropValue $Root $Name)
+}
+
+function Apply-ReportControlSection {
+    param($Section)
+    if ($null -eq $Section) { return }
+
+    $strings = @(
+        'ComputerCsv', 'Domain', 'Server', 'CsvKeyField', 'SearchBase',
+        'OutputFolder', 'TemplatePath', 'LocalInventoryPath'
+    )
+    foreach ($name in $strings) {
+        if ($script:BoundParams.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        if ($null -eq $raw -or ($raw -is [string] -and [string]::IsNullOrWhiteSpace([string]$raw))) { continue }
+        Set-Variable -Name $name -Value (Expand-ControlString ([string]$raw)) -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+
+    if (-not $script:BoundParams.ContainsKey('ComputerName')) {
+        $rawNames = Get-PropValue $Section 'ComputerName'
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($n in @($rawNames)) {
+            $s = Expand-ControlString ([string]$n)
+            if (-not [string]::IsNullOrWhiteSpace($s)) { $names.Add($s) }
+        }
+        if ($names.Count -gt 0) {
+            Set-Variable -Name ComputerName -Value @($names.ToArray()) -Scope Script
+            $script:ControlApplied['ComputerName'] = $true
+        }
+    }
+
+    $ints = @('PingTimeoutMs', 'ThrottleLimit', 'LocalInventoryMaxAgeDays')
+    foreach ($name in $ints) {
+        if ($script:BoundParams.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        if ($null -eq $raw -or $raw -eq '') { continue }
+        try {
+            Set-Variable -Name $name -Value ([int]$raw) -Scope Script
+            $script:ControlApplied[$name] = $true
+        } catch { }
+    }
+
+    $bools = @(
+        'ServersOnly', 'EnabledOnly', 'SkipAdLookup', 'SkipReplicationMetadata',
+        'SkipLiveInventory', 'SkipSoftwareInventory', 'SkipHardwareInventory',
+        'SkipRolesInventory', 'IncludeSystemComponents', 'LiveEnabledOnly',
+        'WinRMUseSSL', 'SkipWinRM', 'SkipRemoteFallback'
+    )
+    foreach ($name in $bools) {
+        if ($script:BoundParams.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        $b = Convert-ToBool $raw
+        if ($null -eq $b) { continue }
+        Set-Variable -Name $name -Value $b -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+}
+
+function Get-ControlSharePath {
+    $raw = Get-PropValue $script:ControlObject 'SharePath'
+    if ([string]::IsNullOrWhiteSpace([string]$raw)) {
+        $col = Get-ControlSection $script:ControlObject 'collector'
+        $raw = Get-PropValue $col 'SharePath'
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$raw) -and $script:ControlVariables) {
+        $raw = $script:ControlVariables['InventoryShare']
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$raw)) { return '' }
+    return (Expand-ControlString ([string]$raw))
+}
+
+function Get-DefaultControlObject {
+    $share = $SharePath
+    if ([string]::IsNullOrWhiteSpace($share)) { $share = Get-ControlSharePath }
+    if ([string]::IsNullOrWhiteSpace($share)) { $share = '\\fileserver\ServerInventory$' }
+    $at = $DailyAt
+    if ([string]::IsNullOrWhiteSpace($at)) { $at = '02:00' }
+    $obj = [ordered]@{
+        kind      = 'ServerInventoryControl'
+        readme    = 'SharePath is the network folder each server writes <ServerName>_YY-MM-DD.json (plus Software/Roles CSV) to. No domain and no credentials. Command-line parameters override this file.'
+        SharePath = $share
+        DailyAt   = $at
+    }
+    if ($TaskName -and $TaskName -ne 'Collect-LocalServerInventory') {
+        $obj['TaskName'] = $TaskName
+    }
+    if ($script:BoundParams.ContainsKey('ComputerCsv') -and $ComputerCsv) { $obj['ComputerCsv'] = [string]$ComputerCsv }
+    if ($script:BoundParams.ContainsKey('Domain') -and $Domain) { $obj['Domain'] = [string]$Domain }
+    if ($script:BoundParams.ContainsKey('CsvKeyField') -and $CsvKeyField) { $obj['CsvKeyField'] = [string]$CsvKeyField }
+    if ($script:BoundParams.ContainsKey('LocalInventoryPath') -and $LocalInventoryPath) {
+        $obj['LocalInventoryPath'] = [string]$LocalInventoryPath
+    }
+    return $obj
+}
+
+function Apply-CollectorControlSection {
+    param($Section)
+    if ($null -eq $Section) { return }
+
+    $strings = @{
+        OutputFolder = @('OutputFolder')
+        SharePath    = @('SharePath', 'InventoryShare')
+        TaskName     = @('TaskName')
+        DailyAt      = @('DailyAt')
+    }
+    foreach ($name in $strings.Keys) {
+        if ($script:BoundParams.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $strings[$name]
+        if ($null -eq $raw -or ($raw -is [string] -and [string]::IsNullOrWhiteSpace([string]$raw))) { continue }
+        Set-Variable -Name $name -Value (Expand-ControlString ([string]$raw)) -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+
+    $boolMap = @{
+        IncludeSystemComponents = @('IncludeSystemComponents')
+        KeepHistory             = @('KeepHistory')
+        AlsoCsv                 = @('AlsoCsv')
+        SkipSoftwareInventory   = @('SkipSoftwareInventory', 'SkipSoftware')
+        SkipHardwareInventory   = @('SkipHardwareInventory', 'SkipHardware')
+        SkipRolesInventory      = @('SkipRolesInventory', 'SkipRoles')
+    }
+    foreach ($name in $boolMap.Keys) {
+        if ($script:BoundParams.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $boolMap[$name]
+        $b = Convert-ToBool $raw
+        if ($null -eq $b) { continue }
+        Set-Variable -Name $name -Value $b -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+}
+
+function Get-QuotedArg {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '""' }
+    if ($Value -match '[\s"]') {
+        return '"' + ($Value -replace '"', '\"') + '"'
+    }
+    return $Value
+}
+
+function Get-LocalCollectTaskArguments {
+    param(
+        [string]$ScriptPath,
+        [string]$ControlPath
+    )
+    $parts = New-Object System.Collections.ArrayList
+    [void]$parts.Add('-NoProfile')
+    [void]$parts.Add('-NonInteractive')
+    [void]$parts.Add('-WindowStyle')
+    [void]$parts.Add('Hidden')
+    [void]$parts.Add('-ExecutionPolicy')
+    [void]$parts.Add('Bypass')
+    [void]$parts.Add('-File')
+    [void]$parts.Add((Get-QuotedArg $ScriptPath))
+    [void]$parts.Add('-CollectLocal')
+    if ($ControlPath) {
+        [void]$parts.Add('-ControlFile')
+        [void]$parts.Add((Get-QuotedArg $ControlPath))
+    }
+    if ($script:BoundParams.ContainsKey('OutputFolder') -and $OutputFolder) {
+        [void]$parts.Add('-OutputFolder')
+        [void]$parts.Add((Get-QuotedArg $OutputFolder))
+    }
+    $includeShare = $SharePath -and (
+        (-not $ControlPath) -or $script:BoundParams.ContainsKey('SharePath')
+    )
+    if ($includeShare) {
+        [void]$parts.Add('-SharePath')
+        [void]$parts.Add((Get-QuotedArg $SharePath))
+    }
+    foreach ($sw in @('KeepHistory', 'AlsoCsv', 'IncludeSystemComponents', 'SkipSoftwareInventory', 'SkipHardwareInventory', 'SkipRolesInventory')) {
+        if ($script:BoundParams.ContainsKey($sw) -and (Get-Variable -Name $sw -ValueOnly)) {
+            [void]$parts.Add("-$sw")
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Unregister-LocalInventoryTask {
+    param([string]$Name)
+    try {
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop
+        Write-Host "Removed scheduled task '$Name'." -ForegroundColor Green
+        return
+    } catch { }
+    $psi = Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/Delete', '/TN', $Name, '/F') -Wait -PassThru -NoNewWindow
+    if ($psi.ExitCode -eq 0) {
+        Write-Host "Removed scheduled task '$Name'." -ForegroundColor Green
+    } else {
+        throw "Could not remove scheduled task '$Name'."
+    }
+}
+
+function Register-LocalInventoryTask {
+    param(
+        [string]$Name,
+        [string]$ScriptPath,
+        [string]$At,
+        [bool]$StartNow,
+        [string]$ControlPath
+    )
+    if (-not (Test-Path -LiteralPath $ScriptPath)) {
+        throw "Script not found: $ScriptPath"
+    }
+    $time = $null
+    if (-not [datetime]::TryParse($At, [ref]$time)) {
+        throw "Cannot parse -DailyAt '$At'. Use a time such as 02:00 or 14:30."
+    }
+    $arg = Get-LocalCollectTaskArguments -ScriptPath $ScriptPath -ControlPath $ControlPath
+    $workDir = Split-Path -Parent $ScriptPath
+    $registered = $false
+    try {
+        $action = $null
+        try {
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $workDir
+        } catch {
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+        }
+        $trigger = New-ScheduledTaskTrigger -Daily -At $time
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+        Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        $registered = $true
+    } catch {
+        Write-Warning "Register-ScheduledTask failed: $($_.Exception.Message)"
+        Write-Warning 'Falling back to schtasks.exe.'
+    }
+    if (-not $registered) {
+        $tr = $time.ToString('HH:mm')
+        $psi = Start-Process -FilePath 'schtasks.exe' -ArgumentList @(
+            '/Create', '/TN', $Name, '/SC', 'DAILY', '/ST', $tr,
+            '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F',
+            '/TR', "powershell.exe $arg"
+        ) -Wait -PassThru -NoNewWindow
+        if ($psi.ExitCode -ne 0) {
+            throw "schtasks.exe failed with exit code $($psi.ExitCode). Run this script elevated."
+        }
+    }
+    Write-Host "Scheduled task '$Name' registered." -ForegroundColor Green
+    Write-Host "  Runs daily at $($time.ToString('HH:mm')) as SYSTEM"
+    Write-Host "  powershell.exe $arg"
+    if ($StartNow) {
+        try {
+            Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+            Write-Host "Task '$Name' started." -ForegroundColor Green
+        } catch {
+            Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/Run', '/TN', $Name) -Wait -NoNewWindow | Out-Null
+            Write-Host "Task '$Name' start requested via schtasks." -ForegroundColor Green
+        }
+    }
+}
+
+function Test-FolderExists {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try { return [bool](Test-Path -LiteralPath $Path -ErrorAction Stop) }
+    catch { return $false }
+}
+
+function Get-CollectLocalFallbackFolder {
+    if (-not [string]::IsNullOrWhiteSpace($OutputFolder)) { return $OutputFolder.Trim() }
+    $cwd = ''
+    try { $cwd = ([string](Get-Location).Path).Trim() } catch { $cwd = '' }
+    if ($cwd -and $cwd -notmatch '(?i)[\\/]Windows[\\/](System32|SysWOW64)$') {
+        return $cwd
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) { return $ScriptDir.Trim() }
+    if ($env:ProgramData) { return (Join-Path $env:ProgramData 'ServerInventory') }
+    return '.'
+}
+
+function Resolve-CollectOutputFolder {
+    if (-not [string]::IsNullOrWhiteSpace($SharePath)) {
+        $share = $SharePath.Trim()
+        if (Test-FolderExists $share) { return $share }
+        # Do not New-Item UNC roots such as \\server\share$ — that path is not a
+        # legal local directory and throws "The path is not of a legal form."
+        if ($share -notmatch '^\\\\') {
+            try { New-Item -ItemType Directory -Path $share -Force | Out-Null } catch { }
+            if (Test-FolderExists $share) { return $share }
+        }
+        $fallback = Get-CollectLocalFallbackFolder
+        Write-Warning "Share path is not reachable: $share. Writing to '$fallback' instead."
+        $script:CollectShareFailed = $true
+        return $fallback
+    }
+    return (Get-CollectLocalFallbackFolder)
+}
+
+function Invoke-LocalInventoryCollect {
+    $doSw = -not $SkipSoftwareInventory
+    $doHw = -not $SkipHardwareInventory
+    $doRoles = -not $SkipRolesInventory
+    $collectedLocal = Get-Date
+    $computerName = $env:COMPUTERNAME
+    if ([string]::IsNullOrWhiteSpace($computerName)) {
+        try { $computerName = [System.Net.Dns]::GetHostName() } catch { $computerName = '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($computerName)) { $computerName = 'computer' }
+
+    $destFolder = Resolve-CollectOutputFolder
+    if (-not (Test-Path -LiteralPath $destFolder)) {
+        New-Item -ItemType Directory -Path $destFolder -Force | Out-Null
+    }
+
+    $exitCode = 0
+    if ($script:CollectShareFailed) { $exitCode = 2 }
+    try {
+        Write-Host ("Collecting local inventory on {0} at {1:yyyy-MM-dd HH:mm:ss}" -f $computerName, $collectedLocal) -ForegroundColor Cyan
+        Write-Host ("  Hardware, software, and Windows roles -> {0}" -f $destFolder)
+        $raw = @(& $script:RemoteInventoryBlock $IncludeSystemComponents $doSw $doHw $doRoles)
+
+        $marker = $null
+        $apps = New-Object System.Collections.ArrayList
+        $roleRows = New-Object System.Collections.ArrayList
+        foreach ($item in $raw) {
+            $isMarker = $false
+            try {
+                $mp = $item.PSObject.Properties['__Marker']
+                if ($mp -and $mp.Value) { $isMarker = $true }
+            } catch { }
+            if ($isMarker) { $marker = $item; continue }
+            $kind = [string](Get-PropValue $item 'Kind')
+            if ($kind -eq 'Role') { [void]$roleRows.Add($item); continue }
+            if (Get-PropValue $item 'DisplayName') { [void]$apps.Add($item) }
+        }
+        if ($null -eq $marker) {
+            $marker = [PSCustomObject]@{ Name = $computerName; HardwareError = '' }
+        }
+
+        $hostName = [string](Get-PropValue $marker 'Name')
+        if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = $computerName }
+        if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = 'computer' }
+        $dns = [string](Get-PropValue $marker 'DNSHostName')
+        if ([string]::IsNullOrWhiteSpace($dns) -and $env:USERDNSDOMAIN) {
+            $dns = "$hostName.$($env:USERDNSDOMAIN)"
+        }
+        if ([string]::IsNullOrWhiteSpace($dns)) { $dns = $hostName }
+        $os = [string](Get-PropValue $marker @('LiveOS', 'OperatingSystem'))
+        $ip = [string](Get-PropValue $marker @('LiveIPs', 'IPAddress'))
+        if ($ip -and $ip.Contains(';')) { $ip = ($ip -split ';' | Select-Object -First 1).Trim() }
+        $hardwareError = [string](Get-PropValue $marker @('HardwareError', 'InventoryError'))
+        $iso = Format-JsonDate $collectedLocal
+
+        $softwareOut = New-Object System.Collections.ArrayList
+        $softwareJson = New-Object System.Collections.ArrayList
+        foreach ($app in $apps) {
+            $installDate = Format-JsonDate (Get-PropValue $app 'InstallDate')
+            if (-not $installDate) { $installDate = Get-PropValue $app 'InstallDate' }
+            $jsonApp = [PSCustomObject]@{
+                DisplayName     = Get-PropValue $app 'DisplayName'
+                DisplayVersion  = Get-PropValue $app 'DisplayVersion'
+                Publisher       = Get-PropValue $app 'Publisher'
+                InstallDate     = $installDate
+                InstallLocation = Get-PropValue $app 'InstallLocation'
+                Architecture    = Get-PropValue $app 'Architecture'
+                KeyName         = Get-PropValue $app 'KeyName'
+            }
+            [void]$softwareJson.Add($jsonApp)
+            [void]$softwareOut.Add([PSCustomObject]@{
+                ComputerName    = $hostName
+                DNSHostName     = $dns
+                IPAddress       = $ip
+                OperatingSystem = $os
+                DisplayName     = $jsonApp.DisplayName
+                DisplayVersion  = $jsonApp.DisplayVersion
+                Publisher       = $jsonApp.Publisher
+                InstallDate     = $jsonApp.InstallDate
+                InstallLocation = $jsonApp.InstallLocation
+                Architecture    = $jsonApp.Architecture
+                KeyName         = $jsonApp.KeyName
+                Method          = 'Local'
+                CollectedUtc    = $iso
+            })
+        }
+        $rolesOut = New-Object System.Collections.ArrayList
+        $rolesJson = New-Object System.Collections.ArrayList
+        foreach ($r in $roleRows) {
+            $jsonRole = [PSCustomObject]@{
+                Name         = Get-PropValue $r 'Name'
+                DisplayName  = Get-PropValue $r 'DisplayName'
+                FeatureType  = Get-PropValue $r 'FeatureType'
+                Parent       = Get-PropValue $r 'Parent'
+                Path         = Get-PropValue $r 'Path'
+                InstallState = Get-PropValue $r 'InstallState'
+            }
+            [void]$rolesJson.Add($jsonRole)
+            [void]$rolesOut.Add([PSCustomObject]@{
+                ComputerName    = $hostName
+                DNSHostName     = $dns
+                IPAddress       = $ip
+                OperatingSystem = $os
+                Name            = $jsonRole.Name
+                DisplayName     = $jsonRole.DisplayName
+                FeatureType     = $jsonRole.FeatureType
+                Parent          = $jsonRole.Parent
+                Path            = $jsonRole.Path
+                InstallState    = $jsonRole.InstallState
+                Method          = 'Local'
+                CollectedUtc    = $iso
+            })
+        }
+
+        $lastBoot = Get-PropValue $marker 'LastBootTime'
+        $computer = [ordered]@{
+            Name              = $hostName
+            DNSHostName       = $dns
+            Domain            = Get-PropValue $marker 'Domain'
+            OperatingSystem   = $os
+            OSVersion         = Get-PropValue $marker 'OSVersion'
+            OSArchitecture    = Get-PropValue $marker 'OSArchitecture'
+            DomainRole        = Get-PropValue $marker 'DomainRole'
+            Manufacturer      = Get-PropValue $marker 'Manufacturer'
+            Model             = Get-PropValue $marker 'Model'
+            SerialNumber      = Get-PropValue $marker 'SerialNumber'
+            BIOSVersion       = Get-PropValue $marker 'BIOSVersion'
+            Processor         = Get-PropValue $marker 'Processor'
+            Cores             = Get-PropValue $marker 'Cores'
+            LogicalProcessors = Get-PropValue $marker 'LogicalProcessors'
+            RAMGB             = Get-PropValue $marker 'RAMGB'
+            DiskC_SizeGB      = Get-PropValue $marker 'DiskC_SizeGB'
+            DiskC_FreeGB      = Get-PropValue $marker 'DiskC_FreeGB'
+            LastBootTime      = Format-JsonDate $lastBoot
+            UptimeDays        = Get-PropValue $marker 'UptimeDays'
+            LiveIPs           = Get-PropValue $marker 'LiveIPs'
+            MACAddress        = Get-PropValue $marker 'MACAddress'
+            HotfixCount       = Get-PropValue $marker 'HotfixCount'
+            Shares            = Get-PropValue $marker 'Shares'
+            InstalledRoles    = Get-PropValue $marker 'InstalledRoles'
+            WindowsFeatures   = Get-PropValue $marker 'WindowsFeatures'
+            RoleCount         = Get-PropValue $marker 'RoleCount'
+            FeatureCount      = $(if ($null -ne (Get-PropValue $marker 'FeatureCount')) { Get-PropValue $marker 'FeatureCount' } else { $rolesOut.Count })
+            AppCount          = $softwareOut.Count
+            InventoryMethod   = 'Local'
+            InventoryError    = $hardwareError
+            Collected         = $iso
+            software          = (New-JsonArray $softwareJson)
+            roles             = (New-JsonArray $rolesJson)
+        }
+
+        $payload = [ordered]@{
+            schemaVersion = '1.1'
+            kind          = 'LocalServerInventory'
+            collected     = $iso
+            computer      = [PSCustomObject]$computer
+        }
+
+        $safeName = ($hostName -replace '[^A-Za-z0-9\.\-]', '_')
+        if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'computer' }
+        $dateStamp = $collectedLocal.ToString('yy-MM-dd')
+        $exportBase = '{0}_{1}' -f $safeName, $dateStamp
+        $jsonPath = Join-Path $destFolder ("{0}.json" -f $exportBase)
+        $json = ConvertTo-Utf8Json $payload
+        Write-Utf8File -Path $jsonPath -Content $json
+        Write-Host "Wrote $jsonPath" -ForegroundColor Green
+
+        if ($KeepHistory) {
+            $histPath = Join-Path $destFolder ("{0}_{1}.json" -f $exportBase, $collectedLocal.ToString('HHmmss'))
+            Write-Utf8File -Path $histPath -Content $json
+            Write-Host "Wrote $histPath"
+        }
+
+        $writeCsv = $true
+        if ($script:BoundParams.ContainsKey('AlsoCsv') -and -not $AlsoCsv) { $writeCsv = $false }
+        $swCsv = ''
+        $roleCsv = ''
+        if ($writeCsv) {
+            $swCsv = Join-Path $destFolder ("{0}_Software.csv" -f $exportBase)
+            $roleCsv = Join-Path $destFolder ("{0}_Roles.csv" -f $exportBase)
+            try {
+                $swRows = @($softwareJson | Where-Object { $_ })
+                if ($swRows.Count -gt 0) {
+                    $swRows | Export-Csv -LiteralPath $swCsv -NoTypeInformation -Encoding UTF8
+                    Write-Host "Wrote $swCsv"
+                } else {
+                    $swCsv = ''
+                }
+                $roleRowsCsv = @($rolesJson | Where-Object { $_ })
+                if ($roleRowsCsv.Count -gt 0) {
+                    $roleRowsCsv | Export-Csv -LiteralPath $roleCsv -NoTypeInformation -Encoding UTF8
+                    Write-Host "Wrote $roleCsv"
+                } else {
+                    $roleCsv = ''
+                }
+            } catch {
+                Write-Warning "Could not write CSV copies: $($_.Exception.Message)"
+                $swCsv = ''; $roleCsv = ''
+            }
+        }
+
+        Write-Host ''
+        Write-Host ("Computer           : {0}" -f $hostName)
+        Write-Host ("DNS host name      : {0}" -f $dns)
+        Write-Host ("Operating system   : {0}" -f $os)
+        Write-Host ("Software rows      : {0}" -f $softwareOut.Count)
+        Write-Host ("Role / feature rows: {0}" -f $rolesOut.Count)
+        Write-Host ("JSON               : {0}" -f $jsonPath)
+        if ($swCsv) { Write-Host ("Software CSV       : {0}" -f $swCsv) }
+        if ($roleCsv) { Write-Host ("Roles CSV          : {0}" -f $roleCsv) }
+        if ($script:ControlFileUsed) {
+            Write-Host ("Control file       : {0}" -f $script:ControlFileUsed)
+        }
+        if ($hardwareError) {
+            Write-Warning $hardwareError
+            if ($exitCode -eq 0) { $exitCode = 1 }
+        }
+    } catch {
+        Write-Warning $_.Exception.Message
+        $exitCode = 1
+    }
+    return $exitCode
+}
+
 # ---------------------------------------------------------------------------
 # Paths / defaults
 # ---------------------------------------------------------------------------
@@ -2051,6 +3406,118 @@ $ScriptDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
     $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 }
+
+$collectorMode = [bool]($CollectLocal -or $RegisterScheduledTask -or $UnregisterScheduledTask)
+$script:CollectorMode = $collectorMode
+
+$resolvedControl = $null
+try {
+    $resolvedControl = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir
+} catch { $resolvedControl = $null }
+if ($resolvedControl -and (Test-Path -LiteralPath $resolvedControl)) {
+    $script:ControlObject = ConvertFrom-Utf8JsonFile -Path $resolvedControl
+    $kind = [string](Get-PropValue $script:ControlObject @('kind', 'Kind'))
+    if ($kind -and $kind -ne 'ServerInventoryControl') {
+        Write-Warning "Control file kind is '$kind' (expected ServerInventoryControl). Loading anyway."
+    }
+    $script:ControlFileUsed = $resolvedControl
+    Set-ControlVariables -Variables (Get-PropValue $script:ControlObject @('variables', 'Variables'))
+    if ($collectorMode) {
+        Apply-CollectorControlSection -Section $script:ControlObject
+        $collectorSection = Get-ControlSection $script:ControlObject 'collector'
+        if ($collectorSection) { Apply-CollectorControlSection -Section $collectorSection }
+        if (-not $script:BoundParams.ContainsKey('SharePath') -and [string]::IsNullOrWhiteSpace($SharePath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) {
+                $SharePath = $fromFile
+                $script:ControlApplied['SharePath'] = $true
+            }
+        }
+    } else {
+        $reportSection = Get-ControlSection $script:ControlObject 'report'
+        if ($null -eq $reportSection) { $reportSection = $script:ControlObject }
+        Apply-ReportControlSection -Section $reportSection
+        if (-not $script:BoundParams.ContainsKey('LocalInventoryPath') -and [string]::IsNullOrWhiteSpace($LocalInventoryPath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) {
+                $LocalInventoryPath = $fromFile
+                $script:ControlApplied['LocalInventoryPath'] = $true
+            }
+        }
+        if (-not $script:BoundParams.ContainsKey('SharePath') -and [string]::IsNullOrWhiteSpace($SharePath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) { $SharePath = $fromFile }
+        }
+        $script:ReportOutputFolder = $OutputFolder
+    }
+    Write-Host "Control file      : $resolvedControl" -ForegroundColor Cyan
+} elseif ($ControlFile -and -not $WriteControlFile -and -not $RegisterScheduledTask) {
+    throw "Control file not found: $ControlFile"
+}
+
+if ($WriteControlFile) {
+    $writePath = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir -ForWrite
+    $parent = Split-Path -Parent $writePath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    Write-Utf8File -Path $writePath -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
+    Write-Host "Wrote control file $writePath" -ForegroundColor Green
+    return
+}
+
+$wantsReport = $false
+foreach ($n in @('ComputerCsv', 'ComputerName', 'SearchBase', 'Domain')) {
+    if ($script:BoundParams.ContainsKey($n)) { $wantsReport = $true; break }
+}
+if (-not $CollectLocal -and -not $RegisterScheduledTask -and -not $UnregisterScheduledTask -and -not $WriteControlFile) {
+    if ((Test-NonInteractiveHost) -and -not $wantsReport -and -not [string]::IsNullOrWhiteSpace($SharePath)) {
+        $CollectLocal = $true
+        $collectorMode = $true
+        $script:CollectorMode = $true
+    } elseif ((Test-NonInteractiveHost) -and -not $wantsReport) {
+        throw "No interactive console. For a scheduled task pass -CollectLocal and -SharePath (or a control file with SharePath). The script will not prompt."
+    }
+}
+
+if ($collectorMode -and -not $UnregisterScheduledTask -and -not $WriteControlFile) {
+    if ([string]::IsNullOrWhiteSpace($SharePath) -and [string]::IsNullOrWhiteSpace($OutputFolder)) {
+        throw "Local collect writes JSON to a network share. Pass -SharePath '\\\\server\\share' or put SharePath in the control file."
+    }
+}
+
+if ($UnregisterScheduledTask) {
+    Unregister-LocalInventoryTask -Name $TaskName
+    return
+}
+
+if ($RegisterScheduledTask) {
+    $scriptPath = $PSCommandPath
+    if ([string]::IsNullOrWhiteSpace($scriptPath)) { $scriptPath = $MyInvocation.MyCommand.Path }
+    if ([string]::IsNullOrWhiteSpace($scriptPath)) { $scriptPath = Join-Path $ScriptDir 'Get-ServerInventoryReport.ps1' }
+    $taskControl = $script:ControlFileUsed
+    if ([string]::IsNullOrWhiteSpace($taskControl) -and $ControlFile) {
+        $taskControl = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir -ForWrite
+    }
+    if ($taskControl) {
+        $taskParent = Split-Path -Parent $taskControl
+        if ($taskParent -and -not (Test-Path -LiteralPath $taskParent)) {
+            New-Item -ItemType Directory -Path $taskParent -Force | Out-Null
+        }
+        Write-Utf8File -Path $taskControl -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
+        Write-Host "Control file      : $taskControl" -ForegroundColor Cyan
+    } else {
+        Write-Host 'Control file      : none (using command-line -SharePath)' -ForegroundColor Cyan
+    }
+    Register-LocalInventoryTask -Name $TaskName -ScriptPath $scriptPath -At $DailyAt -StartNow ([bool]$RunNow) -ControlPath $taskControl
+    return
+}
+
+if ($CollectLocal) {
+    $collectCode = Invoke-LocalInventoryCollect
+    exit $collectCode
+}
+
 if ([string]::IsNullOrWhiteSpace($OutputFolder)) { $OutputFolder = $ScriptDir }
 if ([string]::IsNullOrWhiteSpace($TemplatePath)) {
     $TemplatePath = Join-Path $ScriptDir 'ADComputerReportTemplateUAC.xlsx'
@@ -2071,9 +3538,13 @@ if ($env:LOGONSERVER) {
 $source = 'Interactive'
 if ($ComputerCsv) { $source = 'Csv' }
 elseif ($ComputerName) { $source = 'Names' }
-elseif ($PSBoundParameters.ContainsKey('SearchBase')) { $source = 'AD' }
+elseif ((Test-ParamProvided 'SearchBase') -or $SearchBase) { $source = 'AD' }
 
 $fullWizard = ($source -eq 'Interactive')
+
+if ((Test-NonInteractiveHost) -and $source -eq 'Interactive') {
+    throw "No interactive console. For a scheduled task pass -CollectLocal and -SharePath. The script will not prompt."
+}
 
 if ($source -eq 'Interactive') {
     Write-Host ''
@@ -2115,17 +3586,17 @@ if (-not $SkipAdLookup) {
     }
 }
 
-# Domain picker (always, unless -Domain was passed)
-if (-not $PSBoundParameters.ContainsKey('Domain') -or [string]::IsNullOrWhiteSpace($Domain)) {
+# Domain picker (always, unless -Domain was passed or set in the control file)
+if (-not (Test-ParamProvided 'Domain') -or [string]::IsNullOrWhiteSpace($Domain)) {
     $Domain = Select-DomainInteractive -Current $logonDomain
 }
 if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $logonDomain }
 if ([string]::IsNullOrWhiteSpace($Domain)) {
-    throw 'No domain selected. Pass -Domain or choose a domain when prompted.'
+    throw 'No domain selected. Pass -Domain, set it in the control file, or choose a domain when prompted.'
 }
 
-# DC in the chosen domain (unless -Server was passed)
-if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpace($Server)) {
+# DC in the chosen domain (unless -Server was passed or set in the control file)
+if (-not (Test-ParamProvided 'Server') -or [string]::IsNullOrWhiteSpace($Server)) {
     $discoveredDc = $null
     if (-not $SkipAdLookup) {
         $discoveredDc = Resolve-DomainControllerName -DomainName $Domain -AdCredential $Credential
@@ -2133,7 +3604,7 @@ if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpa
     if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $defaultDC }
     if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $Domain }
 
-    if ($PSBoundParameters.ContainsKey('Domain')) {
+    if (Test-ParamProvided 'Domain') {
         $Server = $discoveredDc
         Write-Host "Domain controller : $Server (discovered for $Domain)" -ForegroundColor Cyan
     } else {
@@ -2148,7 +3619,7 @@ if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpa
 }
 
 if ($fullWizard -or $source -eq 'AD') {
-    if ($source -eq 'AD' -and -not $PSBoundParameters.ContainsKey('SearchBase')) {
+    if ($source -eq 'AD' -and -not (Test-ParamProvided 'SearchBase')) {
         $sb = Read-Host 'Enter the distinguished name of the OU (blank = entire domain)'
         if ($sb) { $SearchBase = $sb }
     }
@@ -2156,29 +3627,37 @@ if ($fullWizard -or $source -eq 'AD') {
 
 if ($fullWizard) {
     if ($source -eq 'Csv') {
-        if (-not $PSBoundParameters.ContainsKey('SkipAdLookup')) {
+        if (-not (Test-ParamProvided 'SkipAdLookup')) {
             $SkipAdLookup = -not (Confirm-Yes 'Enrich CSV rows from Active Directory?' $true)
         }
-        if (-not $PSBoundParameters.ContainsKey('ServersOnly')) {
+        if (-not (Test-ParamProvided 'ServersOnly')) {
             $ServersOnly = Confirm-Yes 'Limit to server objects?' $false
         }
-        if (-not $PSBoundParameters.ContainsKey('EnabledOnly')) {
+        if (-not (Test-ParamProvided 'EnabledOnly')) {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $false
         }
     }
     if ($source -eq 'AD') {
-        if (-not $PSBoundParameters.ContainsKey('ServersOnly')) {
+        if (-not (Test-ParamProvided 'ServersOnly')) {
             $ServersOnly = Confirm-Yes 'Limit to server objects?' $true
         }
-        if (-not $PSBoundParameters.ContainsKey('EnabledOnly')) {
+        if (-not (Test-ParamProvided 'EnabledOnly')) {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $true
         }
     }
-    if (-not $SkipAdLookup -and -not $PSBoundParameters.ContainsKey('SkipReplicationMetadata')) {
+    if (-not $SkipAdLookup -and -not (Test-ParamProvided 'SkipReplicationMetadata')) {
         $SkipReplicationMetadata = -not (Confirm-Yes 'Include AD replication metadata (UAC/logon/password change DC)? Slow on large lists.' $true)
     }
-    if (-not $PSBoundParameters.ContainsKey('SkipLiveInventory')) {
+    if (-not (Test-ParamProvided 'LocalInventoryPath')) {
+        if (Confirm-Yes 'Load software/role JSON collected locally on each server (scheduled task)?' $false) {
+            $LocalInventoryPath = Read-Host 'Enter folder path containing inventory JSON files (<ServerName>_YY-MM-DD.json)'
+        }
+    }
+    if (-not (Test-ParamProvided 'SkipLiveInventory')) {
         $SkipLiveInventory = -not (Confirm-Yes 'Ping hosts and collect live hardware, software, and Windows-role inventory?' $true)
+    }
+    if (-not $SkipLiveInventory -and -not (Test-ParamProvided 'SkipWinRM')) {
+        $SkipWinRM = -not (Confirm-Yes 'Attempt WinRM inventory of reachable hosts? Choose No if WinRM is blocked and you use local JSON collectors.' $true)
     }
 }
 
@@ -2188,12 +3667,22 @@ Write-Host ''
 Write-Host "Domain            : $Domain" -ForegroundColor Cyan
 Write-Host "Domain controller : $Server" -ForegroundColor Cyan
 Write-Host "Output folder     : $OutputFolder" -ForegroundColor Cyan
+if ($script:ControlFileUsed) {
+    Write-Host "Control file      : $($script:ControlFileUsed)" -ForegroundColor Cyan
+}
+if ($LocalInventoryPath) {
+    Write-Host "Local JSON        : $LocalInventoryPath" -ForegroundColor Cyan
+}
+if ($SkipWinRM) {
+    Write-Host 'WinRM             : skipped' -ForegroundColor Yellow
+}
 
 $stageTotal = 2
 if ($ServersOnly -or $EnabledOnly) { $stageTotal++ }
 if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq 'Names' -or $ComputerCsv -or $ComputerName)) { $stageTotal++ }
 if ($adAvailable -and $source -eq 'AD') { $stageTotal++ }
 if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata) { $stageTotal++ }
+if ($LocalInventoryPath) { $stageTotal++ }
 if (-not $SkipLiveInventory) { $stageTotal += 3 }
 Start-RunProgress -Stages $stageTotal
 
@@ -2216,7 +3705,7 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
     $csvHeaders = @($imported.Headers)
     Write-Host ("Loaded {0} computer row(s) from CSV." -f $records.Count)
 
-    if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not $PSBoundParameters.ContainsKey('CsvKeyField')) {
+    if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not (Test-ParamProvided 'CsvKeyField')) {
         $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records $records -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
     } else {
         $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField } | Select-Object -First 1)
@@ -2360,11 +3849,16 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     }
 
     if ($script:AdLookupUnavailable -and $script:AdLookupKind -eq 'Auth' -and -not $Credential) {
+        if (Test-NonInteractiveHost) {
+            Write-Warning "AD on $Server rejected the current logon. Pass -Credential; will not prompt."
+            $retryCred = $null
+        } else {
         Write-Host ''
         Write-Host "AD on $Server rejected the current logon. Enter credentials for $Domain," -ForegroundColor Yellow
         Write-Host 'or cancel to continue using CSV data only (no AD enrichment).' -ForegroundColor Yellow
         $retryCred = $null
         try { $retryCred = Get-Credential -Message "Credentials for $Domain" } catch { $retryCred = $null }
+        }
         if ($retryCred) {
             $Credential = $retryCred
             $adParamsBase['Credential'] = $Credential
@@ -2494,11 +3988,61 @@ if ($adAvailable -and -not $SkipAdLookup -and -not $SkipReplicationMetadata -and
 }
 
 # ---------------------------------------------------------------------------
-# 2. Live ping + inventory
+# 2. Local JSON + live ping / inventory
 # ---------------------------------------------------------------------------
 
 $software = New-Object System.Collections.ArrayList
 $roles = New-Object System.Collections.ArrayList
+$doSw = -not $SkipSoftwareInventory
+$doHw = -not $SkipHardwareInventory
+$doRoles = -not $SkipRolesInventory
+$localMatched = 0
+
+if ($LocalInventoryPath) {
+    Write-RunStage -Name 'Local JSON inventory' -Detail $LocalInventoryPath
+    Write-Host "Loading local inventory JSON from $LocalInventoryPath ..." -ForegroundColor Cyan
+    $importedLocal = $null
+    try {
+        $importedLocal = Import-LocalInventorySnapshots -Path $LocalInventoryPath -MaxAgeDays $LocalInventoryMaxAgeDays
+    } catch {
+        Write-Warning $_.Exception.Message
+        $importedLocal = @{
+            Snapshots   = New-Object System.Collections.Generic.List[object]
+            FileCount   = 0
+            SkippedKind = 0
+            SkippedAge  = 0
+            Failed      = 0
+        }
+    }
+    $localIndex = Build-LocalInventoryIndex -Snapshots $importedLocal.Snapshots
+    $idx = 0
+    $total = $records.Count
+    foreach ($rec in $records) {
+        $idx++
+        $snap = Resolve-LocalInventorySnapshot -Record $rec -Index $localIndex
+        if ($null -eq $snap) {
+            if ($idx % 25 -eq 0 -or $idx -eq $total) {
+                Update-RunProgress -Stage 'Local JSON inventory' -Current $idx -Total $total -Item $rec.Name -Stats ("matched $localMatched")
+            }
+            continue
+        }
+        if (Apply-LocalInventorySnapshot -Record $rec -Snapshot $snap -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoHardware $doHw -DoRoles $doRoles) {
+            $localMatched++
+            Update-RunProgress -Stage 'Local JSON inventory' -Current $idx -Total $total -Item $rec.Name -Stats ("matched $localMatched")
+        }
+    }
+    Complete-RunStage -Name 'Local JSON inventory' -Detail ("matched $localMatched of $($importedLocal.Snapshots.Count) snapshot(s)")
+    Write-Host ("Local JSON: {0} file(s), {1} snapshot(s), matched {2} computer(s)." -f $importedLocal.FileCount, $importedLocal.Snapshots.Count, $localMatched)
+    if ($importedLocal.SkippedKind -gt 0) {
+        Write-Host ("  skipped {0} JSON file(s) that were not LocalServerInventory snapshots." -f $importedLocal.SkippedKind) -ForegroundColor DarkGray
+    }
+    if ($importedLocal.SkippedAge -gt 0) {
+        Write-Warning ("Skipped {0} local inventory file(s) older than {1} day(s)." -f $importedLocal.SkippedAge, $LocalInventoryMaxAgeDays)
+    }
+    if ($importedLocal.Failed -gt 0) {
+        Write-Warning ("Failed to parse {0} JSON file(s)." -f $importedLocal.Failed)
+    }
+}
 
 if (-not $SkipLiveInventory) {
     $liveCandidates = $records
@@ -2523,24 +4067,28 @@ if (-not $SkipLiveInventory) {
     Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f $pingOkCount, $records.Count, $alive.Count)
     Complete-RunStage -Name 'Ping' -Detail ("up {0}/{1}" -f $pingOkCount, $records.Count)
 
-    $doSw = -not $SkipSoftwareInventory
-    $doHw = -not $SkipHardwareInventory
-    $doRoles = -not $SkipRolesInventory
+    $aliveRemote = New-Object System.Collections.Generic.List[object]
+    foreach ($rec in $alive) {
+        if (-not $rec.InventoryMethod) { $aliveRemote.Add($rec) }
+    }
 
-    if ($alive.Count -gt 0 -and ($doSw -or $doHw -or $doRoles)) {
-        Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}, certificate errors ignored" -f $alive.Count, $ThrottleLimit)
+    if ($SkipWinRM) {
+        Write-RunStage -Name 'WinRM inventory' -Detail 'skipped (-SkipWinRM)'
+        Complete-RunStage -Name 'WinRM inventory' -Detail 'skipped'
+    } elseif ($aliveRemote.Count -gt 0 -and ($doSw -or $doHw -or $doRoles)) {
+        Write-RunStage -Name 'WinRM inventory' -Detail ("{0} host(s), throttle {1}, certificate errors ignored" -f $aliveRemote.Count, $ThrottleLimit)
         Write-Host 'Collecting live inventory over WinRM (certificate errors ignored)...' -ForegroundColor Cyan
         Enable-WinRMSkipCertificateErrors
-        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'Invoke-Command running (this can take several minutes)'
+        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $aliveRemote.Count -Item 'Invoke-Command running (this can take several minutes)'
         $targetToRecord = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
-        foreach ($rec in $alive) {
+        foreach ($rec in $aliveRemote) {
             foreach ($k in @($rec.Target, $rec.DNSHostName, $rec.Name, $rec.PingIP)) {
                 if ($k -and -not $targetToRecord.ContainsKey([string]$k)) { $targetToRecord[[string]$k] = $rec }
             }
         }
 
         $icParams = @{
-            ComputerName  = Get-WinRMTargetNames -Records $alive
+            ComputerName  = Get-WinRMTargetNames -Records $aliveRemote
             ScriptBlock   = $script:RemoteInventoryBlock
             ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$doSw, [bool]$doHw, [bool]$doRoles)
             ThrottleLimit = $ThrottleLimit
@@ -2556,21 +4104,21 @@ if (-not $SkipLiveInventory) {
         $winRmCaught = $null
         $winRmStart = Get-Date
         try { $raw = @(Invoke-Command @icParams) } catch { $winRmCaught = $_.Exception.Message; $raw = @() }
-        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $alive.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
+        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $aliveRemote.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
 
-        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $alive.Count -AlreadyDone 0
+        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone 0
         Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
         if ($winRmDone -eq 0) {
             Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
         }
 
         $sslRetry = New-Object System.Collections.Generic.List[object]
-        foreach ($rec in $alive) {
+        foreach ($rec in $aliveRemote) {
             if (-not $rec.InventoryMethod) { $sslRetry.Add($rec) }
         }
         if ($sslRetry.Count -gt 0 -and -not $WinRMUseSSL) {
             Write-Host ("Retrying {0} host(s) over WinRM HTTPS, ignoring certificate errors..." -f $sslRetry.Count) -ForegroundColor Yellow
-            Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $alive.Count -Item 'HTTPS retry (skip certificate checks)'
+            Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $aliveRemote.Count -Item 'HTTPS retry (skip certificate checks)'
             $icSsl = [hashtable]$icParams.Clone()
             $icSsl['ComputerName'] = Get-WinRMTargetNames -Records $sslRetry
             $icSsl['UseSSL'] = $true
@@ -2580,23 +4128,29 @@ if (-not $SkipLiveInventory) {
             $winRmCaught = $null
             try { $rawSsl = @(Invoke-Command @icSsl) } catch { $winRmCaught = $_.Exception.Message; $rawSsl = @() }
             $beforeRetry = $winRmDone
-            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $alive.Count -AlreadyDone $winRmDone
+            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone $winRmDone
             Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
             if ($winRmDone -eq $beforeRetry) {
                 Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
             }
         }
 
-        Complete-RunStage -Name 'WinRM inventory' -Detail ("{0}/{1} host(s) via WinRM" -f $winRmDone, $alive.Count)
+        Complete-RunStage -Name 'WinRM inventory' -Detail ("{0}/{1} host(s) via WinRM" -f $winRmDone, $aliveRemote.Count)
+    } else {
+        Write-RunStage -Name 'WinRM inventory' -Detail $(if ($aliveRemote.Count -eq 0) { 'no remaining hosts' } else { 'no reachable hosts' })
+        Complete-RunStage -Name 'WinRM inventory' -Detail 'skipped'
+    }
 
-        $fallback = New-Object System.Collections.Generic.List[object]
-        foreach ($rec in $alive) {
-            if (-not $rec.InventoryMethod) { $fallback.Add($rec) }
-        }
-        Write-RunStage -Name 'Fallback inventory' -Detail $(if ($fallback.Count -gt 0) { "{0} host(s) via WMI / Remote Registry" -f $fallback.Count } else { 'none needed' })
-        if ($fallback.Count -gt 0) {
-            Write-Host ("WinRM failed on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
-        }
+    $fallback = New-Object System.Collections.Generic.List[object]
+    foreach ($rec in $alive) {
+        if (-not $rec.InventoryMethod) { $fallback.Add($rec) }
+    }
+    if ($SkipRemoteFallback) {
+        Write-RunStage -Name 'Fallback inventory' -Detail 'skipped (-SkipRemoteFallback)'
+        Complete-RunStage -Name 'Fallback inventory' -Detail 'skipped'
+    } elseif ($fallback.Count -gt 0 -and ($doSw -or $doHw -or $doRoles)) {
+        Write-RunStage -Name 'Fallback inventory' -Detail ("{0} host(s) via WMI / Remote Registry" -f $fallback.Count)
+        Write-Host ("WinRM/local inventory missing on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
         $fbIndex = 0
         foreach ($rec in $fallback) {
             $fbIndex++
@@ -2612,19 +4166,17 @@ if (-not $SkipLiveInventory) {
             elseif ($roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'WMI' }
             if (-not $hwOk -and -not $swOk -and -not $roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
         }
-
-        foreach ($rec in $alive) {
-            if (-not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
-        }
         Complete-RunStage -Name 'Fallback inventory' -Detail ("{0} host(s)" -f $fallback.Count)
     } else {
-        Write-RunStage -Name 'WinRM inventory' -Detail 'no reachable hosts'
-        Complete-RunStage -Name 'WinRM inventory' -Detail 'skipped'
-        Write-RunStage -Name 'Fallback inventory' -Detail 'no reachable hosts'
+        Write-RunStage -Name 'Fallback inventory' -Detail $(if ($fallback.Count -eq 0) { 'none needed' } else { 'no reachable hosts' })
         Complete-RunStage -Name 'Fallback inventory' -Detail 'skipped'
     }
+
+    foreach ($rec in $alive) {
+        if (-not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
+    }
 } else {
-    Write-Host 'Live inventory skipped.' -ForegroundColor Yellow
+    Write-Host 'Live ping / WinRM inventory skipped.' -ForegroundColor Yellow
 }
 
 if ($script:WinRMSessionOption) {
@@ -2644,6 +4196,7 @@ if (-not (Test-Path -LiteralPath $OutputFolder)) {
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $domainTag = if ($Domain) { ($Domain -replace '[^A-Za-z0-9\.\-]', '_') } else { 'report' }
 $excelPath  = Join-Path $OutputFolder ("ServerInventory_{0}_{1}.xlsx" -f $domainTag, $stamp)
+$jsonPath   = Join-Path $OutputFolder ("ServerInventory_{0}_{1}.json" -f $domainTag, $stamp)
 $compCsvOut = Join-Path $OutputFolder ("Computers_{0}_{1}.csv" -f $domainTag, $stamp)
 $invCsvOut  = Join-Path $OutputFolder ("SoftwareInventory_{0}_{1}.csv" -f $domainTag, $stamp)
 $rolesCsvOut = Join-Path $OutputFolder ("RolesInventory_{0}_{1}.csv" -f $domainTag, $stamp)
@@ -2655,18 +4208,25 @@ foreach ($h in $extraHeaders) {
     if (-not ($exportColumns | Where-Object { $_ -ieq $h })) { [void]$exportColumns.Add($h) }
 }
 
-Update-RunProgress -Stage 'Write reports' -Current 1 -Total 6 -Item 'Computers CSV'
-$records | Select-Object -Property @($exportColumns.ToArray() + @('Target')) |
-    Export-Csv -Path $compCsvOut -NoTypeInformation -Encoding UTF8
-
-Update-RunProgress -Stage 'Write reports' -Current 2 -Total 6 -Item 'Software CSV'
-$software | Export-Csv -Path $invCsvOut -NoTypeInformation -Encoding UTF8
-
+$computerExportCols = @($exportColumns.ToArray() + @('Target'))
+$swNames = @(
+    'ComputerName', 'DNSHostName', 'IPAddress', 'OperatingSystem',
+    'DisplayName', 'DisplayVersion', 'Publisher', 'InstallDate',
+    'InstallLocation', 'Architecture', 'KeyName', 'Method', 'CollectedUtc'
+)
 $roleColNames = @(
     'ComputerName', 'DNSHostName', 'IPAddress', 'OperatingSystem',
-    'Name', 'DisplayName', 'FeatureType', 'Parent', 'Path', 'InstallState', 'Method'
+    'Name', 'DisplayName', 'FeatureType', 'Parent', 'Path', 'InstallState', 'Method', 'CollectedUtc'
 )
-Update-RunProgress -Stage 'Write reports' -Current 3 -Total 6 -Item 'Roles CSV'
+
+Update-RunProgress -Stage 'Write reports' -Current 1 -Total 7 -Item 'Computers CSV'
+$records | Select-Object -Property $computerExportCols |
+    Export-Csv -Path $compCsvOut -NoTypeInformation -Encoding UTF8
+
+Update-RunProgress -Stage 'Write reports' -Current 2 -Total 7 -Item 'Software CSV'
+$software | Export-Csv -Path $invCsvOut -NoTypeInformation -Encoding UTF8
+
+Update-RunProgress -Stage 'Write reports' -Current 3 -Total 7 -Item 'Roles CSV'
 $roles | Export-Csv -Path $rolesCsvOut -NoTypeInformation -Encoding UTF8
 
 $statusRows = @(
@@ -2686,8 +4246,98 @@ $statusRows = @(
         }
     }
 )
-Update-RunProgress -Stage 'Write reports' -Current 4 -Total 6 -Item 'Status CSV'
+Update-RunProgress -Stage 'Write reports' -Current 4 -Total 7 -Item 'Status CSV'
 $statusRows | Export-Csv -Path $statusCsvOut -NoTypeInformation -Encoding UTF8
+
+$pingOk   = @($records | Where-Object { $_.Ping -eq 'Success' }).Count
+$invOk    = @($records | Where-Object { Test-InventorySucceeded $_ }).Count
+$invFail  = @($records | Where-Object { $_.InventoryMethod -eq 'Failed' }).Count
+$localN   = @($records | Where-Object { $_.InventoryMethod -eq 'Local' }).Count
+$enabledN = @($records | Where-Object { (Convert-ToBool $_.Enabled) -eq $true }).Count
+$serverN  = @($records | Where-Object { Test-IsServerObject $_ }).Count
+
+$jsonOk = $false
+try {
+    Update-RunProgress -Stage 'Write reports' -Current 5 -Total 7 -Item 'JSON'
+    $jsonSwCols = @(
+        'DisplayName', 'DisplayVersion', 'Publisher', 'InstallDate',
+        'InstallLocation', 'Architecture', 'KeyName', 'Method', 'CollectedUtc'
+    )
+    $jsonRoleCols = @(
+        'Name', 'DisplayName', 'FeatureType', 'Parent', 'Path', 'InstallState', 'Method', 'CollectedUtc'
+    )
+    $swIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in $software) {
+        $row = Select-ExportObject -InputObject $s -Columns $jsonSwCols
+        Add-JsonChildIndex $swIndex ([string]$s.ComputerName) $row
+        if ($s.DNSHostName -and [string]$s.DNSHostName -ne [string]$s.ComputerName) {
+            Add-JsonChildIndex $swIndex ([string]$s.DNSHostName) $row
+        }
+    }
+    $roleIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($role in $roles) {
+        $row = Select-ExportObject -InputObject $role -Columns $jsonRoleCols
+        Add-JsonChildIndex $roleIndex ([string]$role.ComputerName) $row
+        if ($role.DNSHostName -and [string]$role.DNSHostName -ne [string]$role.ComputerName) {
+            Add-JsonChildIndex $roleIndex ([string]$role.DNSHostName) $row
+        }
+    }
+    $jsonComputers = New-Object System.Collections.ArrayList
+    foreach ($r in $records) {
+        $obj = Select-ExportObject -InputObject $r -Columns $computerExportCols
+        $keys = @(
+            [string]$r.Name
+            [string]$r.DNSHostName
+            [string]$r.Target
+        )
+        Add-Member -InputObject $obj -NotePropertyName 'software' -NotePropertyValue (Get-JsonChildRows $swIndex $keys) -Force
+        Add-Member -InputObject $obj -NotePropertyName 'roles' -NotePropertyValue (Get-JsonChildRows $roleIndex $keys) -Force
+        [void]$jsonComputers.Add($obj)
+    }
+    $jsonPayload = [ordered]@{
+        schemaVersion = '1.1'
+        kind          = 'ServerInventoryReport'
+        generated     = (Format-JsonDate (Get-Date))
+        summary       = [ordered]@{
+            Generated                 = (Format-JsonDate (Get-Date))
+            Runtime                   = (Format-Duration ((Get-Date) - $script:RunStart))
+            Source                    = $sourceLabel
+            Domain                    = $Domain
+            DomainController          = $Server
+            CsvKeyField               = $CsvKeyField
+            SearchBase                = $SearchBase
+            ControlFile               = $script:ControlFileUsed
+            LocalInventoryPath        = $LocalInventoryPath
+            Computers                 = $records.Count
+            Enabled                   = $enabledN
+            Servers                   = $serverN
+            PingSuccess               = $pingOk
+            Inventoried               = $invOk
+            LocalInventoried          = $localN
+            PingedButFailed           = $invFail
+            SoftwareRows              = $software.Count
+            RoleRows                  = $roles.Count
+            ServersOnly               = [bool]$ServersOnly
+            EnabledOnly               = [bool]$EnabledOnly
+            SkipAdLookup              = [bool]$SkipAdLookup
+            SkipReplicationMetadata   = [bool]$SkipReplicationMetadata
+            SkipLiveInventory         = [bool]$SkipLiveInventory
+            SkipWinRM                 = [bool]$SkipWinRM
+            SkipRemoteFallback        = [bool]$SkipRemoteFallback
+            SkipRolesInventory        = [bool]$SkipRolesInventory
+        }
+        control       = [ordered]@{
+            file      = $script:ControlFileUsed
+            variables = $script:ControlVariables
+        }
+        computers     = (New-JsonArray $jsonComputers)
+    }
+    Write-Utf8File -Path $jsonPath -Content (ConvertTo-Utf8Json $jsonPayload)
+    $jsonOk = $true
+    Write-Host "Wrote JSON $jsonPath" -ForegroundColor Green
+} catch {
+    Write-Warning "JSON export failed: $($_.Exception.Message)"
+}
 
 $excelOk = $false
 try {
@@ -2712,7 +4362,7 @@ try {
         $ws.DeleteRow(2, $ws.Dimension.End.Row - 1)
     }
 
-    Update-RunProgress -Stage 'Write reports' -Current 5 -Total 6 -Item 'Excel Computers sheet'
+    Update-RunProgress -Stage 'Write reports' -Current 6 -Total 7 -Item 'Excel Computers sheet'
     Write-Host 'Writing Computers worksheet...' -ForegroundColor Cyan
     $colNames = @($exportColumns)
     # Keep template header cells 1-15; fill / extend the rest
@@ -2731,7 +4381,7 @@ try {
     foreach ($r in $records) {
         $writeIndex++
         if ($writeIndex % 10 -eq 0 -or $writeIndex -eq $totalWrite -or $writeIndex -eq 1) {
-            Update-RunProgress -Stage 'Write reports' -Current 5 -Total 6 -Item $r.Name -Stats ("Excel row $writeIndex/$totalWrite")
+            Update-RunProgress -Stage 'Write reports' -Current 6 -Total 7 -Item $r.Name -Stats ("Excel row $writeIndex/$totalWrite")
         }
         for ($c = 0; $c -lt $colNames.Count; $c++) {
             $name = $colNames[$c]
@@ -2742,7 +4392,7 @@ try {
         }
         $rowIndex++
     }
-    Update-RunProgress -Stage 'Write reports' -Current 6 -Total 6 -Item 'Excel save'
+    Update-RunProgress -Stage 'Write reports' -Current 7 -Total 7 -Item 'Excel save'
 
     for ($c = 0; $c -lt $colNames.Count; $c++) {
         if ($script:DateColumns -notcontains $colNames[$c]) { continue }
@@ -2764,11 +4414,6 @@ try {
         $ws.Cells["A1:${lastColLetter}${lastRow}"].AutoFilter = $true
     } catch { }
 
-    $swNames = @(
-        'ComputerName', 'DNSHostName', 'IPAddress', 'OperatingSystem',
-        'DisplayName', 'DisplayVersion', 'Publisher', 'InstallDate',
-        'InstallLocation', 'Architecture', 'KeyName', 'Method'
-    )
     $existingSoft = $package.Workbook.Worksheets['SoftwareInventory']
     if ($existingSoft) { $package.Workbook.Worksheets.Delete('SoftwareInventory') }
     $wsSoft = $package.Workbook.Worksheets.Add('SoftwareInventory')
@@ -2784,12 +4429,6 @@ try {
     if ($existingStatus) { $package.Workbook.Worksheets.Delete('ServerStatus') }
     $wsStatus = $package.Workbook.Worksheets.Add('ServerStatus')
     Write-WorksheetFromObjects -Worksheet $wsStatus -Objects $statusRows -Columns $stNames -DateColumns @() -ActivityName 'Writing status rows'
-
-    $pingOk   = @($records | Where-Object { $_.Ping -eq 'Success' }).Count
-    $invOk    = @($records | Where-Object { $_.InventoryMethod -eq 'WinRM' -or $_.InventoryMethod -like '*RemoteRegistry*' -or $_.InventoryMethod -eq 'WMI' }).Count
-    $invFail  = @($records | Where-Object { $_.InventoryMethod -eq 'Failed' }).Count
-    $enabledN = @($records | Where-Object { (Convert-ToBool $_.Enabled) -eq $true }).Count
-    $serverN  = @($records | Where-Object { Test-IsServerObject $_ }).Count
 
     $existingSum = $package.Workbook.Worksheets['Summary']
     if ($existingSum) { $package.Workbook.Worksheets.Delete('Summary') }
@@ -2807,6 +4446,7 @@ try {
         [PSCustomObject]@{ Property = 'Servers';                Value = $serverN }
         [PSCustomObject]@{ Property = 'PingSuccess';            Value = $pingOk }
         [PSCustomObject]@{ Property = 'Inventoried';            Value = $invOk }
+        [PSCustomObject]@{ Property = 'LocalInventoried';       Value = $localN }
         [PSCustomObject]@{ Property = 'PingedButFailed';        Value = $invFail }
         [PSCustomObject]@{ Property = 'SoftwareRows';           Value = $software.Count }
         [PSCustomObject]@{ Property = 'RoleRows';               Value = $roles.Count }
@@ -2815,8 +4455,13 @@ try {
         [PSCustomObject]@{ Property = 'SkipAdLookup';           Value = [bool]$SkipAdLookup }
         [PSCustomObject]@{ Property = 'SkipReplicationMetadata'; Value = [bool]$SkipReplicationMetadata }
         [PSCustomObject]@{ Property = 'SkipLiveInventory';      Value = [bool]$SkipLiveInventory }
+        [PSCustomObject]@{ Property = 'SkipWinRM';              Value = [bool]$SkipWinRM }
+        [PSCustomObject]@{ Property = 'SkipRemoteFallback';     Value = [bool]$SkipRemoteFallback }
         [PSCustomObject]@{ Property = 'SkipRolesInventory';     Value = [bool]$SkipRolesInventory }
+        [PSCustomObject]@{ Property = 'ControlFile';            Value = $script:ControlFileUsed }
+        [PSCustomObject]@{ Property = 'LocalInventoryPath';     Value = $LocalInventoryPath }
         [PSCustomObject]@{ Property = 'Workbook';               Value = $excelPath }
+        [PSCustomObject]@{ Property = 'Json';                   Value = $jsonPath }
         [PSCustomObject]@{ Property = 'ComputersCsv';           Value = $compCsvOut }
         [PSCustomObject]@{ Property = 'SoftwareCsv';            Value = $invCsvOut }
         [PSCustomObject]@{ Property = 'RolesCsv';               Value = $rolesCsvOut }
@@ -2835,11 +4480,11 @@ try {
     }
 }
 
-Complete-RunStage -Name 'Write reports' -Detail $(if ($excelOk) { $excelPath } else { 'CSV only' })
+Complete-RunStage -Name 'Write reports' -Detail $(if ($excelOk) { $excelPath } elseif ($jsonOk) { $jsonPath } else { 'CSV only' })
 Stop-RunProgress
 
-$ok     = @($records | Where-Object { $_.InventoryMethod -eq 'WinRM' -or $_.InventoryMethod -like '*RemoteRegistry*' -or $_.InventoryMethod -eq 'WMI' }).Count
-$failed = @($records | Where-Object { $_.InventoryMethod -eq 'Failed' }).Count
+$ok     = $invOk
+$failed = $invFail
 $noPing = @($records | Where-Object { $_.Ping -ne 'Success' }).Count
 $runElapsed = Format-Duration ((Get-Date) - $script:RunStart)
 
@@ -2850,6 +4495,7 @@ if ($CsvKeyField) { Write-Host "CSV key field       : $CsvKeyField" }
 Write-Host "Computers in report : $($records.Count)"
 Write-Host "No ping reply       : $noPing"
 Write-Host "Inventoried         : $ok"
+Write-Host "From local JSON     : $localN"
 Write-Host "Pinged but failed   : $failed"
 Write-Host "Software rows       : $($software.Count)"
 Write-Host "Role rows           : $($roles.Count)"
@@ -2857,6 +4503,11 @@ Write-Host "Computers CSV       : $compCsvOut"
 Write-Host "Software CSV        : $invCsvOut"
 Write-Host "Roles CSV           : $rolesCsvOut"
 Write-Host "Status CSV          : $statusCsvOut"
+if ($jsonOk) {
+    Write-Host "JSON                : $jsonPath" -ForegroundColor Green
+} else {
+    Write-Host "JSON                : (not written)" -ForegroundColor Yellow
+}
 if ($excelOk) {
     Write-Host "Excel workbook      : $excelPath" -ForegroundColor Green
 } else {

@@ -1,0 +1,84 @@
+{
+  "schemaVersion": "1.1",
+  "kind": "LocalServerInventory",
+  "collected": "26-12-11",
+  "computer": {
+    "Name": "APP01",
+    "DNSHostName": "app01.contoso.com",
+    "Domain": "contoso.com",
+    "OperatingSystem": "Microsoft Windows Server 2022 Standard",
+    "OSVersion": "10.0.20348",
+    "OSArchitecture": "64-bit",
+    "DomainRole": "Member Server",
+    "Manufacturer": "VMware, Inc.",
+    "Model": "VMware Virtual Platform",
+    "SerialNumber": "VMware-42",
+    "BIOSVersion": "VMW71.00V",
+    "Processor": "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz",
+    "Cores": 4,
+    "LogicalProcessors": 8,
+    "RAMGB": 16.0,
+    "DiskC_SizeGB": 127.5,
+    "DiskC_FreeGB": 64.2,
+    "LastBootTime": "26-12-01",
+    "UptimeDays": 10.2,
+    "LiveIPs": "10.10.10.21",
+    "MACAddress": "00:50:56:AA:BB:CC",
+    "HotfixCount": 42,
+    "Shares": "Apps",
+    "InstalledRoles": "Web-Server",
+    "WindowsFeatures": "Web-Server; Web-Default-Doc; NET-Framework-45-Core",
+    "RoleCount": 1,
+    "FeatureCount": 3,
+    "AppCount": 2,
+    "InventoryMethod": "Local",
+    "InventoryError": "",
+    "Collected": "26-12-11",
+    "software": [
+      {
+        "DisplayName": "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+        "DisplayVersion": "14.36.32532.0",
+        "Publisher": "Microsoft Corporation",
+        "InstallDate": "24-01-15",
+        "InstallLocation": "",
+        "Architecture": "x64",
+        "KeyName": "{C77E2D8A-1E1C-4B8B-9E0A-1A2B3C4D5E6F}"
+      },
+      {
+        "DisplayName": "7-Zip 23.01 (x64)",
+        "DisplayVersion": "23.01",
+        "Publisher": "Igor Pavlov",
+        "InstallDate": "24-03-02",
+        "InstallLocation": "C:\\Program Files\\7-Zip\\",
+        "Architecture": "x64",
+        "KeyName": "7-Zip"
+      }
+    ],
+    "roles": [
+      {
+        "Name": "Web-Server",
+        "DisplayName": "Web Server (IIS)",
+        "FeatureType": "Role",
+        "Parent": "",
+        "Path": "Web Server (IIS)",
+        "InstallState": "Installed"
+      },
+      {
+        "Name": "Web-Default-Doc",
+        "DisplayName": "Default Document",
+        "FeatureType": "Role Service",
+        "Parent": "Web-Server",
+        "Path": "Web Server (IIS)\\Web Server\\Common HTTP Features\\Default Document",
+        "InstallState": "Installed"
+      },
+      {
+        "Name": "NET-Framework-45-Core",
+        "DisplayName": ".NET Framework 4.8",
+        "FeatureType": "Feature",
+        "Parent": "",
+        "Path": ".NET Framework 4.8 Features\\.NET Framework 4.8",
+        "InstallState": "Installed"
+      }
+    ]
+  }
+}
