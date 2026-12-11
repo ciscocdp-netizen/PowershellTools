@@ -3232,14 +3232,14 @@ function Invoke-LocalInventoryCollect {
             $swCsv = Join-Path $destFolder ("{0}_Software.csv" -f $exportBase)
             $roleCsv = Join-Path $destFolder ("{0}_Roles.csv" -f $exportBase)
             try {
-                $swRows = @($softwareOut | Where-Object { $_ })
+                $swRows = @($softwareJson | Where-Object { $_ })
                 if ($swRows.Count -gt 0) {
                     $swRows | Export-Csv -LiteralPath $swCsv -NoTypeInformation -Encoding UTF8
                     Write-Host "Wrote $swCsv"
                 } else {
                     $swCsv = ''
                 }
-                $roleRowsCsv = @($rolesOut | Where-Object { $_ })
+                $roleRowsCsv = @($rolesJson | Where-Object { $_ })
                 if ($roleRowsCsv.Count -gt 0) {
                     $roleRowsCsv | Export-Csv -LiteralPath $roleCsv -NoTypeInformation -Encoding UTF8
                     Write-Host "Wrote $roleCsv"

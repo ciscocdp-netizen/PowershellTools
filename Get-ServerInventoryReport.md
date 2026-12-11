@@ -18,7 +18,7 @@ One timestamped Excel workbook, CSV copies, and a JSON file:
 
 The formatted template `ADComputerReportTemplateUAC.xlsx` is used for the Computers sheet. Extra columns are appended to the right so the original date highlighting still applies.
 
-Excel and CSV stay **flat** (the server name is on every software/role row). JSON nests `software` and `roles` **under each computer** so the server name appears once. All JSON dates use **YY-MM-DD**. Load JSON into Excel / Power Query, [ServerInventoryViewer.html](ServerInventoryViewer.html), or SQL Server `OPENJSON`.
+Excel and CSV stay **flat** (the server name is on every software/role row in the combined report). JSON nests `software` and `roles` **under each computer** so the server name appears once. Local collect Software/Roles CSV files omit the computer name (it is already in the file name). All JSON dates use **YY-MM-DD**. Load JSON into Excel / Power Query, [ServerInventoryViewer.html](ServerInventoryViewer.html), or SQL Server `OPENJSON`.
 
 ## Requirements
 
@@ -185,7 +185,7 @@ JSON is nested: the server name is on `computer` / each `computers[]` item once.
 
 **Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, then `software` or `roles`.
 
-**HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `<ServerName>_YY-MM-DD.json` and `ServerInventory_*.json` (one file or several). No web server is required.
+**HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `<ServerName>_YY-MM-DD.json` and `ServerInventory_*.json` (one file or several). Software and Roles tables do not repeat the computer name (that stays on Overview / Computers). No web server is required.
 
 **SQL Server:**
 
