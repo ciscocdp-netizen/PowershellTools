@@ -181,7 +181,7 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 
 ### Load JSON into Excel, HTML, or SQL
 
-JSON is nested: the server name is on `computer` / each `computers[]` item once. Software and roles sit under that computer. Dates are **YY-MM-DD** (for example `26-12-11`). Older files with top-level `software` / `roles` arrays and ISO timestamps still import.
+JSON is nested: the server name is on `computer` / each `computers[]` item once. Software and roles sit under that computer and **do not** repeat `ComputerName`. Dates are **YY-MM-DD** (for example `26-12-11`). Older files with top-level `software` / `roles` arrays and ISO timestamps still import.
 
 **Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, then `software` or `roles`.
 

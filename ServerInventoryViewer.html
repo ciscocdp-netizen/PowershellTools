@@ -308,9 +308,8 @@
       const software = [];
       const roles = [];
       computers.forEach((c) => {
-        const name = val(c, ["Name", "ComputerName"]);
-        arr(c.software).forEach((s) => software.push(Object.assign({ ComputerName: name }, s)));
-        arr(c.roles).forEach((r) => roles.push(Object.assign({ ComputerName: name }, r)));
+        arr(c.software).forEach((s) => software.push(s));
+        arr(c.roles).forEach((r) => roles.push(r));
       });
       return {
         software: software.length ? software : arr(fallbackSoftware),

@@ -31,8 +31,9 @@
            ServerStatus       - ping / inventory outcome per computer
            Summary            - run totals
          The JSON file nests software and roles under each computer so the
-         server name appears once. Dates are YY-MM-DD. CSV and Excel stay
-         flat (one row per application / role).
+         server name appears once; those child objects do not repeat
+         ComputerName. Dates are YY-MM-DD. CSV and Excel stay flat
+         (one row per application / role).
 
     CSV import is column-flexible. The sample Computers.csv headers are all
     recognised (Name, DNSHostName, Enabled, LastLogon, OperatingSystem, OU,
@@ -2324,6 +2325,74 @@ function ConvertFrom-Utf8JsonFile {
     }
 }
 
+function Test-JsonChildArrayName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return ($Name -eq 'software' -or $Name -eq 'roles')
+}
+
+function Test-JsonArrayName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    return @('software', 'roles', 'computers', 'status') -contains $Name
+}
+
+function Remove-JsonChildHostFields {
+    param($Plain)
+    if ($null -eq $Plain) { return $null }
+    if ($Plain -isnot [System.Collections.IDictionary]) { return $Plain }
+    $drop = @(
+        'ComputerName', 'Computer', 'DNSHostName', 'IPAddress',
+        'OperatingSystem', 'PSComputerName', 'Target'
+    )
+    $keysToDrop = @($Plain.Keys | Where-Object { $drop -contains [string]$_ })
+    foreach ($k in $keysToDrop) { $null = $Plain.Remove($k) }
+    return $Plain
+}
+
+function Convert-JsonChildCollection {
+    param($Plain)
+    $list = New-Object System.Collections.ArrayList
+    if ($null -ne $Plain) {
+        if ($Plain -is [System.Collections.IDictionary]) {
+            [void]$list.Add((Remove-JsonChildHostFields $Plain))
+        } elseif ($Plain -is [System.Collections.IEnumerable] -and $Plain -isnot [string]) {
+            foreach ($item in $Plain) {
+                [void]$list.Add((Remove-JsonChildHostFields $item))
+            }
+        } else {
+            [void]$list.Add((Remove-JsonChildHostFields $Plain))
+        }
+    }
+    Write-Output -NoEnumerate $list
+    return
+}
+
+function Convert-ToPlainNamedValue {
+    param([string]$Name, $Value)
+    $plain = Convert-ToPlainObject $Value
+    if (Test-JsonChildArrayName $Name) {
+        $children = Convert-JsonChildCollection $plain
+        Write-Output -NoEnumerate $children
+        return
+    }
+    if (Test-JsonArrayName $Name) {
+        $list = New-Object System.Collections.ArrayList
+        if ($null -ne $plain) {
+            if ($plain -is [System.Collections.IDictionary]) {
+                [void]$list.Add($plain)
+            } elseif ($plain -is [System.Collections.IEnumerable] -and $plain -isnot [string]) {
+                foreach ($item in $plain) { [void]$list.Add($item) }
+            } else {
+                [void]$list.Add($plain)
+            }
+        }
+        Write-Output -NoEnumerate $list
+        return
+    }
+    return $plain
+}
+
 function Convert-ToPlainObject {
     param($InputObject)
     if ($null -eq $InputObject) { return $null }
@@ -2343,7 +2412,8 @@ function Convert-ToPlainObject {
     if ($InputObject -is [System.Collections.IDictionary]) {
         $h = @{}
         foreach ($k in $InputObject.Keys) {
-            $h[[string]$k] = Convert-ToPlainObject $InputObject[$k]
+            $name = [string]$k
+            $h[$name] = Convert-ToPlainNamedValue -Name $name -Value $InputObject[$k]
         }
         return $h
     }
@@ -2360,7 +2430,7 @@ function Convert-ToPlainObject {
     foreach ($p in $InputObject.PSObject.Properties) {
         if ($p.Name -like '_*') { continue }
         if ($p.MemberType -ne 'NoteProperty' -and $p.MemberType -ne 'Property') { continue }
-        try { $h[$p.Name] = Convert-ToPlainObject $p.Value } catch { }
+        try { $h[$p.Name] = Convert-ToPlainNamedValue -Name $p.Name -Value $p.Value } catch { }
     }
     return $h
 }
@@ -2420,6 +2490,59 @@ function Format-JsonString {
     return $sb.ToString()
 }
 
+function Convert-PlainToCompactJson {
+    param($Plain)
+    if ($null -eq $Plain) { return 'null' }
+    if ($Plain -is [string]) {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('"')
+        foreach ($ch in $Plain.ToCharArray()) {
+            switch ($ch) {
+                '"' { [void]$sb.Append('\"') }
+                '\' { [void]$sb.Append('\\') }
+                "`b" { [void]$sb.Append('\b') }
+                "`f" { [void]$sb.Append('\f') }
+                "`n" { [void]$sb.Append('\n') }
+                "`r" { [void]$sb.Append('\r') }
+                "`t" { [void]$sb.Append('\t') }
+                default {
+                    $code = [int]$ch
+                    if ($code -lt 32) { [void]$sb.Append(('\u{0:x4}' -f $code)) }
+                    else { [void]$sb.Append($ch) }
+                }
+            }
+        }
+        [void]$sb.Append('"')
+        return $sb.ToString()
+    }
+    if ($Plain -is [bool]) {
+        if ($Plain) { return 'true' } else { return 'false' }
+    }
+    if ($Plain -is [byte] -or $Plain -is [int16] -or $Plain -is [uint16] -or
+        $Plain -is [int] -or $Plain -is [uint32] -or $Plain -is [int64] -or
+        $Plain -is [uint64] -or $Plain -is [double] -or $Plain -is [decimal] -or
+        $Plain -is [single]) {
+        return ([string]$Plain)
+    }
+    if ($Plain -is [System.Collections.IDictionary]) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($k in $Plain.Keys) {
+            $keyJson = Convert-PlainToCompactJson ([string]$k)
+            $valJson = Convert-PlainToCompactJson $Plain[$k]
+            [void]$parts.Add($keyJson + ':' + $valJson)
+        }
+        return '{' + ($parts -join ',') + '}'
+    }
+    if ($Plain -is [System.Collections.IEnumerable]) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($item in $Plain) {
+            [void]$parts.Add((Convert-PlainToCompactJson $item))
+        }
+        return '[' + ($parts -join ',') + ']'
+    }
+    return (Convert-PlainToCompactJson ([string]$Plain))
+}
+
 function ConvertTo-Utf8Json {
     param($InputObject)
     $plain = Convert-ToPlainObject $InputObject
@@ -2431,7 +2554,7 @@ function ConvertTo-Utf8Json {
         $ser.RecursionLimit = 100
         $json = $ser.Serialize($plain)
     } catch {
-        $json = ConvertTo-Json -InputObject $plain -Depth 12
+        $json = Convert-PlainToCompactJson $plain
     }
     return (Format-JsonString $json)
 }
