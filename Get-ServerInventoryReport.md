@@ -119,10 +119,14 @@ Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each 
 ```
 
 ```powershell
-# Collect this server and write JSON to the share
+# No control file: pass the share on the command line
 .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
 
-# Daily SYSTEM task (run elevated). The control file holds SharePath.
+# With a control file (SharePath lives in the JSON)
+.\Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile .\ServerInventory.control.json
+
+# Daily SYSTEM task, either style (run elevated)
+.\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -SharePath '\\fileserver\ServerInventory$' -RunNow
 .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json -RunNow
 ```
 
@@ -130,7 +134,9 @@ Give SYSTEM (or a gMSA) write access to the share. The combined report reads the
 
 A sample snapshot is in `samples/LocalInventory.sample.json`.
 
-## JSON control file
+## JSON control file (optional)
+
+The control file is optional. `-SharePath` on the command line is enough. Command-line values override the file when both are present.
 
 For local collect the file only needs the share path. No domain.
 

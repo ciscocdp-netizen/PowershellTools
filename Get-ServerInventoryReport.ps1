@@ -133,8 +133,9 @@
     With -CollectLocal, write Computers / Software / Roles CSV copies.
 
 .PARAMETER RegisterScheduledTask
-    Install a daily SYSTEM task that runs this script with -CollectLocal
-    and -ControlFile, then exit.
+    Install a daily SYSTEM task that runs this script with -CollectLocal,
+    then exit. Uses -ControlFile when you pass one; otherwise the task
+    command line includes -SharePath.
 
 .PARAMETER UnregisterScheduledTask
     Remove the scheduled task named by -TaskName and exit.
@@ -195,21 +196,29 @@
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
-    On a server: collect this box and write JSON to the share. No domain prompt.
+    On a server, no control file: collect this box and write JSON to the share.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile .\ServerInventory.control.json
+    Same collect, with SharePath (and DailyAt) read from the control file.
+
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -SharePath '\\fileserver\ServerInventory$' -RunNow
+    Daily SYSTEM task with no control file; the task command line has -SharePath.
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json -RunNow
-    Install a daily SYSTEM task that runs -CollectLocal using the control file.
+    Daily SYSTEM task that runs -CollectLocal using the control file.
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -ControlFile .\ServerInventory.control.json
     Non-interactive combined report from the JSON control file.
 
 .PARAMETER ControlFile
-    Path to a small JSON file. For local collect it only needs SharePath
-    (the UNC folder). If omitted, the script loads ServerInventory.control.json
-    from the script directory or %ProgramData%\ServerInventory when present.
-    Command-line values override it.
+    Optional. For local collect it only needs SharePath. You can omit it and
+    pass -SharePath instead. If omitted, ServerInventory.control.json is still
+    loaded when it sits next to the script or under %ProgramData%\ServerInventory.
+    Command-line values override the file.
 
 .PARAMETER WriteControlFile
     Write (or refresh) a control JSON with the current settings and exit.
@@ -2834,7 +2843,10 @@ function Get-LocalCollectTaskArguments {
         [void]$parts.Add('-OutputFolder')
         [void]$parts.Add((Get-QuotedArg $OutputFolder))
     }
-    if ($script:BoundParams.ContainsKey('SharePath') -and $SharePath) {
+    $includeShare = $SharePath -and (
+        (-not $ControlPath) -or $script:BoundParams.ContainsKey('SharePath')
+    )
+    if ($includeShare) {
         [void]$parts.Add('-SharePath')
         [void]$parts.Add((Get-QuotedArg $SharePath))
     }
@@ -3170,7 +3182,7 @@ if ($resolvedControl -and (Test-Path -LiteralPath $resolvedControl)) {
         $script:ReportOutputFolder = $OutputFolder
     }
     Write-Host "Control file      : $resolvedControl" -ForegroundColor Cyan
-} elseif ($ControlFile -and -not $WriteControlFile) {
+} elseif ($ControlFile -and -not $WriteControlFile -and -not $RegisterScheduledTask) {
     throw "Control file not found: $ControlFile"
 }
 
@@ -3201,20 +3213,19 @@ if ($RegisterScheduledTask) {
     if ([string]::IsNullOrWhiteSpace($scriptPath)) { $scriptPath = $MyInvocation.MyCommand.Path }
     if ([string]::IsNullOrWhiteSpace($scriptPath)) { $scriptPath = Join-Path $ScriptDir 'Get-ServerInventoryReport.ps1' }
     $taskControl = $script:ControlFileUsed
-    if ([string]::IsNullOrWhiteSpace($taskControl)) {
-        $ctlDir = $OutputFolder
-        if ([string]::IsNullOrWhiteSpace($ctlDir) -and $env:ProgramData) {
-            $ctlDir = Join-Path $env:ProgramData 'ServerInventory'
+    if ([string]::IsNullOrWhiteSpace($taskControl) -and $ControlFile) {
+        $taskControl = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir -ForWrite
+    }
+    if ($taskControl) {
+        $taskParent = Split-Path -Parent $taskControl
+        if ($taskParent -and -not (Test-Path -LiteralPath $taskParent)) {
+            New-Item -ItemType Directory -Path $taskParent -Force | Out-Null
         }
-        if ([string]::IsNullOrWhiteSpace($ctlDir)) { $ctlDir = $ScriptDir }
-        $taskControl = Join-Path $ctlDir 'ServerInventory.control.json'
+        Write-Utf8File -Path $taskControl -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
+        Write-Host "Control file      : $taskControl" -ForegroundColor Cyan
+    } else {
+        Write-Host 'Control file      : none (using command-line -SharePath)' -ForegroundColor Cyan
     }
-    $taskParent = Split-Path -Parent $taskControl
-    if ($taskParent -and -not (Test-Path -LiteralPath $taskParent)) {
-        New-Item -ItemType Directory -Path $taskParent -Force | Out-Null
-    }
-    Write-Utf8File -Path $taskControl -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
-    Write-Host "Control file      : $taskControl" -ForegroundColor Cyan
     Register-LocalInventoryTask -Name $TaskName -ScriptPath $scriptPath -At $DailyAt -StartNow ([bool]$RunNow) -ControlPath $taskControl
     return
 }
