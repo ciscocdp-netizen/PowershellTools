@@ -112,7 +112,7 @@ Disabled / stale objects stay in the Computers sheet with their AD/CSV data; the
 
 ## Local collector (scheduled task)
 
-Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each server and run `-CollectLocal`. It reads this computer only (no domain, no AD, no WinRM) and writes JSON **directly** to the network share:
+Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each server and run `-CollectLocal`. That mode **never prompts**: it collects this computer (no domain, no AD, no WinRM) and writes JSON **directly** to the network share, then exits. The scheduled task uses `-NonInteractive -CollectLocal`.
 
 ```
 \\fileserver\ServerInventory$\LocalInventory_<COMPUTERNAME>.json

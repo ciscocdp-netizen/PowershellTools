@@ -118,9 +118,9 @@
     roles, and hardware from JSON instead of WinRM.
 
 .PARAMETER CollectLocal
-    Collect hardware, software, and Windows roles from this computer only.
-    No domain, AD, ping, or WinRM. Writes LocalInventory_<COMPUTERNAME>.json
-    to -SharePath (or the control file SharePath) and exits.
+    Non-interactive collect on this computer only (scheduled-task mode).
+    No prompts, no domain, no AD, no WinRM. Writes
+    LocalInventory_<COMPUTERNAME>.json to -SharePath and exits.
 
 .PARAMETER SharePath
     Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
@@ -228,8 +228,8 @@
                   ImportExcel module (Excel output; CSV copies are always written)
     PowerShell  : 5.1
     Template    : ADComputerReportTemplateUAC.xlsx beside this script
-    Local JSON  : this script -CollectLocal (scheduled task on each host)
-    Control     : ServerInventory.control.json (SharePath is enough for local collect)
+    Local JSON  : -CollectLocal is non-interactive (scheduled task: collect, write JSON, exit)
+    Control     : optional; SharePath on the command line is enough
 #>
 
 [CmdletBinding()]
@@ -322,6 +322,8 @@ $script:ControlObject = $null
 $script:ReportOutputFolder = ''
 $script:CollectorMode = $false
 $script:CollectShareFailed = $false
+$script:NonInteractiveHost = $false
+$script:NonInteractiveHostChecked = $false
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1018,7 +1020,31 @@ function Add-ReplicationMetadataToRecord {
     }
 }
 
+function Test-NonInteractiveHost {
+    if ($script:NonInteractiveHostChecked) { return [bool]$script:NonInteractiveHost }
+    $ni = $false
+    try {
+        if (-not [Environment]::UserInteractive) { $ni = $true }
+    } catch { }
+    if (-not $ni) {
+        foreach ($a in [Environment]::GetCommandLineArgs()) {
+            if ($a -eq '-NonInteractive' -or $a -eq '-noninteractive') { $ni = $true; break }
+        }
+    }
+    if (-not $ni) {
+        try {
+            if ([Console]::IsInputRedirected) { $ni = $true }
+        } catch { }
+    }
+    $script:NonInteractiveHost = $ni
+    $script:NonInteractiveHostChecked = $true
+    return $ni
+}
+
 function Get-CsvPathInteractive {
+    if (Test-NonInteractiveHost) {
+        throw 'No interactive console. Pass -ComputerCsv or use -CollectLocal to inventory this server.'
+    }
     $path = $null
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
@@ -1038,6 +1064,7 @@ function Get-CsvPathInteractive {
 
 function Confirm-Yes {
     param([string]$Prompt, [bool]$DefaultYes = $true)
+    if (Test-NonInteractiveHost) { return $DefaultYes }
     $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
     $a = Read-Host "$Prompt [$hint]"
     if ([string]::IsNullOrWhiteSpace($a)) { return $DefaultYes }
@@ -1262,6 +1289,10 @@ function Resolve-DomainControllerName {
 
 function Select-DomainInteractive {
     param([string]$Current)
+
+    if (Test-NonInteractiveHost) {
+        throw 'No interactive console. Pass -Domain for a report, or use -CollectLocal to inventory this server (no domain needed).'
+    }
 
     $domains = @(Get-ForestDomainNames)
     Write-Host ''
@@ -3197,6 +3228,20 @@ if ($WriteControlFile) {
     return
 }
 
+$wantsReport = $false
+foreach ($n in @('ComputerCsv', 'ComputerName', 'SearchBase', 'Domain')) {
+    if ($script:BoundParams.ContainsKey($n)) { $wantsReport = $true; break }
+}
+if (-not $CollectLocal -and -not $RegisterScheduledTask -and -not $UnregisterScheduledTask -and -not $WriteControlFile) {
+    if ((Test-NonInteractiveHost) -and -not $wantsReport -and -not [string]::IsNullOrWhiteSpace($SharePath)) {
+        $CollectLocal = $true
+        $collectorMode = $true
+        $script:CollectorMode = $true
+    } elseif ((Test-NonInteractiveHost) -and -not $wantsReport) {
+        throw "No interactive console. For a scheduled task pass -CollectLocal and -SharePath (or a control file with SharePath). The script will not prompt."
+    }
+}
+
 if ($collectorMode -and -not $UnregisterScheduledTask -and -not $WriteControlFile) {
     if ([string]::IsNullOrWhiteSpace($SharePath) -and [string]::IsNullOrWhiteSpace($OutputFolder)) {
         throw "Local collect writes JSON to a network share. Pass -SharePath '\\\\server\\share' or put SharePath in the control file."
@@ -3258,6 +3303,10 @@ elseif ($ComputerName) { $source = 'Names' }
 elseif ((Test-ParamProvided 'SearchBase') -or $SearchBase) { $source = 'AD' }
 
 $fullWizard = ($source -eq 'Interactive')
+
+if ((Test-NonInteractiveHost) -and $source -eq 'Interactive') {
+    throw "No interactive console. For a scheduled task pass -CollectLocal and -SharePath. The script will not prompt."
+}
 
 if ($source -eq 'Interactive') {
     Write-Host ''
@@ -3562,11 +3611,16 @@ if ($adAvailable -and -not $SkipAdLookup -and ($source -eq 'Csv' -or $source -eq
     }
 
     if ($script:AdLookupUnavailable -and $script:AdLookupKind -eq 'Auth' -and -not $Credential) {
+        if (Test-NonInteractiveHost) {
+            Write-Warning "AD on $Server rejected the current logon. Pass -Credential; will not prompt."
+            $retryCred = $null
+        } else {
         Write-Host ''
         Write-Host "AD on $Server rejected the current logon. Enter credentials for $Domain," -ForegroundColor Yellow
         Write-Host 'or cancel to continue using CSV data only (no AD enrichment).' -ForegroundColor Yellow
         $retryCred = $null
         try { $retryCred = Get-Credential -Message "Credentials for $Domain" } catch { $retryCred = $null }
+        }
         if ($retryCred) {
             $Credential = $retryCred
             $adParamsBase['Credential'] = $Credential

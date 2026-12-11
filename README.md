@@ -11,7 +11,7 @@ Collection of Windows administration scripts.
 - Or query Active Directory / pass computer names
 - Output: Excel workbook from `ADComputerReportTemplateUAC.xlsx`, CSV copies, and JSON (Excel / HTML / SQL)
 
-When WinRM is blocked, run the same script with **`-CollectLocal`** on each server. It inventories **this box only** (no domain) and writes `LocalInventory_<COMPUTERNAME>.json` to a network share. Pass **`-SharePath`** on the command line, or use an optional control file that only needs `SharePath`. The combined report reads that same folder.
+When WinRM is blocked, run the same script with **`-CollectLocal`** on each server (including as a scheduled task). That mode is non-interactive: it inventories **this box only** and writes `LocalInventory_<COMPUTERNAME>.json` to a network share, then exits. Pass **`-SharePath`** on the command line, or use an optional control file that only needs `SharePath`. The combined report reads that same folder.
 
 Sample control file: `samples/ServerInventory.control.json`.
 
