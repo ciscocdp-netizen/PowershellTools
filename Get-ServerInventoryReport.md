@@ -173,7 +173,7 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 **Local collect** (`-CollectLocal`, writes to `-SharePath`):
 
 - `LocalInventory_<COMPUTERNAME>.json` on the network share
-- `Computers_<COMPUTERNAME>.csv`, `SoftwareInventory_<COMPUTERNAME>.csv`, and `RolesInventory_<COMPUTERNAME>.csv` in the same folder
+- `SoftwareInventory_<COMPUTERNAME>.csv` and `RolesInventory_<COMPUTERNAME>.csv` in the same folder
 - optional timestamped JSON (`-KeepHistory`)
 - If the share is unreachable, the same files go in the directory from which you ran the script (or next to the `.ps1` when the working directory is `C:\Windows\System32`)
 

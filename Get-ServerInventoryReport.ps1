@@ -120,8 +120,8 @@
 .PARAMETER CollectLocal
     Non-interactive collect on this computer only (scheduled-task mode).
     No prompts, no domain, no AD, no WinRM. Writes
-    LocalInventory_<COMPUTERNAME>.json plus Computers / Software / Roles CSV
-    files to -SharePath and exits.
+    LocalInventory_<COMPUTERNAME>.json plus Software and Roles CSV files
+    to -SharePath and exits.
 
 .PARAMETER SharePath
     Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
@@ -133,8 +133,8 @@
     With -CollectLocal, also write a timestamped JSON copy.
 
 .PARAMETER AlsoCsv
-    With -CollectLocal, CSV files are written by default. This switch is kept
-    for compatibility; pass -AlsoCsv:$false to write JSON only.
+    With -CollectLocal, Software and Roles CSV files are written by default.
+    Pass -AlsoCsv:$false to write JSON only.
 
 .PARAMETER RegisterScheduledTask
     Install a daily SYSTEM task that runs this script with -CollectLocal,
@@ -3157,16 +3157,12 @@ function Invoke-LocalInventoryCollect {
 
         $writeCsv = $true
         if ($script:BoundParams.ContainsKey('AlsoCsv') -and -not $AlsoCsv) { $writeCsv = $false }
-        $compCsv = ''
         $swCsv = ''
         $roleCsv = ''
         if ($writeCsv) {
-            $compCsv = Join-Path $destFolder ("Computers_{0}.csv" -f $safeName)
             $swCsv = Join-Path $destFolder ("SoftwareInventory_{0}.csv" -f $safeName)
             $roleCsv = Join-Path $destFolder ("RolesInventory_{0}.csv" -f $safeName)
             try {
-                [PSCustomObject]$computer | Export-Csv -LiteralPath $compCsv -NoTypeInformation -Encoding UTF8
-                Write-Host "Wrote $compCsv"
                 $swRows = @($softwareOut | Where-Object { $_ })
                 if ($swRows.Count -gt 0) {
                     $swRows | Export-Csv -LiteralPath $swCsv -NoTypeInformation -Encoding UTF8
@@ -3183,7 +3179,7 @@ function Invoke-LocalInventoryCollect {
                 }
             } catch {
                 Write-Warning "Could not write CSV copies: $($_.Exception.Message)"
-                $compCsv = ''; $swCsv = ''; $roleCsv = ''
+                $swCsv = ''; $roleCsv = ''
             }
         }
 
@@ -3194,11 +3190,8 @@ function Invoke-LocalInventoryCollect {
         Write-Host ("Software rows      : {0}" -f $softwareOut.Count)
         Write-Host ("Role / feature rows: {0}" -f $rolesOut.Count)
         Write-Host ("JSON               : {0}" -f $jsonPath)
-        if ($compCsv) {
-            Write-Host ("CSV                : {0}" -f $compCsv)
-            if ($swCsv) { Write-Host ("                    {0}" -f $swCsv) }
-            if ($roleCsv) { Write-Host ("                    {0}" -f $roleCsv) }
-        }
+        if ($swCsv) { Write-Host ("Software CSV       : {0}" -f $swCsv) }
+        if ($roleCsv) { Write-Host ("Roles CSV          : {0}" -f $roleCsv) }
         if ($script:ControlFileUsed) {
             Write-Host ("Control file       : {0}" -f $script:ControlFileUsed)
         }
