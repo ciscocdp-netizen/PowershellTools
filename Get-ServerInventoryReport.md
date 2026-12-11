@@ -6,9 +6,9 @@ When WinRM is blocked, run **`-CollectLocal` on each server**. It inventories th
 
 ## What you get
 
-One timestamped Excel workbook, CSV copies, and a JSON file with five sheets / arrays:
+One timestamped Excel workbook, CSV copies, and a JSON file:
 
-| Sheet / JSON array | Contents |
+| Sheet / JSON | Contents |
 |---|---|
 | **Computers** | Template columns (Name, Enabled, UAC change, last logon, password, OU, DN, ...) plus CSV/AD extras and live data (ping, RAM, serial, disks, shares, installed roles, app count, ...) |
 | **SoftwareInventory** | One row per installed application (Uninstall registry, not Win32_Product) |
@@ -18,7 +18,7 @@ One timestamped Excel workbook, CSV copies, and a JSON file with five sheets / a
 
 The formatted template `ADComputerReportTemplateUAC.xlsx` is used for the Computers sheet. Extra columns are appended to the right so the original date highlighting still applies.
 
-The JSON file (`ServerInventory_<domain>_<timestamp>.json`) is the same data as flat arrays (`computers`, `software`, `roles`, `status`) plus a `summary` object. Load it into Excel / Power Query, an HTML template, or SQL Server `OPENJSON`.
+Excel and CSV stay **flat** (the server name is on every software/role row). JSON nests `software` and `roles` **under each computer** so the server name appears once. All JSON dates use **YY-MM-DD**. Load JSON into Excel / Power Query, [ServerInventoryViewer.html](ServerInventoryViewer.html), or SQL Server `OPENJSON`.
 
 ## Requirements
 
@@ -179,7 +179,9 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 
 ### Load JSON into Excel, HTML, or SQL
 
-**Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, `software`, or `roles`.
+JSON is nested: the server name is on `computer` / each `computers[]` item once. Software and roles sit under that computer. Dates are **YY-MM-DD** (for example `26-12-11`). Older files with top-level `software` / `roles` arrays and ISO timestamps still import.
+
+**Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, then `software` or `roles`.
 
 **HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `LocalInventory_*.json` and `ServerInventory_*.json` (one file or several). No web server is required.
 
@@ -188,29 +190,48 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 ```sql
 DECLARE @json nvarchar(max) = (SELECT BulkColumn FROM OPENROWSET(BULK 'D:\Reports\ServerInventory_contoso.com_20261211_150000.json', SINGLE_CLOB) AS j);
 
-SELECT *
-FROM OPENJSON(@json, '$.software')
+-- Combined report: software nested under each computer
+SELECT c.Name AS ComputerName, s.*
+FROM OPENJSON(@json, '$.computers')
 WITH (
-    ComputerName    nvarchar(256),
-    DNSHostName     nvarchar(256),
+    Name     nvarchar(256),
+    software nvarchar(max) AS JSON
+) AS c
+CROSS APPLY OPENJSON(c.software)
+WITH (
     DisplayName     nvarchar(512),
     DisplayVersion  nvarchar(128),
     Publisher       nvarchar(256),
     InstallDate     nvarchar(32),
     Architecture    nvarchar(16),
-    Method          nvarchar(32),
-    CollectedUtc    nvarchar(32)
-);
-
-SELECT *
-FROM OPENJSON(@json, '$.roles')
-WITH (
-    ComputerName    nvarchar(256),
-    Name            nvarchar(256),
-    DisplayName     nvarchar(512),
-    FeatureType     nvarchar(64),
-    Parent          nvarchar(256),
-    InstallState    nvarchar(64),
     Method          nvarchar(32)
-);
+) AS s;
+
+-- Combined report: roles nested under each computer
+SELECT c.Name AS ComputerName, r.*
+FROM OPENJSON(@json, '$.computers')
+WITH (
+    Name  nvarchar(256),
+    roles nvarchar(max) AS JSON
+) AS c
+CROSS APPLY OPENJSON(c.roles)
+WITH (
+    Name         nvarchar(256),
+    DisplayName  nvarchar(512),
+    FeatureType  nvarchar(64),
+    Parent       nvarchar(256),
+    InstallState nvarchar(64),
+    Method       nvarchar(32)
+) AS r;
+
+-- Local collect file: software under the single computer object
+SELECT JSON_VALUE(@json, '$.computer.Name') AS ComputerName, s.*
+FROM OPENJSON(@json, '$.computer.software')
+WITH (
+    DisplayName     nvarchar(512),
+    DisplayVersion  nvarchar(128),
+    Publisher       nvarchar(256),
+    InstallDate     nvarchar(32),
+    Architecture    nvarchar(16)
+) AS s;
 ```

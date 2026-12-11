@@ -30,8 +30,9 @@
            RolesInventory     - one row per installed Windows role / feature
            ServerStatus       - ping / inventory outcome per computer
            Summary            - run totals
-         The JSON file is the same data, shaped for Excel / Power Query, HTML
-         templates, and SQL Server OPENJSON.
+         The JSON file nests software and roles under each computer so the
+         server name appears once. Dates are YY-MM-DD. CSV and Excel stay
+         flat (one row per application / role).
 
     CSV import is column-flexible. The sample Computers.csv headers are all
     recognised (Name, DNSHostName, Enabled, LastLogon, OperatingSystem, OU,
@@ -372,9 +373,63 @@ function Convert-ToDate {
     param($Value)
     if ($null -eq $Value -or $Value -eq '') { return $null }
     if ($Value -is [datetime]) { return $Value }
+    $s = [string]$Value
+    if ($s -match '^(\d{2})-(\d{2})-(\d{2})$') {
+        try {
+            return Get-Date -Year (2000 + [int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3])
+        } catch { }
+    }
+    if ($s -match '^(\d{4})(\d{2})(\d{2})$') {
+        try {
+            return Get-Date -Year ([int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3])
+        } catch { }
+    }
     $dto = New-Object datetime
-    if ([datetime]::TryParse([string]$Value, [ref]$dto)) { return $dto }
+    if ([datetime]::TryParse($s, [ref]$dto)) { return $dto }
     return Convert-ADFileTime $Value
+}
+
+function Format-JsonDate {
+    param($Value)
+    if ($null -eq $Value -or $Value -eq '') { return $null }
+    $s = [string]$Value
+    if ($s -match '^\d{2}-\d{2}-\d{2}$') { return $s }
+    $dt = Convert-ToDate $Value
+    if ($dt -is [datetime]) { return $dt.ToString('yy-MM-dd') }
+    return $s
+}
+
+function New-JsonArray {
+    param($List)
+    if ($null -eq $List) { return ,(New-Object object[] 0) }
+    $n = 0
+    try { $n = [int]$List.Count } catch { $n = 0 }
+    if ($n -le 0) { return ,(New-Object object[] 0) }
+    return ,(@($List.ToArray()))
+}
+
+function Add-JsonChildIndex {
+    param($Index, [string]$Key, $Row)
+    if ([string]::IsNullOrWhiteSpace($Key) -or $null -eq $Row) { return }
+    $k = $Key.Trim()
+    if (-not $Index.ContainsKey($k)) {
+        $Index[$k] = New-Object System.Collections.ArrayList
+    }
+    [void]$Index[$k].Add($Row)
+}
+
+function Get-JsonChildRows {
+    param($Index, [string[]]$Keys)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($k in $Keys) {
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        $trim = $k.Trim()
+        if (-not $seen.Add($trim)) { continue }
+        if ($Index.ContainsKey($trim) -and $Index[$trim].Count -gt 0) {
+            return ,(@($Index[$trim].ToArray()))
+        }
+    }
+    return ,(New-Object object[] 0)
 }
 
 function Convert-ToBool {
@@ -2282,7 +2337,7 @@ function Convert-ToPlainObject {
         return $InputObject
     }
     if ($InputObject -is [datetime]) {
-        return $InputObject.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        return (Format-JsonDate $InputObject)
     }
     if ($InputObject -is [enum]) { return [string]$InputObject }
     if ($InputObject -is [System.Collections.IDictionary]) {
@@ -2376,7 +2431,7 @@ function ConvertTo-Utf8Json {
         $ser.RecursionLimit = 100
         $json = $ser.Serialize($plain)
     } catch {
-        $json = ConvertTo-Json -InputObject $plain -Depth 8
+        $json = ConvertTo-Json -InputObject $plain -Depth 12
     }
     return (Format-JsonString $json)
 }
@@ -2393,9 +2448,9 @@ function Write-Utf8File {
 
 function Get-LocalInventoryCollectedTime {
     param($Snapshot)
-    $raw = Get-PropValue $Snapshot @('collectedUtc', 'CollectedUtc', 'collectedLocal', 'CollectedLocal')
+    $raw = Get-PropValue $Snapshot @('collected', 'Collected', 'collectedUtc', 'CollectedUtc', 'collectedLocal', 'CollectedLocal')
     $computer = Get-PropValue $Snapshot @('computer', 'Computer')
-    if ($null -eq $raw) { $raw = Get-PropValue $computer @('CollectedUtc', 'collectedUtc') }
+    if ($null -eq $raw) { $raw = Get-PropValue $computer @('Collected', 'collected', 'CollectedUtc', 'collectedUtc') }
     return Convert-ToDate $raw
 }
 
@@ -2564,13 +2619,15 @@ function Apply-LocalInventorySnapshot {
     if ([string]::IsNullOrWhiteSpace($Record.Name) -and $name) { $Record.Name = $name }
     if ([string]::IsNullOrWhiteSpace($Record.DNSHostName) -and $dns) { $Record.DNSHostName = $dns }
 
-    $collected = $null
-    if ($Record.LocalInventoryCollected) {
-        $collected = $Record.LocalInventoryCollected.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    }
+    $collected = Format-JsonDate $Record.LocalInventoryCollected
+
+    $swSource = Get-PropValue $computer @('software', 'Software')
+    if ($null -eq $swSource) { $swSource = Get-PropValue $Snapshot @('software', 'Software') }
+    $roleSource = Get-PropValue $computer @('roles', 'Roles')
+    if ($null -eq $roleSource) { $roleSource = Get-PropValue $Snapshot @('roles', 'Roles') }
 
     if ($DoSoftware) {
-        foreach ($item in (Convert-LocalInventoryItems (Get-PropValue $Snapshot @('software', 'Software')))) {
+        foreach ($item in (Convert-LocalInventoryItems $swSource)) {
             [void]$SoftwareList.Add([PSCustomObject]@{
                 ComputerName    = $(if ($Record.Name) { $Record.Name } else { Get-PropValue $item 'ComputerName' })
                 DNSHostName     = $(if ($Record.DNSHostName) { $Record.DNSHostName } else { Get-PropValue $item 'DNSHostName' })
@@ -2590,7 +2647,7 @@ function Apply-LocalInventorySnapshot {
     }
 
     if ($DoRoles) {
-        foreach ($item in (Convert-LocalInventoryItems (Get-PropValue $Snapshot @('roles', 'Roles')))) {
+        foreach ($item in (Convert-LocalInventoryItems $roleSource)) {
             [void]$RolesList.Add([PSCustomObject]@{
                 ComputerName    = $(if ($Record.Name) { $Record.Name } else { Get-PropValue $item 'ComputerName' })
                 DNSHostName     = $(if ($Record.DNSHostName) { $Record.DNSHostName } else { Get-PropValue $item 'DNSHostName' })
@@ -2619,9 +2676,9 @@ function Select-ExportObject {
     $h = [ordered]@{}
     foreach ($c in $Columns) {
         $val = Get-PropValue $InputObject $c
-        if ($c -in $script:DateColumns) {
-            $dt = Convert-ToDate $val
-            if ($dt) { $val = $dt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+        if ($c -in $script:DateColumns -or $c -eq 'InstallDate' -or $c -eq 'CollectedUtc' -or $c -eq 'CollectedLocal' -or $c -eq 'Collected') {
+            $fmt = Format-JsonDate $val
+            if ($fmt) { $val = $fmt }
         }
         $h[$c] = $val
     }
@@ -2836,16 +2893,6 @@ function Apply-CollectorControlSection {
     }
 }
 
-function Convert-ToIsoDate {
-    param($Value)
-    if ($null -eq $Value -or $Value -eq '') { return $null }
-    $dt = Convert-ToDate $Value
-    if ($dt -is [datetime]) {
-        return $dt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    }
-    return [string]$Value
-}
-
 function Get-QuotedArg {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return '""' }
@@ -3009,7 +3056,6 @@ function Invoke-LocalInventoryCollect {
     $doHw = -not $SkipHardwareInventory
     $doRoles = -not $SkipRolesInventory
     $collectedLocal = Get-Date
-    $collectedUtc = $collectedLocal.ToUniversalTime()
     $computerName = $env:COMPUTERNAME
     if ([string]::IsNullOrWhiteSpace($computerName)) {
         try { $computerName = [System.Net.Dns]::GetHostName() } catch { $computerName = '' }
@@ -3058,39 +3104,62 @@ function Invoke-LocalInventoryCollect {
         $ip = [string](Get-PropValue $marker @('LiveIPs', 'IPAddress'))
         if ($ip -and $ip.Contains(';')) { $ip = ($ip -split ';' | Select-Object -First 1).Trim() }
         $hardwareError = [string](Get-PropValue $marker @('HardwareError', 'InventoryError'))
-        $iso = Convert-ToIsoDate $collectedUtc
+        $iso = Format-JsonDate $collectedLocal
 
         $softwareOut = New-Object System.Collections.ArrayList
+        $softwareJson = New-Object System.Collections.ArrayList
         foreach ($app in $apps) {
+            $installDate = Format-JsonDate (Get-PropValue $app 'InstallDate')
+            if (-not $installDate) { $installDate = Get-PropValue $app 'InstallDate' }
+            $jsonApp = [PSCustomObject]@{
+                DisplayName     = Get-PropValue $app 'DisplayName'
+                DisplayVersion  = Get-PropValue $app 'DisplayVersion'
+                Publisher       = Get-PropValue $app 'Publisher'
+                InstallDate     = $installDate
+                InstallLocation = Get-PropValue $app 'InstallLocation'
+                Architecture    = Get-PropValue $app 'Architecture'
+                KeyName         = Get-PropValue $app 'KeyName'
+            }
+            [void]$softwareJson.Add($jsonApp)
             [void]$softwareOut.Add([PSCustomObject]@{
                 ComputerName    = $hostName
                 DNSHostName     = $dns
                 IPAddress       = $ip
                 OperatingSystem = $os
-                DisplayName     = Get-PropValue $app 'DisplayName'
-                DisplayVersion  = Get-PropValue $app 'DisplayVersion'
-                Publisher       = Get-PropValue $app 'Publisher'
-                InstallDate     = Get-PropValue $app 'InstallDate'
-                InstallLocation = Get-PropValue $app 'InstallLocation'
-                Architecture    = Get-PropValue $app 'Architecture'
-                KeyName         = Get-PropValue $app 'KeyName'
+                DisplayName     = $jsonApp.DisplayName
+                DisplayVersion  = $jsonApp.DisplayVersion
+                Publisher       = $jsonApp.Publisher
+                InstallDate     = $jsonApp.InstallDate
+                InstallLocation = $jsonApp.InstallLocation
+                Architecture    = $jsonApp.Architecture
+                KeyName         = $jsonApp.KeyName
                 Method          = 'Local'
                 CollectedUtc    = $iso
             })
         }
         $rolesOut = New-Object System.Collections.ArrayList
+        $rolesJson = New-Object System.Collections.ArrayList
         foreach ($r in $roleRows) {
+            $jsonRole = [PSCustomObject]@{
+                Name         = Get-PropValue $r 'Name'
+                DisplayName  = Get-PropValue $r 'DisplayName'
+                FeatureType  = Get-PropValue $r 'FeatureType'
+                Parent       = Get-PropValue $r 'Parent'
+                Path         = Get-PropValue $r 'Path'
+                InstallState = Get-PropValue $r 'InstallState'
+            }
+            [void]$rolesJson.Add($jsonRole)
             [void]$rolesOut.Add([PSCustomObject]@{
                 ComputerName    = $hostName
                 DNSHostName     = $dns
                 IPAddress       = $ip
                 OperatingSystem = $os
-                Name            = Get-PropValue $r 'Name'
-                DisplayName     = Get-PropValue $r 'DisplayName'
-                FeatureType     = Get-PropValue $r 'FeatureType'
-                Parent          = Get-PropValue $r 'Parent'
-                Path            = Get-PropValue $r 'Path'
-                InstallState    = Get-PropValue $r 'InstallState'
+                Name            = $jsonRole.Name
+                DisplayName     = $jsonRole.DisplayName
+                FeatureType     = $jsonRole.FeatureType
+                Parent          = $jsonRole.Parent
+                Path            = $jsonRole.Path
+                InstallState    = $jsonRole.InstallState
                 Method          = 'Local'
                 CollectedUtc    = $iso
             })
@@ -3115,7 +3184,7 @@ function Invoke-LocalInventoryCollect {
             RAMGB             = Get-PropValue $marker 'RAMGB'
             DiskC_SizeGB      = Get-PropValue $marker 'DiskC_SizeGB'
             DiskC_FreeGB      = Get-PropValue $marker 'DiskC_FreeGB'
-            LastBootTime      = Convert-ToIsoDate $lastBoot
+            LastBootTime      = Format-JsonDate $lastBoot
             UptimeDays        = Get-PropValue $marker 'UptimeDays'
             LiveIPs           = Get-PropValue $marker 'LiveIPs'
             MACAddress        = Get-PropValue $marker 'MACAddress'
@@ -3128,18 +3197,16 @@ function Invoke-LocalInventoryCollect {
             AppCount          = $softwareOut.Count
             InventoryMethod   = 'Local'
             InventoryError    = $hardwareError
-            CollectedUtc      = $iso
-            CollectedLocal    = $collectedLocal.ToString('yyyy-MM-ddTHH:mm:ss')
+            Collected         = $iso
+            software          = (New-JsonArray $softwareJson)
+            roles             = (New-JsonArray $rolesJson)
         }
 
         $payload = [ordered]@{
-            schemaVersion  = '1.0'
-            kind           = 'LocalServerInventory'
-            collectedUtc   = $iso
-            collectedLocal = $collectedLocal.ToString('yyyy-MM-ddTHH:mm:ss')
-            computer       = [PSCustomObject]$computer
-            software       = $(if ($softwareOut.Count -gt 0) { @($softwareOut.ToArray()) } else { New-Object object[] 0 })
-            roles          = $(if ($rolesOut.Count -gt 0) { @($rolesOut.ToArray()) } else { New-Object object[] 0 })
+            schemaVersion = '1.1'
+            kind          = 'LocalServerInventory'
+            collected     = $iso
+            computer      = [PSCustomObject]$computer
         }
 
         $safeName = ($hostName -replace '[^A-Za-z0-9\.\-]', '_')
@@ -4067,24 +4134,47 @@ $serverN  = @($records | Where-Object { Test-IsServerObject $_ }).Count
 $jsonOk = $false
 try {
     Update-RunProgress -Stage 'Write reports' -Current 5 -Total 7 -Item 'JSON'
+    $jsonSwCols = @(
+        'DisplayName', 'DisplayVersion', 'Publisher', 'InstallDate',
+        'InstallLocation', 'Architecture', 'KeyName', 'Method', 'CollectedUtc'
+    )
+    $jsonRoleCols = @(
+        'Name', 'DisplayName', 'FeatureType', 'Parent', 'Path', 'InstallState', 'Method', 'CollectedUtc'
+    )
+    $swIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in $software) {
+        $row = Select-ExportObject -InputObject $s -Columns $jsonSwCols
+        Add-JsonChildIndex $swIndex ([string]$s.ComputerName) $row
+        if ($s.DNSHostName -and [string]$s.DNSHostName -ne [string]$s.ComputerName) {
+            Add-JsonChildIndex $swIndex ([string]$s.DNSHostName) $row
+        }
+    }
+    $roleIndex = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($role in $roles) {
+        $row = Select-ExportObject -InputObject $role -Columns $jsonRoleCols
+        Add-JsonChildIndex $roleIndex ([string]$role.ComputerName) $row
+        if ($role.DNSHostName -and [string]$role.DNSHostName -ne [string]$role.ComputerName) {
+            Add-JsonChildIndex $roleIndex ([string]$role.DNSHostName) $row
+        }
+    }
     $jsonComputers = New-Object System.Collections.ArrayList
     foreach ($r in $records) {
-        [void]$jsonComputers.Add((Select-ExportObject -InputObject $r -Columns $computerExportCols))
-    }
-    $jsonSoftware = New-Object System.Collections.ArrayList
-    foreach ($s in $software) {
-        [void]$jsonSoftware.Add((Select-ExportObject -InputObject $s -Columns $swNames))
-    }
-    $jsonRoles = New-Object System.Collections.ArrayList
-    foreach ($role in $roles) {
-        [void]$jsonRoles.Add((Select-ExportObject -InputObject $role -Columns $roleColNames))
+        $obj = Select-ExportObject -InputObject $r -Columns $computerExportCols
+        $keys = @(
+            [string]$r.Name
+            [string]$r.DNSHostName
+            [string]$r.Target
+        )
+        Add-Member -InputObject $obj -NotePropertyName 'software' -NotePropertyValue (Get-JsonChildRows $swIndex $keys) -Force
+        Add-Member -InputObject $obj -NotePropertyName 'roles' -NotePropertyValue (Get-JsonChildRows $roleIndex $keys) -Force
+        [void]$jsonComputers.Add($obj)
     }
     $jsonPayload = [ordered]@{
-        schemaVersion = '1.0'
+        schemaVersion = '1.1'
         kind          = 'ServerInventoryReport'
-        generatedUtc  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        generated     = (Format-JsonDate (Get-Date))
         summary       = [ordered]@{
-            Generated                 = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            Generated                 = (Format-JsonDate (Get-Date))
             Runtime                   = (Format-Duration ((Get-Date) - $script:RunStart))
             Source                    = $sourceLabel
             Domain                    = $Domain
@@ -4115,10 +4205,7 @@ try {
             file      = $script:ControlFileUsed
             variables = $script:ControlVariables
         }
-        computers     = @($jsonComputers.ToArray())
-        software      = @($jsonSoftware.ToArray())
-        roles         = @($jsonRoles.ToArray())
-        status        = @($statusRows)
+        computers     = (New-JsonArray $jsonComputers)
     }
     Write-Utf8File -Path $jsonPath -Content (ConvertTo-Utf8Json $jsonPayload)
     $jsonOk = $true

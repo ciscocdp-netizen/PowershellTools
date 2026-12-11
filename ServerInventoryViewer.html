@@ -304,37 +304,64 @@
       return "";
     }
 
+    function flattenChildren(computers, fallbackSoftware, fallbackRoles) {
+      const software = [];
+      const roles = [];
+      computers.forEach((c) => {
+        const name = val(c, ["Name", "ComputerName"]);
+        arr(c.software).forEach((s) => software.push(Object.assign({ ComputerName: name }, s)));
+        arr(c.roles).forEach((r) => roles.push(Object.assign({ ComputerName: name }, r)));
+      });
+      return {
+        software: software.length ? software : arr(fallbackSoftware),
+        roles: roles.length ? roles : arr(fallbackRoles)
+      };
+    }
+
+    function statusFromComputers(computers) {
+      return computers.map((c) => ({
+        ComputerName: val(c, ["Name", "ComputerName"]),
+        OperatingSystem: val(c, ["OperatingSystem"]),
+        IPAddress: val(c, ["LiveIPs", "IPv4Address", "PingIP"]),
+        Method: val(c, ["InventoryMethod", "Method"]) || "Local",
+        AppCount: c.AppCount,
+        RoleCount: c.RoleCount,
+        Error: val(c, ["InventoryError", "Error"]),
+        Ping: val(c, ["Ping"]) || "Local"
+      }));
+    }
+
     function normalize(raw, fileName) {
       const kind = String(raw.kind || "");
       if (kind === "LocalServerInventory" || (raw.computer && !raw.computers)) {
         const c = raw.computer || {};
+        const computers = [c];
+        const kids = flattenChildren(computers, raw.software, raw.roles);
         return {
-          computers: [c],
-          software: arr(raw.software),
-          roles: arr(raw.roles),
-          status: [{
-            ComputerName: c.Name,
-            OperatingSystem: c.OperatingSystem,
-            IPAddress: c.LiveIPs,
-            Method: c.InventoryMethod || "Local",
-            AppCount: c.AppCount,
-            RoleCount: c.RoleCount,
-            Error: c.InventoryError,
-            Ping: "Local"
-          }],
+          computers,
+          software: kids.software,
+          roles: kids.roles,
+          status: statusFromComputers(computers),
           summary: {
             kind,
-            collectedUtc: raw.collectedUtc || c.CollectedUtc,
+            collected: raw.collected || raw.collectedUtc || c.Collected || c.CollectedUtc,
             fileName
           }
         };
       }
+      const computers = arr(raw.computers);
+      const kids = flattenChildren(computers, raw.software, raw.roles);
+      const status = arr(raw.status);
       return {
-        computers: arr(raw.computers),
-        software: arr(raw.software),
-        roles: arr(raw.roles),
-        status: arr(raw.status),
-        summary: Object.assign({ kind, fileName }, raw.summary || {})
+        computers,
+        software: kids.software,
+        roles: kids.roles,
+        status: status.length ? status : statusFromComputers(computers),
+        summary: Object.assign({
+          kind,
+          fileName,
+          collected: raw.generated || raw.generatedUtc
+        }, raw.summary || {})
       };
     }
 
@@ -414,7 +441,7 @@
 
     function renderOverview() {
       const first = state.computers[0] || {};
-      const collected = state.summary.collectedUtc || state.summary.Generated || first.CollectedUtc || "";
+      const collected = state.summary.collected || state.summary.collectedUtc || state.summary.Generated || first.Collected || first.CollectedUtc || "";
       let html = `<article class="card"><h3>Run</h3><div class="kv">
         ${kv("Files", state.files.join(", "))}
         ${kv("Kind", state.summary.kind || "")}
