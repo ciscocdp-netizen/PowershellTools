@@ -43,9 +43,9 @@
       dates (Never/empty last). parseFloat was treating 2026-12-01 as 2026.
     - Computer inventory does not request IPv4Address. That property is not in
       LDAP; Get-ADComputer DNS-resolves every host and hangs on stale names.
-    - Every server (member servers, DCs, file servers) is pinged live: DNS is
-      time-boxed, then ICMP, then TCP 445/135 so ICMP-blocked Windows hosts
-      still show as Online. Results appear in the HTML report.
+    - Every server (member servers, DCs, file servers) is pinged live with the
+      same Windows ping.exe path you use at a prompt (IPv4 DNS + ICMP), then
+      TCP 445/135 so ICMP-blocked Windows hosts still show as Online.
 
     Categories
     ----------
@@ -97,7 +97,8 @@
     Do not ICMP/TCP-probe servers. Use this on a disconnected jump host.
 
 .PARAMETER PingTimeoutMs
-    Per-attempt timeout for DNS, ICMP, and TCP probes. Default: 1200 ms.
+    ICMP and TCP wait per attempt (milliseconds). Default: 2000.
+    Name resolution uses Windows ping.exe and is not capped at this value.
 
 .PARAMETER PingThrottle
     Concurrent server probes. Default: 32.
@@ -146,13 +147,13 @@ param(
     [switch] $ListDomains,
     [switch] $NonInteractive,
     [switch] $SkipPing,
-    [int]    $PingTimeoutMs    = 1200,
+    [int]    $PingTimeoutMs    = 2000,
     [int]    $PingThrottle     = 32
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.3.0'
+$script:AssessmentVersion = '3.3.1'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -1174,7 +1175,7 @@ function Add-ServerPingJob {
 function Invoke-ServerPingSweep {
     param(
         $Jobs,
-        [int]$TimeoutMs = 1200,
+        [int]$TimeoutMs = 2000,
         [int]$Throttle = 32
     )
     $list = @( $Jobs )
@@ -1183,6 +1184,10 @@ function Invoke-ServerPingSweep {
     if ($TimeoutMs -lt 200) { $TimeoutMs = 200 }
     if ($Throttle -lt 1) { $Throttle = 1 }
 
+    # ping.exe uses the Windows name resolver (DNS suffix, hosts, LLMNR/NetBIOS)
+    # and IPv4 A records. .NET Dns.GetHostAddresses is a different path: it waits
+    # on AAAA, is easy to starve on a RunspacePool, and was marking live hosts
+    # Unresolved while "ping hostname" at a prompt succeeded.
     $probe = {
         param([string]$HostName, [string]$KnownIp, [int]$TimeoutMs)
         $out = [PSCustomObject]@{
@@ -1193,34 +1198,133 @@ function Invoke-ServerPingSweep {
             IP       = ''
             Ms       = $null
         }
-        $ip = $null
+
         $parsed = $null
-        if ($KnownIp -and [System.Net.IPAddress]::TryParse($KnownIp, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $ip = $null
+        if ($KnownIp -and [System.Net.IPAddress]::TryParse($KnownIp.Trim(), [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
             $ip = $parsed.ToString()
         }
-        if (-not $ip -and $HostName -and [System.Net.IPAddress]::TryParse($HostName, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        if (-not $ip -and $HostName -and [System.Net.IPAddress]::TryParse($HostName.Trim(), [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
             $ip = $parsed.ToString()
         }
-        if (-not $ip -and $HostName) {
+
+        $seen = @{}
+        $targets = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($n in @($ip, $HostName, $KnownIp)) {
+            if ([string]::IsNullOrWhiteSpace($n) -or $n -eq 'N/A') { continue }
+            $t = $n.Trim().TrimEnd('.')
+            if ([string]::IsNullOrWhiteSpace($t)) { continue }
+            $k = $t.ToLowerInvariant()
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            [void]$targets.Add($t)
+        }
+        if ($HostName) {
+            $short = $HostName.Trim().TrimEnd('.').Split('.')[0]
+            if ($short -and -not $seen.ContainsKey($short.ToLowerInvariant())) {
+                $seen[$short.ToLowerInvariant()] = $true
+                [void]$targets.Add($short)
+            }
+        }
+
+        $invokePingExe = {
+            param([string]$Target, [int]$WaitMs)
+            $empty = [PSCustomObject]@{ Success = $false; IP = $null; Ms = $null; Text = ''; ExitCode = -1 }
+            if ([string]::IsNullOrWhiteSpace($Target)) { return $empty }
+            $pingExe = $null
+            if ($env:SystemRoot) {
+                $candidate = Join-Path $env:SystemRoot 'System32\ping.exe'
+                if (Test-Path -LiteralPath $candidate) { $pingExe = $candidate }
+            }
+            if (-not $pingExe) { return $empty }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $pingExe
+            $psi.Arguments = "-4 -n 1 -w $WaitMs $Target"
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = New-Object System.Diagnostics.Process
+            $p.StartInfo = $psi
             try {
-                $ar = [System.Net.Dns]::BeginGetHostAddresses($HostName, $null, $null)
-                if ($ar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
-                    $addrs = [System.Net.Dns]::EndGetHostAddresses($ar)
-                    foreach ($a in $addrs) {
-                        if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                            $ip = $a.ToString()
-                            break
-                        }
+                [void]$p.Start()
+            } catch {
+                return [PSCustomObject]@{ Success = $false; IP = $null; Ms = $null; Text = $_.Exception.Message; ExitCode = -1 }
+            }
+            $limit = [Math]::Max(12000, $WaitMs + 8000)
+            if (-not $p.WaitForExit($limit)) {
+                try { $p.Kill() } catch { }
+                try { [void]$p.WaitForExit(2000) } catch { }
+            }
+            $text = ''
+            try { $text = $p.StandardOutput.ReadToEnd() } catch { }
+            try { $text += $p.StandardError.ReadToEnd() } catch { }
+            if ($text -match '(?i)(bad parameter|invalid option|unknown option)') {
+                try { $p.Dispose() } catch { }
+                $psi.Arguments = "-n 1 -w $WaitMs $Target"
+                $p = New-Object System.Diagnostics.Process
+                $p.StartInfo = $psi
+                try { [void]$p.Start() } catch {
+                    return [PSCustomObject]@{ Success = $false; IP = $null; Ms = $null; Text = $text; ExitCode = -1 }
+                }
+                if (-not $p.WaitForExit($limit)) {
+                    try { $p.Kill() } catch { }
+                    try { [void]$p.WaitForExit(2000) } catch { }
+                }
+                $text = ''
+                try { $text = $p.StandardOutput.ReadToEnd() } catch { }
+                try { $text += $p.StandardError.ReadToEnd() } catch { }
+            }
+            $code = -1
+            try { $code = $p.ExitCode } catch { }
+            try { $p.Dispose() } catch { }
+            $resolved = $null
+            if ($text -match '\[(\d{1,3}(?:\.\d{1,3}){3})\]') { $resolved = $Matches[1] }
+            elseif ($text -match '(?:Reply from|from) (\d{1,3}(?:\.\d{1,3}){3})[: ]') { $resolved = $Matches[1] }
+            $ms = $null
+            if ($text -match 'time[=<]\s*(\d+)\s*ms') { $ms = [int]$Matches[1] }
+            elseif ($text -match 'time[<]\s*1') { $ms = 0 }
+            $ok = ($code -eq 0) -or ($text -match 'TTL=\d+')
+            return [PSCustomObject]@{ Success = [bool]$ok; IP = $resolved; Ms = $ms; Text = $text; ExitCode = $code }
+        }
+
+        $lastText = ''
+        foreach ($target in $targets) {
+            $pr = & $invokePingExe $target $TimeoutMs
+            $lastText = [string]$pr.Text
+            if ($pr.IP) { $ip = $pr.IP }
+            if ($pr.Success) {
+                $out.Status = 'Online'
+                $out.Method = 'ICMP'
+                $out.IP = $(if ($pr.IP) { $pr.IP } elseif ($ip) { $ip } else { '' })
+                $out.Ms = $pr.Ms
+                $out.Detail = $(if ($null -ne $pr.Ms) { "ICMP $($pr.Ms) ms" } else { 'ICMP reply' })
+                return $out
+            }
+        }
+
+        if (-not $ip -and $HostName -and -not [System.Net.IPAddress]::TryParse($HostName.Trim(), [ref]$parsed)) {
+            try {
+                $addrs = [System.Net.Dns]::GetHostAddresses($HostName.Trim())
+                foreach ($a in $addrs) {
+                    if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        $ip = $a.ToString()
+                        break
                     }
                 }
             } catch { }
         }
+
         if (-not $ip) {
             $out.Status = 'Unresolved'
             $out.Method = 'DNS'
-            $out.Detail = 'DNS lookup failed or timed out'
+            $snippet = ($lastText -replace '\s+', ' ').Trim()
+            if ($snippet.Length -gt 160) { $snippet = $snippet.Substring(0, 160) }
+            if ($snippet) { $out.Detail = "Name did not resolve (ping.exe). $snippet" }
+            else { $out.Detail = "Name did not resolve: $HostName" }
             return $out
         }
+
         $out.IP = $ip
         try {
             $ping = New-Object System.Net.NetworkInformation.Ping
@@ -3308,10 +3412,10 @@ if ($SkipPing) {
         }
     }
 } else {
-    Write-Host ("      {0} unique server name(s). DNS lookups are time-boxed at {1} ms." -f $uniquePingJobs.Count, $PingTimeoutMs) -ForegroundColor DarkGray
+    Write-Host ("      {0} unique server name(s). Using ping.exe (IPv4), then TCP 445/135 ({1} ms ICMP/TCP wait)." -f $uniquePingJobs.Count, $PingTimeoutMs) -ForegroundColor DarkGray
     try {
         $pingByKey = Invoke-ServerPingSweep -Jobs @($uniquePingJobs.ToArray()) -TimeoutMs $PingTimeoutMs -Throttle $PingThrottle
-        Write-QueryNote 'Ping' 'Servers were probed with a time-boxed DNS lookup, ICMP, then TCP 445 and 135. ICMP-blocked Windows hosts still count as Online if SMB/RPC answered. Workstations were not scanned.'
+        Write-QueryNote 'Ping' 'Servers were probed with Windows ping.exe (same resolver as a command-prompt ping), then TCP 445 and 135. ICMP-blocked Windows hosts still count as Online if SMB/RPC answered. Workstations were not scanned.'
     } catch {
         Write-ErrorEntry -Step '23/25 Ping' -Category 'Ping' -Err $_
         Write-QueryNote 'Ping' "Ping sweep failed: $($_.Exception.Message)"
@@ -3421,7 +3525,7 @@ if ($ServersOffline.Count -gt 0) {
     Add-Blocker 'Servers Offline' 'Medium' $ServersOffline.Count "$($ServersOffline.Count) server(s) resolved in DNS but did not answer ICMP or TCP 445/135. AD lastLogon/PasswordLastSet can still look active for weeks after a host is powered off." 'Confirm they are powered off or firewalled, then disable the computer objects. Do not treat AD activity alone as proof the box is running.'
 }
 if ($ServersUnresolved.Count -gt 0) {
-    Add-Blocker 'Servers Unresolved DNS' 'Low' $ServersUnresolved.Count "$($ServersUnresolved.Count) server name(s) had no IPv4 address within $($PingTimeoutMs) ms. They may be stale AD objects or missing DNS records." 'Clean up DNS and stale computer accounts. A missing A record is not the same as Offline.'
+    Add-Blocker 'Servers Unresolved DNS' 'Low' $ServersUnresolved.Count "$($ServersUnresolved.Count) server name(s) did not resolve with ping.exe (Windows DNS / hosts / LLMNR). They may be stale AD objects or missing A records." 'Clean up DNS and stale computer accounts. Unresolved is not the same as Offline — Offline means the name resolved but the host did not reply.'
 }
 if ($MemberFileServers.Count -gt 0) {
     Add-Blocker 'File Servers' 'Critical' $MemberFileServers.Count "$($MemberFileServers.Count) file server(s) in this domain (CIFS SPN, UNC home/profile/script, DFS host, or name/OU hint). $($FileUncRows.Count) user UNC path(s) still point at them." 'Migrate shares (robocopy / DFS replication), rewrite homeDirectory / profilePath / logon scripts, update drive-map GPOs, then re-ACL in the target domain. NAS devices that bind to this domain must be re-joined too.'
@@ -4380,7 +4484,7 @@ $Css
 
 <section id="computers" class="section">
   <div class="page-title">Computer Accounts</div>
-  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet. Live ping covers <strong>servers only</strong> (member servers, DCs, file servers): time-boxed DNS, ICMP, then TCP 445/135. Workstations are not scanned. IPv4 is not queried from AD.</div>
+  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet. Live ping covers <strong>servers only</strong> (member servers, DCs, file servers): Windows ping.exe (IPv4), then TCP 445/135. Workstations are not scanned. IPv4 is not queried from AD.</div>
   <div class="tab-bar">
     <button class="tab-btn active" onclick="showTab(this,'tabAllComps')">All ($($ComputerRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabActiveComps')">Active ($($ActiveComputers.Count))</button>
@@ -4394,7 +4498,7 @@ $Css
   <div id="tabActiveComps" class="tab-panel">$(New-AlertBox 'crit' 'Re-join these computers to the target domain. ActivitySource tells you whether the signal was a logon or a machine-password rotation.')$ActCmpTable</div>
   <div id="tabStaleComps" class="tab-panel">$StaleCmpTable</div>
   <div id="tabServers" class="tab-panel">$(New-AlertBox 'crit' 'Member servers usually host the workloads that still need this domain. PingStatus is live from this assessment host.')$SrvTable</div>
-  <div id="tabPing" class="tab-panel">$(New-AlertBox 'high' "<strong>$($ServersOnline.Count) online</strong>, $($ServersOffline.Count) offline, $($ServersUnresolved.Count) DNS miss of $($ServerPingRows.Count) unique server name(s). Online means ICMP echo or TCP 445/135 from this host. AD lastLogon is not used for this column.")$PingTable</div>
+  <div id="tabPing" class="tab-panel">$(New-AlertBox 'high' "<strong>$($ServersOnline.Count) online</strong>, $($ServersOffline.Count) offline, $($ServersUnresolved.Count) DNS miss of $($ServerPingRows.Count) unique server name(s). Online means ping.exe got an ICMP reply, or TCP 445/135 answered, from this host. AD lastLogon is not used for this column.")$PingTable</div>
   <div id="tabFileSrv" class="tab-panel">$(New-AlertBox 'crit' 'CIFS SPNs, UNC homes/profiles, DFS hosts, and name/OU hints. Domain controllers that only serve SYSVOL/NETLOGON are omitted.')$FileSrvTabTable</div>
   <div id="tabOS" class="tab-panel">$OsTable</div>
 </section>
@@ -4541,7 +4645,7 @@ $Css
       <div class="guidance-item"><div class="guidance-label">Wrong domain in a forest</div><div class="guidance-body">Pass <code>-DomainName child.contoso.com</code>, or run with no domain argument to pick from a numbered list. <code>-ListDomains</code> prints every forest domain and exits.</div></div>
       <div class="guidance-item"><div class="guidance-label">Invalid computer/user properties</div><div class="guidance-body">Attributes such as <code>ms-Mcs-AdmPwdExpirationTime</code> (legacy LAPS) are not in every forest. The user and computer queries now drop unknown attributes and continue instead of returning an empty inventory.</div></div>
       <div class="guidance-item"><div class="guidance-label">Stuck on [6/25] Computers</div><div class="guidance-body"><code>IPv4Address</code> is not stored in AD. Requesting it makes Get-ADComputer DNS-lookup every computer; stale names time out for seconds each. This build reads computers over LDAP only and prints a count as pages arrive.</div></div>
-      <div class="guidance-item"><div class="guidance-label">Server ping Online vs Offline</div><div class="guidance-body">Member servers, DCs, and file servers are probed in parallel. DNS is time-boxed, then ICMP, then TCP 445 and 135. ICMP-blocked Windows hosts still show <strong>Online</strong> if SMB/RPC answered. <strong>Unresolved</strong> means no A record within the timeout. Workstations are not pinged. Pass <code>-SkipPing</code> on a disconnected jump box.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Server ping Online vs Offline</div><div class="guidance-body">Member servers, DCs, and file servers are probed in parallel with <strong>ping.exe</strong> (the same Windows name resolver as a command-prompt ping), then TCP 445 and 135. ICMP-blocked Windows hosts still show <strong>Online</strong> if SMB/RPC answered. <strong>Unresolved</strong> means ping.exe could not resolve the name. Workstations are not pinged. Pass <code>-SkipPing</code> on a disconnected jump box.</div></div>
     </div>
   </div>
 </section>
