@@ -1,6 +1,6 @@
 {
   "kind": "ServerInventoryControl",
-  "readme": "SharePath is the network folder each server writes LocalInventory_<COMPUTERNAME>.json to. No domain and no credentials. Command-line parameters override this file.",
+  "readme": "SharePath is the network folder each server writes <ServerName>_YY-MM-DD.json (plus Software/Roles CSV) to. No domain and no credentials. Command-line parameters override this file.",
   "SharePath": "\\\\fileserver\\ServerInventory$",
   "DailyAt": "02:00"
 }

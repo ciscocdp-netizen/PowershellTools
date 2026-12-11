@@ -114,15 +114,15 @@
     (self-signed, name mismatch, untrusted CA, revocation).
 
 .PARAMETER LocalInventoryPath
-    Folder (or a single file) of LocalInventory_*.json snapshots written by
+    Folder (or a single file) of <ServerName>_YY-MM-DD.json snapshots written by
     this script with -CollectLocal on each server. Matching hosts get software,
     roles, and hardware from JSON instead of WinRM.
 
 .PARAMETER CollectLocal
     Non-interactive collect on this computer only (scheduled-task mode).
     No prompts, no domain, no AD, no WinRM. Writes
-    LocalInventory_<COMPUTERNAME>.json plus Software and Roles CSV files
-    to -SharePath and exits.
+    <ServerName>_YY-MM-DD.json plus Software and Roles CSV files
+    (<ServerName>_YY-MM-DD_Software.csv / _Roles.csv) to -SharePath and exits.
 
 .PARAMETER SharePath
     Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
@@ -201,7 +201,7 @@
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
-    On a server, no control file: collect this box and write JSON to the share.
+    On a server, no control file: collect this box and write <ServerName>_YY-MM-DD.json plus Software/Roles CSV to the share.
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile .\ServerInventory.control.json
@@ -2841,7 +2841,7 @@ function Get-DefaultControlObject {
     if ([string]::IsNullOrWhiteSpace($at)) { $at = '02:00' }
     $obj = [ordered]@{
         kind      = 'ServerInventoryControl'
-        readme    = 'SharePath is the network folder each server writes LocalInventory_<COMPUTERNAME>.json to. No domain and no credentials. Command-line parameters override this file.'
+        readme    = 'SharePath is the network folder each server writes <ServerName>_YY-MM-DD.json (plus Software/Roles CSV) to. No domain and no credentials. Command-line parameters override this file.'
         SharePath = $share
         DailyAt   = $at
     }
@@ -3211,13 +3211,15 @@ function Invoke-LocalInventoryCollect {
 
         $safeName = ($hostName -replace '[^A-Za-z0-9\.\-]', '_')
         if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'computer' }
-        $jsonPath = Join-Path $destFolder ("LocalInventory_{0}.json" -f $safeName)
+        $dateStamp = $collectedLocal.ToString('yy-MM-dd')
+        $exportBase = '{0}_{1}' -f $safeName, $dateStamp
+        $jsonPath = Join-Path $destFolder ("{0}.json" -f $exportBase)
         $json = ConvertTo-Utf8Json $payload
         Write-Utf8File -Path $jsonPath -Content $json
         Write-Host "Wrote $jsonPath" -ForegroundColor Green
 
         if ($KeepHistory) {
-            $histPath = Join-Path $destFolder ("LocalInventory_{0}_{1}.json" -f $safeName, $collectedLocal.ToString('yyyyMMdd_HHmmss'))
+            $histPath = Join-Path $destFolder ("{0}_{1}.json" -f $exportBase, $collectedLocal.ToString('HHmmss'))
             Write-Utf8File -Path $histPath -Content $json
             Write-Host "Wrote $histPath"
         }
@@ -3227,8 +3229,8 @@ function Invoke-LocalInventoryCollect {
         $swCsv = ''
         $roleCsv = ''
         if ($writeCsv) {
-            $swCsv = Join-Path $destFolder ("SoftwareInventory_{0}.csv" -f $safeName)
-            $roleCsv = Join-Path $destFolder ("RolesInventory_{0}.csv" -f $safeName)
+            $swCsv = Join-Path $destFolder ("{0}_Software.csv" -f $exportBase)
+            $roleCsv = Join-Path $destFolder ("{0}_Roles.csv" -f $exportBase)
             try {
                 $swRows = @($softwareOut | Where-Object { $_ })
                 if ($swRows.Count -gt 0) {
@@ -3525,7 +3527,7 @@ if ($fullWizard) {
     }
     if (-not (Test-ParamProvided 'LocalInventoryPath')) {
         if (Confirm-Yes 'Load software/role JSON collected locally on each server (scheduled task)?' $false) {
-            $LocalInventoryPath = Read-Host 'Enter folder path containing LocalInventory_*.json files'
+            $LocalInventoryPath = Read-Host 'Enter folder path containing inventory JSON files (<ServerName>_YY-MM-DD.json)'
         }
     }
     if (-not (Test-ParamProvided 'SkipLiveInventory')) {

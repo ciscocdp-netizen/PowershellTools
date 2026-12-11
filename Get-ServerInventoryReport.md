@@ -101,7 +101,7 @@ Stages typically include: load computers, AD enrichment, filters, replication me
 
 ## How live inventory works
 
-1. **Local JSON** (optional): load `LocalInventory_*.json` from `-LocalInventoryPath`. Matching hosts get hardware, software, and roles from the snapshot (`InventoryMethod = Local`) and are not contacted over WinRM.
+1. **Local JSON** (optional): load `<ServerName>_YY-MM-DD.json` from `-LocalInventoryPath`. Matching hosts get hardware, software, and roles from the snapshot (`InventoryMethod = Local`) and are not contacted over WinRM.
 2. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name.
 3. Remaining enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI), Uninstall-hive software, and installed Windows roles/features in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Hosts that still fail are retried over WinRM HTTPS (`-UseSSL`) with the same skip. Use `-WinRMUseSSL` to go HTTPS on the first attempt. Pass `-SkipWinRM` to skip this step.
 4. Hosts still missing inventory fall back to **WMI** (hardware and `Win32_ServerFeature` roles) and **Remote Registry** (software). Remote Registry uses the current logon; it cannot use `-Credential`. Pass `-SkipRemoteFallback` when DCOM/RPC is also blocked.
@@ -115,7 +115,9 @@ Disabled / stale objects stay in the Computers sheet with their AD/CSV data; the
 Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each server and run `-CollectLocal`. That mode **never prompts**: it collects this computer (no domain, no AD, no WinRM) and writes JSON **directly** to the network share, then exits. The scheduled task uses `-NonInteractive -CollectLocal`.
 
 ```
-\\fileserver\ServerInventory$\LocalInventory_<COMPUTERNAME>.json
+\\fileserver\ServerInventory$\<ServerName>_YY-MM-DD.json
+\\fileserver\ServerInventory$\<ServerName>_YY-MM-DD_Software.csv
+\\fileserver\ServerInventory$\<ServerName>_YY-MM-DD_Roles.csv
 ```
 
 ```powershell
@@ -172,9 +174,9 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 
 **Local collect** (`-CollectLocal`, writes to `-SharePath`):
 
-- `LocalInventory_<COMPUTERNAME>.json` on the network share
-- `SoftwareInventory_<COMPUTERNAME>.csv` and `RolesInventory_<COMPUTERNAME>.csv` in the same folder
-- optional timestamped JSON (`-KeepHistory`)
+- `<ServerName>_YY-MM-DD.json` on the network share (example: `MHC-MSASDSPMGT8_26-12-11.json`)
+- `<ServerName>_YY-MM-DD_Software.csv` and `<ServerName>_YY-MM-DD_Roles.csv` in the same folder
+- optional extra JSON (`-KeepHistory`) with `HHmmss` appended
 - If the share is unreachable, the same files go in the directory from which you ran the script (or next to the `.ps1` when the working directory is `C:\Windows\System32`)
 
 ### Load JSON into Excel, HTML, or SQL
@@ -183,7 +185,7 @@ JSON is nested: the server name is on `computer` / each `computers[]` item once.
 
 **Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, then `software` or `roles`.
 
-**HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `LocalInventory_*.json` and `ServerInventory_*.json` (one file or several). No web server is required.
+**HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `<ServerName>_YY-MM-DD.json` and `ServerInventory_*.json` (one file or several). No web server is required.
 
 **SQL Server:**
 
