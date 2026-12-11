@@ -918,10 +918,28 @@ function Export-AssessmentCsv {
     $arr = ConvertTo-ObjectList $Data
     if ($arr.Count -eq 0) { return }
     $path = Join-Path $script:CsvDir ($Name + '.csv')
+    $lead = @(
+        'Name', 'HostName', 'DNSHostName', 'DnsName', 'dNSHostName', 'SamAccountName',
+        'PingStatus', 'PingDetail', 'PingMethod', 'PingIP', 'PingMs'
+    )
     try {
         $flat = @(foreach ($row in $arr) {
             $h = [ordered]@{}
+            $realName = @{}
             foreach ($prop in $row.PSObject.Properties) {
+                if (-not $realName.ContainsKey($prop.Name)) { $realName[$prop.Name] = $prop.Name }
+            }
+            $emitted = @{}
+            foreach ($n in $lead) {
+                if (-not $realName.ContainsKey($n)) { continue }
+                $actual = $realName[$n]
+                if ($emitted.ContainsKey($actual)) { continue }
+                $emitted[$actual] = $true
+                $h[$actual] = Format-DisplayValue (Get-Safe $row $actual)
+            }
+            foreach ($prop in $row.PSObject.Properties) {
+                if ($emitted.ContainsKey($prop.Name)) { continue }
+                $emitted[$prop.Name] = $true
                 $h[$prop.Name] = Format-DisplayValue $prop.Value
             }
             [PSCustomObject]$h
@@ -978,9 +996,20 @@ function New-PingResult {
     }
 }
 
+function Ensure-PingProperties {
+    param($Row)
+    if ($null -eq $Row) { return }
+    foreach ($n in @('PingStatus', 'PingDetail', 'PingMethod', 'PingIP', 'PingMs')) {
+        if ($null -eq $Row.PSObject.Properties[$n]) {
+            Add-Member -InputObject $Row -NotePropertyName $n -NotePropertyValue $(if ($n -eq 'PingMs') { $null } else { '' })
+        }
+    }
+}
+
 function Set-RowPingResult {
     param($Row, $Result)
     if ($null -eq $Row) { return }
+    Ensure-PingProperties $Row
     if ($null -eq $Result) { return }
     $Row.PingStatus = [string]$Result.Status
     $Row.PingDetail = [string]$Result.Detail
@@ -1736,7 +1765,7 @@ else {
                 }
             })
         }
-        catch { Write-ErrorEntry '11/24 DHCP' 'DHCP-ADObject' $_ }
+        catch { Write-ErrorEntry '11/25 DHCP' 'DHCP-ADObject' $_ }
     }
 
     Write-Host '[12/25] AD CS, templates, AIA/CDP...' -ForegroundColor White
@@ -3106,6 +3135,13 @@ foreach ($d in $DcRows) {
 foreach ($f in $FileServerRows) {
     Add-ServerPingJob $serverPingJobs ([string]$f.Name) ([string]$f.DNSHostName) ([string]$f.IPv4Address)
 }
+foreach ($d in $DhcpServers) {
+    Add-ServerPingJob $serverPingJobs ([string](Get-Safe $d 'DnsName')) ([string](Get-Safe $d 'DnsName')) ([string](Get-Safe $d 'IPAddress'))
+}
+foreach ($ca in $CAs) {
+    $caHost = [string](Get-Safe $ca 'dNSHostName')
+    Add-ServerPingJob $serverPingJobs $caHost $caHost ''
+}
 
 $uniquePingJobs = New-Object System.Collections.Generic.List[object]
 $seenPingKey = @{}
@@ -3174,6 +3210,17 @@ foreach ($f in $FileServerRows) {
     $r = Get-PingResultForHost ([string]$f.Name) ([string]$f.DNSHostName)
     if ($r) { Set-RowPingResult $f $r }
     elseif ($SkipPing) { Set-RowPingResult $f (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
+}
+foreach ($d in $DhcpServers) {
+    $r = Get-PingResultForHost ([string](Get-Safe $d 'DnsName')) ([string](Get-Safe $d 'DnsName'))
+    if ($r) { Set-RowPingResult $d $r }
+    elseif ($SkipPing) { Set-RowPingResult $d (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
+}
+foreach ($ca in $CAs) {
+    $caHost = [string](Get-Safe $ca 'dNSHostName')
+    $r = Get-PingResultForHost $caHost $caHost
+    if ($r) { Set-RowPingResult $ca $r }
+    elseif ($SkipPing) { Set-RowPingResult $ca (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
 }
 
 $ServerPingRows = @(
@@ -3401,6 +3448,7 @@ Export-AssessmentCsv 'Users-LogonScripts' $LogonScriptUsers
 Export-AssessmentCsv 'Computers' $ComputerRows
 Export-AssessmentCsv 'Computers-Active' $ActiveComputers
 Export-AssessmentCsv 'Computers-Stale' $StaleComputers
+Export-AssessmentCsv 'Computers-Servers' $ServerComputers
 Export-AssessmentCsv 'Servers-Ping' $ServerPingRows
 Export-AssessmentCsv 'FileServers' $FileServerRows
 Export-AssessmentCsv 'UncDependencies' $UncDependencyRows
@@ -3708,8 +3756,8 @@ $GpoTable       = ConvertTo-HtmlTable 'tblGPO'      $GPOs @('DisplayName','Statu
 $GpoLinkTable   = ConvertTo-HtmlTable 'tblGpoLink'  $GpoLinkDetail @('GpoId','Target','Enabled','Enforced','Flags') 'csv/GPO-Links.csv'
 $DnsTable       = ConvertTo-HtmlTable 'tblDNS'      $DnsZones @('ZoneName','ZoneType','Partition','IsReverse','RecordCount','Created','Modified') 'csv/DNS-Zones.csv' 'DNS'
 $LocTable       = ConvertTo-HtmlTable 'tblLoc'      $LocatorRecords @('Zone','HostName','RecordType','Tombstoned') 'csv/DNS-LocatorRecords.csv'
-$DhcpTable      = ConvertTo-HtmlTable 'tblDHCP'     $DhcpServers @('DnsName','IPAddress','InTargetDomain','Created','Description') 'csv/DHCP.csv' 'DHCP'
-$CaTable        = ConvertTo-HtmlTable 'tblCA'       $CAs @('Name','dNSHostName','whenCreated','certificateTemplates','Description') 'csv/CAs.csv' 'AD CS'
+$DhcpTable      = ConvertTo-HtmlTable 'tblDHCP'     $DhcpServers @('DnsName','IPAddress','PingStatus','PingDetail','InTargetDomain','Created','Description') 'csv/DHCP.csv' 'DHCP'
+$CaTable        = ConvertTo-HtmlTable 'tblCA'       $CAs @('Name','dNSHostName','PingStatus','PingDetail','whenCreated','certificateTemplates','Description') 'csv/CAs.csv' 'AD CS'
 $TmplTable      = ConvertTo-HtmlTable 'tblTmpl'     $CaTemplates @('Name','DisplayName','DistinguishedName')
 $AiaTable       = ConvertTo-HtmlTable 'tblAia'      $AiaCdp @('Name','ObjectClass','Container','DistinguishedName')
 $OuTable        = ConvertTo-HtmlTable 'tblOU'       $OuRows @('Name','Description','ProtectedFromAccidentalDeletion','DirectUserOrComputerCount','GpoLinks','DistinguishedName') 'csv/OUs.csv' 'OU'
