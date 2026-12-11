@@ -127,6 +127,54 @@ Give the task (SYSTEM or a gMSA) write access to the share. Then run the combine
 
 A sample snapshot is in `samples/LocalInventory.sample.json`.
 
+## JSON control file (system variables)
+
+Shared paths, domain, flags, and other settings live in **`ServerInventory.control.json`**. Put reusable values in `variables` and reference them as `%Name%` (Windows environment variables such as `%ProgramData%` also expand).
+
+```json
+{
+  "kind": "ServerInventoryControl",
+  "variables": {
+    "InventoryShare": "\\\\fileserver\\ServerInventory$",
+    "InventoryLocal": "%ProgramData%\\ServerInventory",
+    "DomainDns": "contoso.com",
+    "CsvPath": "D:\\Reports\\Computers.csv",
+    "ReportFolder": "D:\\Reports\\ServerInventory"
+  },
+  "collector": {
+    "OutputFolder": "%InventoryLocal%",
+    "SharePath": "%InventoryShare%",
+    "DailyAt": "02:00"
+  },
+  "report": {
+    "ComputerCsv": "%CsvPath%",
+    "Domain": "%DomainDns%",
+    "CsvKeyField": "DNSHostName",
+    "OutputFolder": "%ReportFolder%",
+    "LocalInventoryPath": "%InventoryShare%",
+    "SkipWinRM": true,
+    "SkipRemoteFallback": true
+  }
+}
+```
+
+A complete sample is `samples/ServerInventory.control.json`. Copy it beside the scripts or to `%ProgramData%\ServerInventory`. **Do not put passwords in this file.**
+
+```powershell
+# Write a template from current defaults
+.\Collect-LocalServerInventory.ps1 -WriteControlFile -ControlFile .\ServerInventory.control.json
+.\Get-ServerInventoryReport.ps1 -WriteControlFile -ControlFile .\ServerInventory.control.json
+
+# Collector / scheduled task reads the file (short command line)
+.\Collect-LocalServerInventory.ps1 -ControlFile .\ServerInventory.control.json
+.\Collect-LocalServerInventory.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json
+
+# Combined report: no prompts for values already in the file
+.\Get-ServerInventoryReport.ps1 -ControlFile .\ServerInventory.control.json
+```
+
+Command-line parameters override the control file. If `-ControlFile` is omitted, both scripts still load `ServerInventory.control.json` when it sits next to the script or under `%ProgramData%\ServerInventory`.
+
 ## Output files
 
 Written to `-OutputFolder` (script directory by default):

@@ -21,6 +21,19 @@
     the file to a central share that Get-ServerInventoryReport.ps1 can read
     with -LocalInventoryPath.
 
+    Settings can live in a JSON control file (variables + collector/report
+    sections). Use -ControlFile, or place ServerInventory.control.json beside
+    this script or under %ProgramData%\ServerInventory. Command-line values
+    override the file. A sample is samples/ServerInventory.control.json.
+
+.PARAMETER ControlFile
+    Path to ServerInventory.control.json. If omitted, the script loads one
+    from the script directory or %ProgramData%\ServerInventory when present.
+
+.PARAMETER WriteControlFile
+    Write (or refresh) a control JSON with the current settings and exit.
+    Uses -ControlFile if supplied, otherwise %ProgramData%\ServerInventory.
+
 .PARAMETER OutputFolder
     Folder for the JSON file. Default: %ProgramData%\ServerInventory
 
@@ -71,6 +84,14 @@
     Collect locally and copy the JSON to a central share.
 
 .EXAMPLE
+    .\Collect-LocalServerInventory.ps1 -ControlFile .\ServerInventory.control.json
+    Collect using paths and flags from the JSON control file.
+
+.EXAMPLE
+    .\Collect-LocalServerInventory.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json
+    Install a SYSTEM daily task that reads the control file (short command line).
+
+.EXAMPLE
     .\Collect-LocalServerInventory.ps1 -RegisterScheduledTask -SharePath '\\fileserver\ServerInventory$' -DailyAt 02:30
     Install a SYSTEM daily task that writes JSON to the share.
 
@@ -87,6 +108,10 @@
 
 [CmdletBinding()]
 param(
+    [string]$ControlFile,
+
+    [switch]$WriteControlFile,
+
     [string]$OutputFolder,
 
     [string]$SharePath,
@@ -118,6 +143,10 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Continue'
 $script:SchemaVersion = '1.0'
 $script:Kind = 'LocalServerInventory'
+$script:ControlApplied = @{}
+$script:ControlVariables = @{}
+$script:ControlFileUsed = ''
+$script:ControlObject = $null
 
 function Get-ScriptDirectory {
     if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { return $PSScriptRoot }
@@ -145,6 +174,249 @@ function Get-PropValue {
         return $val
     }
     return $Default
+}
+
+function Convert-ToBool {
+    param($Value)
+    if ($Value -is [bool]) { return $Value }
+    if ($null -eq $Value -or $Value -eq '') { return $null }
+    $s = [string]$Value
+    if ($s -match '^(1|true|yes)$') { return $true }
+    if ($s -match '^(0|false|no)$') { return $false }
+    return $null
+}
+
+function Expand-ControlString {
+    param([string]$Value, [int]$Passes = 6)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $Value }
+    $s = $Value
+    for ($i = 0; $i -lt $Passes; $i++) {
+        $s = [Environment]::ExpandEnvironmentVariables($s)
+        $guard = 0
+        while ($s -match '%([A-Za-z0-9_]+)%' -and $guard -lt 20) {
+            $guard++
+            $token = $Matches[1]
+            $rep = [Environment]::GetEnvironmentVariable($token)
+            if ([string]::IsNullOrEmpty($rep)) { break }
+            $s = $s.Replace(('%' + $token + '%'), $rep)
+        }
+        $next = [Environment]::ExpandEnvironmentVariables($s)
+        if ($next -eq $s) { break }
+        $s = $next
+    }
+    return $s
+}
+
+function Import-JsonObject {
+    param([string]$Path)
+    $text = [System.IO.File]::ReadAllText($Path)
+    try {
+        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $raw = $ser.DeserializeObject($text)
+        return (ConvertFrom-JsonToken $raw)
+    } catch {
+        return ($text | ConvertFrom-Json)
+    }
+}
+
+function ConvertFrom-JsonToken {
+    param($Token)
+    if ($null -eq $Token) { return $null }
+    if ($Token -is [System.Collections.IDictionary]) {
+        $o = New-Object PSObject
+        foreach ($k in @($Token.Keys)) {
+            Add-Member -InputObject $o -NotePropertyName ([string]$k) -NotePropertyValue (ConvertFrom-JsonToken $Token[$k]) -Force
+        }
+        return $o
+    }
+    if ($Token -is [System.Collections.IEnumerable] -and $Token -isnot [string]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $Token) { [void]$list.Add((ConvertFrom-JsonToken $item)) }
+        return @($list.ToArray())
+    }
+    return $Token
+}
+
+function Set-ControlVariables {
+    param($Variables)
+    $map = [ordered]@{}
+    if ($null -ne $Variables) {
+        if ($Variables -is [System.Collections.IDictionary]) {
+            foreach ($k in $Variables.Keys) { $map[[string]$k] = [string]$Variables[$k] }
+        } else {
+            foreach ($p in $Variables.PSObject.Properties) {
+                if ($p.Name -like '_*') { continue }
+                $map[$p.Name] = [string]$p.Value
+            }
+        }
+    }
+    foreach ($pass in 1..4) {
+        foreach ($k in @($map.Keys)) {
+            $map[$k] = Expand-ControlString $map[$k]
+            [Environment]::SetEnvironmentVariable($k, $map[$k], 'Process')
+        }
+    }
+    $script:ControlVariables = $map
+}
+
+function Resolve-ControlFilePath {
+    param(
+        [string]$Explicit,
+        [string]$ScriptDir,
+        [switch]$ForWrite
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
+        return (Expand-ControlString $Explicit)
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($ScriptDir) { $candidates.Add((Join-Path $ScriptDir 'ServerInventory.control.json')) }
+    $prog = Join-Path $env:ProgramData 'ServerInventory'
+    $candidates.Add((Join-Path $prog 'ServerInventory.control.json'))
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    if ($ForWrite) {
+        return (Join-Path $prog 'ServerInventory.control.json')
+    }
+    return $null
+}
+
+function Get-ControlSection {
+    param($Root, [string]$Name)
+    if ($null -eq $Root) { return $null }
+    $sec = Get-PropValue $Root $Name
+    if ($null -ne $sec) { return $sec }
+    return $null
+}
+
+function Get-DefaultControlObject {
+    $vars = [ordered]@{}
+    if ($script:ControlVariables -and $script:ControlVariables.Count -gt 0) {
+        foreach ($k in $script:ControlVariables.Keys) { $vars[$k] = $script:ControlVariables[$k] }
+    } else {
+        $vars['InventoryShare'] = '\\fileserver\ServerInventory$'
+        $vars['InventoryLocal'] = '%ProgramData%\ServerInventory'
+        $vars['DomainDns'] = 'contoso.com'
+        $vars['CsvPath'] = 'D:\Reports\Computers.csv'
+        $vars['CsvKeyField'] = 'DNSHostName'
+        $vars['ReportFolder'] = 'D:\Reports\ServerInventory'
+    }
+    $existingReport = $null
+    if ($script:ControlObject) { $existingReport = Get-ControlSection $script:ControlObject 'report' }
+    $report = [ordered]@{
+        ComputerCsv               = '%CsvPath%'
+        ComputerName              = @()
+        Domain                    = '%DomainDns%'
+        Server                    = ''
+        CsvKeyField               = '%CsvKeyField%'
+        SearchBase                = ''
+        OutputFolder              = '%ReportFolder%'
+        TemplatePath              = ''
+        PingTimeoutMs             = 1000
+        ThrottleLimit             = 32
+        ServersOnly               = $true
+        EnabledOnly               = $true
+        SkipAdLookup              = $false
+        SkipReplicationMetadata   = $false
+        SkipLiveInventory         = $false
+        SkipSoftwareInventory     = $false
+        SkipHardwareInventory     = $false
+        SkipRolesInventory        = $false
+        IncludeSystemComponents   = $false
+        LiveEnabledOnly           = $true
+        WinRMUseSSL               = $false
+        LocalInventoryPath        = '%InventoryShare%'
+        LocalInventoryMaxAgeDays  = 0
+        SkipWinRM                 = $true
+        SkipRemoteFallback        = $true
+    }
+    if ($existingReport) {
+        foreach ($p in $existingReport.PSObject.Properties) {
+            $report[$p.Name] = $p.Value
+        }
+    }
+    [ordered]@{
+        schemaVersion = '1.0'
+        kind          = 'ServerInventoryControl'
+        readme        = 'Put shared paths and names in variables, then reference them as %Name%. Command-line parameters override this file. Do not store passwords or credentials here.'
+        variables     = $vars
+        collector     = [ordered]@{
+            OutputFolder              = $(if ($OutputFolder) { $OutputFolder } else { '%InventoryLocal%' })
+            SharePath                 = [string]$SharePath
+            IncludeSystemComponents   = [bool]$IncludeSystemComponents
+            SkipSoftware              = [bool]$SkipSoftware
+            SkipHardware              = [bool]$SkipHardware
+            SkipRoles                 = [bool]$SkipRoles
+            KeepHistory               = [bool]$KeepHistory
+            AlsoCsv                   = [bool]$AlsoCsv
+            TaskName                  = $(if ($TaskName) { $TaskName } else { 'Collect-LocalServerInventory' })
+            DailyAt                   = $(if ($DailyAt) { $DailyAt } else { '02:00' })
+        }
+        report        = $report
+    }
+}
+
+function Apply-CollectorControlSection {
+    param($Section)
+    if ($null -eq $Section) { return }
+
+    $strings = @{
+        OutputFolder = @('OutputFolder')
+        SharePath    = @('SharePath')
+        TaskName     = @('TaskName')
+        DailyAt      = @('DailyAt')
+    }
+    foreach ($name in $strings.Keys) {
+        if ($PSBoundParameters.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $strings[$name]
+        if ($null -eq $raw -or ($raw -is [string] -and [string]::IsNullOrWhiteSpace($raw))) { continue }
+        Set-Variable -Name $name -Value (Expand-ControlString ([string]$raw)) -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+
+    $bools = @{
+        IncludeSystemComponents = @('IncludeSystemComponents')
+        SkipSoftware            = @('SkipSoftware')
+        SkipHardware            = @('SkipHardware')
+        SkipRoles               = @('SkipRoles')
+        KeepHistory             = @('KeepHistory')
+        AlsoCsv                 = @('AlsoCsv')
+    }
+    foreach ($name in $bools.Keys) {
+        if ($PSBoundParameters.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $bools[$name]
+        $b = Convert-ToBool $raw
+        if ($null -eq $b) { continue }
+        Set-Variable -Name $name -Value $b -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+}
+
+function Import-AndApplyControlFile {
+    param(
+        [string]$Path,
+        [string]$SectionName
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Control file not found: $Path"
+    }
+    $obj = Import-JsonObject -Path $Path
+    $kind = [string](Get-PropValue $obj @('kind', 'Kind'))
+    if ($kind -and $kind -ne 'ServerInventoryControl') {
+        Write-Warning "Control file kind is '$kind' (expected ServerInventoryControl). Loading anyway."
+    }
+    $script:ControlObject = $obj
+    $script:ControlFileUsed = $Path
+    Set-ControlVariables -Variables (Get-PropValue $obj @('variables', 'Variables'))
+    $section = Get-ControlSection $obj $SectionName
+    if ($null -eq $section) { $section = $obj }
+    if ($SectionName -eq 'collector') {
+        Apply-CollectorControlSection -Section $section
+    }
+    Write-Host "Control file      : $Path" -ForegroundColor Cyan
 }
 
 function Convert-WmiDateLocal {
@@ -556,7 +828,8 @@ function Get-CollectorTaskArguments {
         [bool]$NoHardware,
         [bool]$NoRoles,
         [bool]$History,
-        [bool]$Csv
+        [bool]$Csv,
+        [string]$ControlPath
     )
     $parts = New-Object System.Collections.ArrayList
     [void]$parts.Add('-NoProfile')
@@ -567,6 +840,11 @@ function Get-CollectorTaskArguments {
     [void]$parts.Add('Bypass')
     [void]$parts.Add('-File')
     [void]$parts.Add((Get-QuotedArg $ScriptPath))
+    if ($ControlPath) {
+        [void]$parts.Add('-ControlFile')
+        [void]$parts.Add((Get-QuotedArg $ControlPath))
+        return ($parts -join ' ')
+    }
     if ($OutFolder) {
         [void]$parts.Add('-OutputFolder')
         [void]$parts.Add((Get-QuotedArg $OutFolder))
@@ -612,7 +890,8 @@ function Register-LocalInventoryTask {
         [bool]$NoRoles,
         [bool]$History,
         [bool]$Csv,
-        [bool]$StartNow
+        [bool]$StartNow,
+        [string]$ControlPath
     )
 
     if (-not (Test-Path -LiteralPath $ScriptPath)) {
@@ -626,7 +905,7 @@ function Register-LocalInventoryTask {
 
     $arg = Get-CollectorTaskArguments -ScriptPath $ScriptPath -OutFolder $OutFolder -Share $Share `
         -IncludeSys $IncludeSys -NoSoftware $NoSoftware -NoHardware $NoHardware -NoRoles $NoRoles `
-        -History $History -Csv $Csv
+        -History $History -Csv $Csv -ControlPath $ControlPath
     $workDir = Split-Path -Parent $ScriptPath
 
     $registered = $false
@@ -682,9 +961,31 @@ $scriptPath = $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($scriptPath)) {
     $scriptPath = Join-Path (Get-ScriptDirectory) 'Collect-LocalServerInventory.ps1'
 }
+$scriptDir = Get-ScriptDirectory
+
+$resolvedControl = $null
+try {
+    $resolvedControl = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $scriptDir
+} catch { $resolvedControl = $null }
+if ($resolvedControl -and (Test-Path -LiteralPath $resolvedControl)) {
+    Import-AndApplyControlFile -Path $resolvedControl -SectionName 'collector'
+} elseif ($ControlFile -and -not $WriteControlFile) {
+    throw "Control file not found: $ControlFile"
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputFolder)) {
     $OutputFolder = Join-Path $env:ProgramData 'ServerInventory'
+}
+
+if ($WriteControlFile) {
+    $writePath = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $scriptDir -ForWrite
+    if (-not (Test-Path -LiteralPath (Split-Path -Parent $writePath))) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $writePath) -Force | Out-Null
+    }
+    $json = ConvertTo-Utf8Json (Get-DefaultControlObject)
+    Write-Utf8File -Path $writePath -Content $json
+    Write-Host "Wrote control file $writePath" -ForegroundColor Green
+    return
 }
 
 if ($UnregisterScheduledTask) {
@@ -693,10 +994,19 @@ if ($UnregisterScheduledTask) {
 }
 
 if ($RegisterScheduledTask) {
+    $taskControl = $script:ControlFileUsed
+    if ([string]::IsNullOrWhiteSpace($taskControl)) {
+        $taskControl = Join-Path $OutputFolder 'ServerInventory.control.json'
+    }
+    if (-not (Test-Path -LiteralPath (Split-Path -Parent $taskControl))) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $taskControl) -Force | Out-Null
+    }
+    Write-Utf8File -Path $taskControl -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
+    Write-Host "Control file      : $taskControl" -ForegroundColor Cyan
     Register-LocalInventoryTask -Name $TaskName -ScriptPath $scriptPath -OutFolder $OutputFolder `
         -Share $SharePath -At $DailyAt -IncludeSys $IncludeSystemComponents `
         -NoSoftware $SkipSoftware -NoHardware $SkipHardware -NoRoles $SkipRoles `
-        -History $KeepHistory -Csv $AlsoCsv -StartNow $RunNow
+        -History $KeepHistory -Csv $AlsoCsv -StartNow $RunNow -ControlPath $taskControl
     return
 }
 
@@ -847,11 +1157,16 @@ try {
         CollectedLocal    = $collectedLocal.ToString('yyyy-MM-ddTHH:mm:ss')
     }
 
+    $controlMeta = [ordered]@{
+        file      = $script:ControlFileUsed
+        variables = $script:ControlVariables
+    }
     $payload = [ordered]@{
         schemaVersion  = $script:SchemaVersion
         kind           = $script:Kind
         collectedUtc   = Convert-ToIsoDate $collectedUtc
         collectedLocal = $collectedLocal.ToString('yyyy-MM-ddTHH:mm:ss')
+        control        = [PSCustomObject]$controlMeta
         computer       = [PSCustomObject]$computer
         software       = @($softwareOut.ToArray())
         roles          = @($rolesOut.ToArray())
@@ -918,6 +1233,9 @@ try {
     Write-Host ("Software rows      : {0}" -f $softwareOut.Count)
     Write-Host ("Role / feature rows: {0}" -f $rolesOut.Count)
     Write-Host ("JSON               : {0}" -f $jsonPath)
+    if ($script:ControlFileUsed) {
+        Write-Host ("Control file       : {0}" -f $script:ControlFileUsed)
+    }
     if ($hardwareError) {
         Write-Warning $hardwareError
         if ($exitCode -eq 0) { $exitCode = 1 }

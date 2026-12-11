@@ -162,12 +162,25 @@
     .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain contoso.com -CsvKeyField DNSHostName -LocalInventoryPath '\\fileserver\ServerInventory$' -SkipWinRM
     AD + ping + local JSON software/roles. No WinRM (use when WinRM is blocked).
 
+.EXAMPLE
+    .\Get-ServerInventoryReport.ps1 -ControlFile .\ServerInventory.control.json
+    Non-interactive run from the JSON control file (variables, domain, CSV, local inventory path, SkipWinRM, ...).
+
+.PARAMETER ControlFile
+    Path to ServerInventory.control.json holding shared variables and report
+    settings. If omitted, the script loads one from the script directory or
+    %ProgramData%\ServerInventory when present. Command-line values override it.
+
+.PARAMETER WriteControlFile
+    Write (or refresh) a control JSON with the current settings and exit.
+
 .NOTES
     Requires    : RSAT ActiveDirectory module (unless -SkipAdLookup)
                   ImportExcel module (Excel output; CSV copies are always written)
     PowerShell  : 5.1
     Template    : ADComputerReportTemplateUAC.xlsx beside this script
     Local JSON  : Collect-LocalServerInventory.ps1 (scheduled task on each host)
+    Control     : ServerInventory.control.json (variables + collector/report settings)
 #>
 
 [CmdletBinding()]
@@ -222,11 +235,19 @@ param(
 
     [switch]$SkipWinRM,
 
-    [switch]$SkipRemoteFallback
+    [switch]$SkipRemoteFallback,
+
+    [string]$ControlFile,
+
+    [switch]$WriteControlFile
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Continue'
+$script:ControlApplied = @{}
+$script:ControlVariables = @{}
+$script:ControlFileUsed = ''
+$script:ControlObject = $null
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2480,6 +2501,208 @@ function Select-ExportObject {
     return [PSCustomObject]$h
 }
 
+function Test-ParamProvided {
+    param([string]$Name)
+    if ($PSBoundParameters.ContainsKey($Name)) { return $true }
+    if ($script:ControlApplied -and $script:ControlApplied.ContainsKey($Name)) { return $true }
+    return $false
+}
+
+function Expand-ControlString {
+    param([string]$Value, [int]$Passes = 6)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $Value }
+    $s = $Value
+    for ($i = 0; $i -lt $Passes; $i++) {
+        $s = [Environment]::ExpandEnvironmentVariables($s)
+        $guard = 0
+        while ($s -match '%([A-Za-z0-9_]+)%' -and $guard -lt 20) {
+            $guard++
+            $token = $Matches[1]
+            $rep = [Environment]::GetEnvironmentVariable($token)
+            if ([string]::IsNullOrEmpty($rep)) { break }
+            $s = $s.Replace(('%' + $token + '%'), $rep)
+        }
+        $next = [Environment]::ExpandEnvironmentVariables($s)
+        if ($next -eq $s) { break }
+        $s = $next
+    }
+    return $s
+}
+
+function Set-ControlVariables {
+    param($Variables)
+    $map = [ordered]@{}
+    if ($null -ne $Variables) {
+        if ($Variables -is [System.Collections.IDictionary]) {
+            foreach ($k in $Variables.Keys) { $map[[string]$k] = [string]$Variables[$k] }
+        } else {
+            foreach ($p in $Variables.PSObject.Properties) {
+                if ($p.Name -like '_*') { continue }
+                $map[$p.Name] = [string]$p.Value
+            }
+        }
+    }
+    foreach ($pass in 1..4) {
+        foreach ($k in @($map.Keys)) {
+            $map[$k] = Expand-ControlString $map[$k]
+            [Environment]::SetEnvironmentVariable($k, $map[$k], 'Process')
+        }
+    }
+    $script:ControlVariables = $map
+}
+
+function Resolve-ControlFilePath {
+    param(
+        [string]$Explicit,
+        [string]$ScriptDir,
+        [switch]$ForWrite
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
+        return (Expand-ControlString $Explicit)
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($ScriptDir) { $candidates.Add((Join-Path $ScriptDir 'ServerInventory.control.json')) }
+    $prog = Join-Path $env:ProgramData 'ServerInventory'
+    $candidates.Add((Join-Path $prog 'ServerInventory.control.json'))
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    if ($ForWrite) {
+        if ($OutputFolder) { return (Join-Path $OutputFolder 'ServerInventory.control.json') }
+        return (Join-Path $prog 'ServerInventory.control.json')
+    }
+    return $null
+}
+
+function Get-ControlSection {
+    param($Root, [string]$Name)
+    if ($null -eq $Root) { return $null }
+    return (Get-PropValue $Root $Name)
+}
+
+function Apply-ReportControlSection {
+    param($Section)
+    if ($null -eq $Section) { return }
+
+    $strings = @(
+        'ComputerCsv', 'Domain', 'Server', 'CsvKeyField', 'SearchBase',
+        'OutputFolder', 'TemplatePath', 'LocalInventoryPath'
+    )
+    foreach ($name in $strings) {
+        if ($PSBoundParameters.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        if ($null -eq $raw -or ($raw -is [string] -and [string]::IsNullOrWhiteSpace([string]$raw))) { continue }
+        Set-Variable -Name $name -Value (Expand-ControlString ([string]$raw)) -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+
+    if (-not $PSBoundParameters.ContainsKey('ComputerName')) {
+        $rawNames = Get-PropValue $Section 'ComputerName'
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($n in @($rawNames)) {
+            $s = Expand-ControlString ([string]$n)
+            if (-not [string]::IsNullOrWhiteSpace($s)) { $names.Add($s) }
+        }
+        if ($names.Count -gt 0) {
+            Set-Variable -Name ComputerName -Value @($names.ToArray()) -Scope Script
+            $script:ControlApplied['ComputerName'] = $true
+        }
+    }
+
+    $ints = @('PingTimeoutMs', 'ThrottleLimit', 'LocalInventoryMaxAgeDays')
+    foreach ($name in $ints) {
+        if ($PSBoundParameters.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        if ($null -eq $raw -or $raw -eq '') { continue }
+        try {
+            Set-Variable -Name $name -Value ([int]$raw) -Scope Script
+            $script:ControlApplied[$name] = $true
+        } catch { }
+    }
+
+    $bools = @(
+        'ServersOnly', 'EnabledOnly', 'SkipAdLookup', 'SkipReplicationMetadata',
+        'SkipLiveInventory', 'SkipSoftwareInventory', 'SkipHardwareInventory',
+        'SkipRolesInventory', 'IncludeSystemComponents', 'LiveEnabledOnly',
+        'WinRMUseSSL', 'SkipWinRM', 'SkipRemoteFallback'
+    )
+    foreach ($name in $bools) {
+        if ($PSBoundParameters.ContainsKey($name)) { continue }
+        $raw = Get-PropValue $Section $name
+        $b = Convert-ToBool $raw
+        if ($null -eq $b) { continue }
+        Set-Variable -Name $name -Value $b -Scope Script
+        $script:ControlApplied[$name] = $true
+    }
+}
+
+function Get-DefaultControlObject {
+    $vars = [ordered]@{}
+    if ($script:ControlVariables -and $script:ControlVariables.Count -gt 0) {
+        foreach ($k in $script:ControlVariables.Keys) { $vars[$k] = $script:ControlVariables[$k] }
+    } else {
+        $vars['InventoryShare'] = '\\fileserver\ServerInventory$'
+        $vars['InventoryLocal'] = '%ProgramData%\ServerInventory'
+        $vars['DomainDns'] = $(if ($Domain) { $Domain } else { 'contoso.com' })
+        $vars['CsvPath'] = $(if ($ComputerCsv) { $ComputerCsv } else { 'D:\Reports\Computers.csv' })
+        $vars['CsvKeyField'] = $(if ($CsvKeyField) { $CsvKeyField } else { 'DNSHostName' })
+        $vars['ReportFolder'] = $(if ($OutputFolder) { $OutputFolder } else { 'D:\Reports\ServerInventory' })
+    }
+    $existingCollector = $null
+    if ($script:ControlObject) { $existingCollector = Get-ControlSection $script:ControlObject 'collector' }
+    $collector = [ordered]@{
+        OutputFolder            = '%InventoryLocal%'
+        SharePath               = '%InventoryShare%'
+        IncludeSystemComponents = $false
+        SkipSoftware            = $false
+        SkipHardware            = $false
+        SkipRoles               = $false
+        KeepHistory             = $false
+        AlsoCsv                 = $false
+        TaskName                = 'Collect-LocalServerInventory'
+        DailyAt                 = '02:00'
+    }
+    if ($existingCollector) {
+        foreach ($p in $existingCollector.PSObject.Properties) {
+            $collector[$p.Name] = $p.Value
+        }
+    }
+    [ordered]@{
+        schemaVersion = '1.0'
+        kind          = 'ServerInventoryControl'
+        readme        = 'Put shared paths and names in variables, then reference them as %Name%. Command-line parameters override this file. Do not store passwords or credentials here.'
+        variables     = $vars
+        collector     = $collector
+        report        = [ordered]@{
+            ComputerCsv               = [string]$ComputerCsv
+            ComputerName              = $(if ($ComputerName) { @($ComputerName) } else { @() })
+            Domain                    = [string]$Domain
+            Server                    = [string]$Server
+            CsvKeyField               = [string]$CsvKeyField
+            SearchBase                = [string]$SearchBase
+            OutputFolder              = [string]$OutputFolder
+            TemplatePath              = [string]$TemplatePath
+            PingTimeoutMs             = [int]$PingTimeoutMs
+            ThrottleLimit             = [int]$ThrottleLimit
+            ServersOnly               = [bool]$ServersOnly
+            EnabledOnly               = [bool]$EnabledOnly
+            SkipAdLookup              = [bool]$SkipAdLookup
+            SkipReplicationMetadata   = [bool]$SkipReplicationMetadata
+            SkipLiveInventory         = [bool]$SkipLiveInventory
+            SkipSoftwareInventory     = [bool]$SkipSoftwareInventory
+            SkipHardwareInventory     = [bool]$SkipHardwareInventory
+            SkipRolesInventory        = [bool]$SkipRolesInventory
+            IncludeSystemComponents   = [bool]$IncludeSystemComponents
+            LiveEnabledOnly           = [bool]$LiveEnabledOnly
+            WinRMUseSSL               = [bool]$WinRMUseSSL
+            LocalInventoryPath        = [string]$LocalInventoryPath
+            LocalInventoryMaxAgeDays  = [int]$LocalInventoryMaxAgeDays
+            SkipWinRM                 = [bool]$SkipWinRM
+            SkipRemoteFallback        = [bool]$SkipRemoteFallback
+        }
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Paths / defaults
 # ---------------------------------------------------------------------------
@@ -2488,6 +2711,38 @@ $ScriptDir = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($ScriptDir)) {
     $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 }
+
+$resolvedControl = $null
+try {
+    $resolvedControl = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir
+} catch { $resolvedControl = $null }
+if ($resolvedControl -and (Test-Path -LiteralPath $resolvedControl)) {
+    $script:ControlObject = ConvertFrom-Utf8JsonFile -Path $resolvedControl
+    $kind = [string](Get-PropValue $script:ControlObject @('kind', 'Kind'))
+    if ($kind -and $kind -ne 'ServerInventoryControl') {
+        Write-Warning "Control file kind is '$kind' (expected ServerInventoryControl). Loading anyway."
+    }
+    $script:ControlFileUsed = $resolvedControl
+    Set-ControlVariables -Variables (Get-PropValue $script:ControlObject @('variables', 'Variables'))
+    $reportSection = Get-ControlSection $script:ControlObject 'report'
+    if ($null -eq $reportSection) { $reportSection = $script:ControlObject }
+    Apply-ReportControlSection -Section $reportSection
+    Write-Host "Control file      : $resolvedControl" -ForegroundColor Cyan
+} elseif ($ControlFile -and -not $WriteControlFile) {
+    throw "Control file not found: $ControlFile"
+}
+
+if ($WriteControlFile) {
+    $writePath = Resolve-ControlFilePath -Explicit $ControlFile -ScriptDir $ScriptDir -ForWrite
+    $parent = Split-Path -Parent $writePath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    Write-Utf8File -Path $writePath -Content (ConvertTo-Utf8Json (Get-DefaultControlObject))
+    Write-Host "Wrote control file $writePath" -ForegroundColor Green
+    return
+}
+
 if ([string]::IsNullOrWhiteSpace($OutputFolder)) { $OutputFolder = $ScriptDir }
 if ([string]::IsNullOrWhiteSpace($TemplatePath)) {
     $TemplatePath = Join-Path $ScriptDir 'ADComputerReportTemplateUAC.xlsx'
@@ -2508,7 +2763,7 @@ if ($env:LOGONSERVER) {
 $source = 'Interactive'
 if ($ComputerCsv) { $source = 'Csv' }
 elseif ($ComputerName) { $source = 'Names' }
-elseif ($PSBoundParameters.ContainsKey('SearchBase')) { $source = 'AD' }
+elseif ((Test-ParamProvided 'SearchBase') -or $SearchBase) { $source = 'AD' }
 
 $fullWizard = ($source -eq 'Interactive')
 
@@ -2552,17 +2807,17 @@ if (-not $SkipAdLookup) {
     }
 }
 
-# Domain picker (always, unless -Domain was passed)
-if (-not $PSBoundParameters.ContainsKey('Domain') -or [string]::IsNullOrWhiteSpace($Domain)) {
+# Domain picker (always, unless -Domain was passed or set in the control file)
+if (-not (Test-ParamProvided 'Domain') -or [string]::IsNullOrWhiteSpace($Domain)) {
     $Domain = Select-DomainInteractive -Current $logonDomain
 }
 if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $logonDomain }
 if ([string]::IsNullOrWhiteSpace($Domain)) {
-    throw 'No domain selected. Pass -Domain or choose a domain when prompted.'
+    throw 'No domain selected. Pass -Domain, set it in the control file, or choose a domain when prompted.'
 }
 
-# DC in the chosen domain (unless -Server was passed)
-if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpace($Server)) {
+# DC in the chosen domain (unless -Server was passed or set in the control file)
+if (-not (Test-ParamProvided 'Server') -or [string]::IsNullOrWhiteSpace($Server)) {
     $discoveredDc = $null
     if (-not $SkipAdLookup) {
         $discoveredDc = Resolve-DomainControllerName -DomainName $Domain -AdCredential $Credential
@@ -2570,7 +2825,7 @@ if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpa
     if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $defaultDC }
     if ([string]::IsNullOrWhiteSpace($discoveredDc)) { $discoveredDc = $Domain }
 
-    if ($PSBoundParameters.ContainsKey('Domain')) {
+    if (Test-ParamProvided 'Domain') {
         $Server = $discoveredDc
         Write-Host "Domain controller : $Server (discovered for $Domain)" -ForegroundColor Cyan
     } else {
@@ -2585,7 +2840,7 @@ if (-not $PSBoundParameters.ContainsKey('Server') -or [string]::IsNullOrWhiteSpa
 }
 
 if ($fullWizard -or $source -eq 'AD') {
-    if ($source -eq 'AD' -and -not $PSBoundParameters.ContainsKey('SearchBase')) {
+    if ($source -eq 'AD' -and -not (Test-ParamProvided 'SearchBase')) {
         $sb = Read-Host 'Enter the distinguished name of the OU (blank = entire domain)'
         if ($sb) { $SearchBase = $sb }
     }
@@ -2593,36 +2848,36 @@ if ($fullWizard -or $source -eq 'AD') {
 
 if ($fullWizard) {
     if ($source -eq 'Csv') {
-        if (-not $PSBoundParameters.ContainsKey('SkipAdLookup')) {
+        if (-not (Test-ParamProvided 'SkipAdLookup')) {
             $SkipAdLookup = -not (Confirm-Yes 'Enrich CSV rows from Active Directory?' $true)
         }
-        if (-not $PSBoundParameters.ContainsKey('ServersOnly')) {
+        if (-not (Test-ParamProvided 'ServersOnly')) {
             $ServersOnly = Confirm-Yes 'Limit to server objects?' $false
         }
-        if (-not $PSBoundParameters.ContainsKey('EnabledOnly')) {
+        if (-not (Test-ParamProvided 'EnabledOnly')) {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $false
         }
     }
     if ($source -eq 'AD') {
-        if (-not $PSBoundParameters.ContainsKey('ServersOnly')) {
+        if (-not (Test-ParamProvided 'ServersOnly')) {
             $ServersOnly = Confirm-Yes 'Limit to server objects?' $true
         }
-        if (-not $PSBoundParameters.ContainsKey('EnabledOnly')) {
+        if (-not (Test-ParamProvided 'EnabledOnly')) {
             $EnabledOnly = Confirm-Yes 'Enabled accounts only?' $true
         }
     }
-    if (-not $SkipAdLookup -and -not $PSBoundParameters.ContainsKey('SkipReplicationMetadata')) {
+    if (-not $SkipAdLookup -and -not (Test-ParamProvided 'SkipReplicationMetadata')) {
         $SkipReplicationMetadata = -not (Confirm-Yes 'Include AD replication metadata (UAC/logon/password change DC)? Slow on large lists.' $true)
     }
-    if (-not $PSBoundParameters.ContainsKey('LocalInventoryPath')) {
+    if (-not (Test-ParamProvided 'LocalInventoryPath')) {
         if (Confirm-Yes 'Load software/role JSON collected locally on each server (scheduled task)?' $false) {
             $LocalInventoryPath = Read-Host 'Enter folder path containing LocalInventory_*.json files'
         }
     }
-    if (-not $PSBoundParameters.ContainsKey('SkipLiveInventory')) {
+    if (-not (Test-ParamProvided 'SkipLiveInventory')) {
         $SkipLiveInventory = -not (Confirm-Yes 'Ping hosts and collect live hardware, software, and Windows-role inventory?' $true)
     }
-    if (-not $SkipLiveInventory -and -not $PSBoundParameters.ContainsKey('SkipWinRM')) {
+    if (-not $SkipLiveInventory -and -not (Test-ParamProvided 'SkipWinRM')) {
         $SkipWinRM = -not (Confirm-Yes 'Attempt WinRM inventory of reachable hosts? Choose No if WinRM is blocked and you use local JSON collectors.' $true)
     }
 }
@@ -2633,6 +2888,9 @@ Write-Host ''
 Write-Host "Domain            : $Domain" -ForegroundColor Cyan
 Write-Host "Domain controller : $Server" -ForegroundColor Cyan
 Write-Host "Output folder     : $OutputFolder" -ForegroundColor Cyan
+if ($script:ControlFileUsed) {
+    Write-Host "Control file      : $($script:ControlFileUsed)" -ForegroundColor Cyan
+}
 if ($LocalInventoryPath) {
     Write-Host "Local JSON        : $LocalInventoryPath" -ForegroundColor Cyan
 }
@@ -2668,7 +2926,7 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
     $csvHeaders = @($imported.Headers)
     Write-Host ("Loaded {0} computer row(s) from CSV." -f $records.Count)
 
-    if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not $PSBoundParameters.ContainsKey('CsvKeyField')) {
+    if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not (Test-ParamProvided 'CsvKeyField')) {
         $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records $records -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
     } else {
         $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField } | Select-Object -First 1)
@@ -3241,6 +3499,7 @@ try {
             DomainController          = $Server
             CsvKeyField               = $CsvKeyField
             SearchBase                = $SearchBase
+            ControlFile               = $script:ControlFileUsed
             LocalInventoryPath        = $LocalInventoryPath
             Computers                 = $records.Count
             Enabled                   = $enabledN
@@ -3259,6 +3518,10 @@ try {
             SkipWinRM                 = [bool]$SkipWinRM
             SkipRemoteFallback        = [bool]$SkipRemoteFallback
             SkipRolesInventory        = [bool]$SkipRolesInventory
+        }
+        control       = [ordered]@{
+            file      = $script:ControlFileUsed
+            variables = $script:ControlVariables
         }
         computers     = @($jsonComputers.ToArray())
         software      = @($jsonSoftware.ToArray())
@@ -3391,6 +3654,7 @@ try {
         [PSCustomObject]@{ Property = 'SkipWinRM';              Value = [bool]$SkipWinRM }
         [PSCustomObject]@{ Property = 'SkipRemoteFallback';     Value = [bool]$SkipRemoteFallback }
         [PSCustomObject]@{ Property = 'SkipRolesInventory';     Value = [bool]$SkipRolesInventory }
+        [PSCustomObject]@{ Property = 'ControlFile';            Value = $script:ControlFileUsed }
         [PSCustomObject]@{ Property = 'LocalInventoryPath';     Value = $LocalInventoryPath }
         [PSCustomObject]@{ Property = 'Workbook';               Value = $excelPath }
         [PSCustomObject]@{ Property = 'Json';                   Value = $jsonPath }
