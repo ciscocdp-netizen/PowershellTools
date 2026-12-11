@@ -1,52 +1,6 @@
 {
-  "schemaVersion": "1.0",
   "kind": "ServerInventoryControl",
-  "readme": "Put shared paths and names in variables, then reference them as %Name% (Windows env vars such as %ProgramData% also work). Get-ServerInventoryReport.ps1 reads this file via -ControlFile: -CollectLocal uses the collector section, the combined report uses the report section. Command-line parameters override the file. Do not store passwords or credentials here.",
-  "variables": {
-    "InventoryShare": "\\\\fileserver\\ServerInventory$",
-    "InventoryLocal": "%ProgramData%\\ServerInventory",
-    "DomainDns": "contoso.com",
-    "CsvPath": "D:\\Reports\\Computers.csv",
-    "CsvKeyField": "DNSHostName",
-    "ReportFolder": "D:\\Reports\\ServerInventory"
-  },
-  "collector": {
-    "OutputFolder": "%InventoryLocal%",
-    "SharePath": "%InventoryShare%",
-    "IncludeSystemComponents": false,
-    "SkipSoftware": false,
-    "SkipHardware": false,
-    "SkipRoles": false,
-    "KeepHistory": false,
-    "AlsoCsv": false,
-    "TaskName": "Collect-LocalServerInventory",
-    "DailyAt": "02:00"
-  },
-  "report": {
-    "ComputerCsv": "%CsvPath%",
-    "ComputerName": [],
-    "Domain": "%DomainDns%",
-    "Server": "",
-    "CsvKeyField": "%CsvKeyField%",
-    "SearchBase": "",
-    "OutputFolder": "%ReportFolder%",
-    "TemplatePath": "",
-    "PingTimeoutMs": 1000,
-    "ThrottleLimit": 32,
-    "ServersOnly": true,
-    "EnabledOnly": true,
-    "SkipAdLookup": false,
-    "SkipReplicationMetadata": false,
-    "SkipLiveInventory": false,
-    "SkipSoftwareInventory": false,
-    "SkipHardwareInventory": false,
-    "SkipRolesInventory": false,
-    "IncludeSystemComponents": false,
-    "LiveEnabledOnly": true,
-    "WinRMUseSSL": false,
-    "LocalInventoryPath": "%InventoryShare%",
-    "LocalInventoryMaxAgeDays": 0,
-    "SkipWinRM": true,
-    "SkipRemoteFallback": true
-  }
+  "readme": "SharePath is the network folder each server writes LocalInventory_<COMPUTERNAME>.json to. No domain and no credentials. Command-line parameters override this file.",
+  "SharePath": "\\\\fileserver\\ServerInventory$",
+  "DailyAt": "02:00"
 }

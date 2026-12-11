@@ -1,10 +1,10 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Combined AD computer report and live server inventory (software, hardware, ping)
-    with optional CSV import and a local JSON collector (scheduled task). Writes
-    Excel, CSV, and JSON. One script: -CollectLocal on each server, full report
-    from a management host.
+    Combined AD computer report and live server inventory, plus a local JSON
+    collector. On a server, -CollectLocal reads this box only (no domain, no
+    WinRM) and writes JSON to a network share. On a management host, the same
+    script builds the Excel / CSV / JSON report.
 
 .DESCRIPTION
     Best of both worlds from Get-ServerSoftwareInventory.ps1 and
@@ -118,11 +118,13 @@
     roles, and hardware from JSON instead of WinRM.
 
 .PARAMETER CollectLocal
-    Run as a local collector on this computer (scheduled-task mode). Writes
-    LocalInventory_<COMPUTERNAME>.json and exits. No AD, ping, or WinRM.
+    Collect hardware, software, and Windows roles from this computer only.
+    No domain, AD, ping, or WinRM. Writes LocalInventory_<COMPUTERNAME>.json
+    to -SharePath (or the control file SharePath) and exits.
 
 .PARAMETER SharePath
-    With -CollectLocal, copy the JSON snapshot to this UNC or local folder.
+    Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
+    This is the primary output, not a copy. The combined report reads the same path.
 
 .PARAMETER KeepHistory
     With -CollectLocal, also write a timestamped JSON copy.
@@ -193,7 +195,7 @@
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
-    On a server: collect software and roles locally and copy JSON to a share.
+    On a server: collect this box and write JSON to the share. No domain prompt.
 
 .EXAMPLE
     .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json -RunNow
@@ -204,9 +206,10 @@
     Non-interactive combined report from the JSON control file.
 
 .PARAMETER ControlFile
-    Path to ServerInventory.control.json holding shared variables and report
-    settings. If omitted, the script loads one from the script directory or
-    %ProgramData%\ServerInventory when present. Command-line values override it.
+    Path to a small JSON file. For local collect it only needs SharePath
+    (the UNC folder). If omitted, the script loads ServerInventory.control.json
+    from the script directory or %ProgramData%\ServerInventory when present.
+    Command-line values override it.
 
 .PARAMETER WriteControlFile
     Write (or refresh) a control JSON with the current settings and exit.
@@ -217,7 +220,7 @@
     PowerShell  : 5.1
     Template    : ADComputerReportTemplateUAC.xlsx beside this script
     Local JSON  : this script -CollectLocal (scheduled task on each host)
-    Control     : ServerInventory.control.json (variables + collector/report settings)
+    Control     : ServerInventory.control.json (SharePath is enough for local collect)
 #>
 
 [CmdletBinding()]
@@ -309,6 +312,7 @@ $script:ControlFileUsed = ''
 $script:ControlObject = $null
 $script:ReportOutputFolder = ''
 $script:CollectorMode = $false
+$script:CollectShareFailed = $false
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2715,90 +2719,41 @@ function Apply-ReportControlSection {
     }
 }
 
+function Get-ControlSharePath {
+    $raw = Get-PropValue $script:ControlObject 'SharePath'
+    if ([string]::IsNullOrWhiteSpace([string]$raw)) {
+        $col = Get-ControlSection $script:ControlObject 'collector'
+        $raw = Get-PropValue $col 'SharePath'
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$raw) -and $script:ControlVariables) {
+        $raw = $script:ControlVariables['InventoryShare']
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$raw)) { return '' }
+    return (Expand-ControlString ([string]$raw))
+}
+
 function Get-DefaultControlObject {
-    $vars = [ordered]@{}
-    if ($script:ControlVariables -and $script:ControlVariables.Count -gt 0) {
-        foreach ($k in $script:ControlVariables.Keys) { $vars[$k] = $script:ControlVariables[$k] }
-    } else {
-        $vars['InventoryShare'] = '\\fileserver\ServerInventory$'
-        $vars['InventoryLocal'] = '%ProgramData%\ServerInventory'
-        $vars['DomainDns'] = $(if ($Domain) { $Domain } else { 'contoso.com' })
-        $vars['CsvPath'] = $(if ($ComputerCsv) { $ComputerCsv } else { 'D:\Reports\Computers.csv' })
-        $vars['CsvKeyField'] = $(if ($CsvKeyField) { $CsvKeyField } else { 'DNSHostName' })
-        $vars['ReportFolder'] = $(if ($OutputFolder) { $OutputFolder } else { 'D:\Reports\ServerInventory' })
+    $share = $SharePath
+    if ([string]::IsNullOrWhiteSpace($share)) { $share = Get-ControlSharePath }
+    if ([string]::IsNullOrWhiteSpace($share)) { $share = '\\fileserver\ServerInventory$' }
+    $at = $DailyAt
+    if ([string]::IsNullOrWhiteSpace($at)) { $at = '02:00' }
+    $obj = [ordered]@{
+        kind      = 'ServerInventoryControl'
+        readme    = 'SharePath is the network folder each server writes LocalInventory_<COMPUTERNAME>.json to. No domain and no credentials. Command-line parameters override this file.'
+        SharePath = $share
+        DailyAt   = $at
     }
-    $existingCollector = $null
-    if ($script:ControlObject) { $existingCollector = Get-ControlSection $script:ControlObject 'collector' }
-    $collector = [ordered]@{
-        OutputFolder            = '%InventoryLocal%'
-        SharePath               = '%InventoryShare%'
-        IncludeSystemComponents = $false
-        SkipSoftware            = $false
-        SkipHardware            = $false
-        SkipRoles               = $false
-        KeepHistory             = $false
-        AlsoCsv                 = $false
-        TaskName                = 'Collect-LocalServerInventory'
-        DailyAt                 = '02:00'
+    if ($TaskName -and $TaskName -ne 'Collect-LocalServerInventory') {
+        $obj['TaskName'] = $TaskName
     }
-    if ($existingCollector) {
-        foreach ($p in $existingCollector.PSObject.Properties) {
-            $collector[$p.Name] = $p.Value
-        }
+    if ($script:BoundParams.ContainsKey('ComputerCsv') -and $ComputerCsv) { $obj['ComputerCsv'] = [string]$ComputerCsv }
+    if ($script:BoundParams.ContainsKey('Domain') -and $Domain) { $obj['Domain'] = [string]$Domain }
+    if ($script:BoundParams.ContainsKey('CsvKeyField') -and $CsvKeyField) { $obj['CsvKeyField'] = [string]$CsvKeyField }
+    if ($script:BoundParams.ContainsKey('LocalInventoryPath') -and $LocalInventoryPath) {
+        $obj['LocalInventoryPath'] = [string]$LocalInventoryPath
     }
-    $collectorBound = @{
-        SharePath               = { $SharePath }
-        KeepHistory             = { [bool]$KeepHistory }
-        AlsoCsv                 = { [bool]$AlsoCsv }
-        IncludeSystemComponents = { [bool]$IncludeSystemComponents }
-        TaskName                = { $TaskName }
-        DailyAt                 = { $DailyAt }
-        SkipSoftware            = { [bool]$SkipSoftwareInventory }
-        SkipHardware            = { [bool]$SkipHardwareInventory }
-        SkipRoles               = { [bool]$SkipRolesInventory }
-    }
-    foreach ($name in $collectorBound.Keys) {
-        if ($script:BoundParams.ContainsKey($name) -or ($name -eq 'SkipSoftware' -and $script:BoundParams.ContainsKey('SkipSoftwareInventory')) -or ($name -eq 'SkipHardware' -and $script:BoundParams.ContainsKey('SkipHardwareInventory')) -or ($name -eq 'SkipRoles' -and $script:BoundParams.ContainsKey('SkipRolesInventory'))) {
-            $collector[$name] = & $collectorBound[$name]
-        }
-    }
-    if ($script:BoundParams.ContainsKey('OutputFolder') -and $script:CollectorMode) {
-        $collector['OutputFolder'] = $OutputFolder
-    }
-    [ordered]@{
-        schemaVersion = '1.0'
-        kind          = 'ServerInventoryControl'
-        readme        = 'Put shared paths and names in variables, then reference them as %Name%. One script: Get-ServerInventoryReport.ps1 -CollectLocal on each server, full report from a management host. Command-line parameters override this file. Do not store passwords or credentials here.'
-        variables     = $vars
-        collector     = $collector
-        report        = [ordered]@{
-            ComputerCsv               = [string]$ComputerCsv
-            ComputerName              = $(if ($ComputerName) { @($ComputerName) } else { @() })
-            Domain                    = [string]$Domain
-            Server                    = [string]$Server
-            CsvKeyField               = [string]$CsvKeyField
-            SearchBase                = [string]$SearchBase
-            OutputFolder              = $(if ($script:CollectorMode -and $script:ReportOutputFolder) { [string]$script:ReportOutputFolder } else { [string]$OutputFolder })
-            TemplatePath              = [string]$TemplatePath
-            PingTimeoutMs             = [int]$PingTimeoutMs
-            ThrottleLimit             = [int]$ThrottleLimit
-            ServersOnly               = [bool]$ServersOnly
-            EnabledOnly               = [bool]$EnabledOnly
-            SkipAdLookup              = [bool]$SkipAdLookup
-            SkipReplicationMetadata   = [bool]$SkipReplicationMetadata
-            SkipLiveInventory         = [bool]$SkipLiveInventory
-            SkipSoftwareInventory     = [bool]$SkipSoftwareInventory
-            SkipHardwareInventory     = [bool]$SkipHardwareInventory
-            SkipRolesInventory        = [bool]$SkipRolesInventory
-            IncludeSystemComponents   = [bool]$IncludeSystemComponents
-            LiveEnabledOnly           = [bool]$LiveEnabledOnly
-            WinRMUseSSL               = [bool]$WinRMUseSSL
-            LocalInventoryPath        = [string]$LocalInventoryPath
-            LocalInventoryMaxAgeDays  = [int]$LocalInventoryMaxAgeDays
-            SkipWinRM                 = [bool]$SkipWinRM
-            SkipRemoteFallback        = [bool]$SkipRemoteFallback
-        }
-    }
+    return $obj
 }
 
 function Apply-CollectorControlSection {
@@ -2807,7 +2762,7 @@ function Apply-CollectorControlSection {
 
     $strings = @{
         OutputFolder = @('OutputFolder')
-        SharePath    = @('SharePath')
+        SharePath    = @('SharePath', 'InventoryShare')
         TaskName     = @('TaskName')
         DailyAt      = @('DailyAt')
     }
@@ -2965,6 +2920,22 @@ function Register-LocalInventoryTask {
     }
 }
 
+function Resolve-CollectOutputFolder {
+    if (-not [string]::IsNullOrWhiteSpace($SharePath)) {
+        try {
+            if (-not (Test-Path -LiteralPath $SharePath)) {
+                New-Item -ItemType Directory -Path $SharePath -Force | Out-Null
+            }
+        } catch { }
+        if (Test-Path -LiteralPath $SharePath) { return $SharePath }
+        Write-Warning "Share path is not reachable: $SharePath. Writing locally instead."
+        $script:CollectShareFailed = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($OutputFolder)) { return $OutputFolder }
+    if ($env:ProgramData) { return (Join-Path $env:ProgramData 'ServerInventory') }
+    return (Join-Path $ScriptDir 'ServerInventory')
+}
+
 function Invoke-LocalInventoryCollect {
     $doSw = -not $SkipSoftwareInventory
     $doHw = -not $SkipHardwareInventory
@@ -2977,20 +2948,16 @@ function Invoke-LocalInventoryCollect {
     }
     if ([string]::IsNullOrWhiteSpace($computerName)) { $computerName = 'computer' }
 
-    if (-not (Test-Path -LiteralPath $OutputFolder)) {
-        New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+    $destFolder = Resolve-CollectOutputFolder
+    if (-not (Test-Path -LiteralPath $destFolder)) {
+        New-Item -ItemType Directory -Path $destFolder -Force | Out-Null
     }
-    $logDir = Join-Path $OutputFolder 'Logs'
-    if (-not (Test-Path -LiteralPath $logDir)) {
-        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-    }
-    $logPath = Join-Path $logDir ("LocalInventory_{0}_{1}.log" -f $computerName, $collectedLocal.ToString('yyyyMMdd_HHmmss'))
-    try { Start-Transcript -Path $logPath -Append -ErrorAction SilentlyContinue | Out-Null } catch { }
 
     $exitCode = 0
+    if ($script:CollectShareFailed) { $exitCode = 2 }
     try {
         Write-Host ("Collecting local inventory on {0} at {1:yyyy-MM-dd HH:mm:ss}" -f $computerName, $collectedLocal) -ForegroundColor Cyan
-        Write-Host '  Hardware, software, and Windows roles...'
+        Write-Host ("  Hardware, software, and Windows roles -> {0}" -f $destFolder)
         $raw = @(& $script:RemoteInventoryBlock $IncludeSystemComponents $doSw $doHw $doRoles)
 
         $marker = $null
@@ -3015,9 +2982,10 @@ function Invoke-LocalInventoryCollect {
         if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = $computerName }
         if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = 'computer' }
         $dns = [string](Get-PropValue $marker 'DNSHostName')
-        if ([string]::IsNullOrWhiteSpace($dns)) {
-            try { $dns = [string][System.Net.Dns]::GetHostEntry('localhost').HostName } catch { $dns = '' }
+        if ([string]::IsNullOrWhiteSpace($dns) -and $env:USERDNSDOMAIN) {
+            $dns = "$hostName.$($env:USERDNSDOMAIN)"
         }
+        if ([string]::IsNullOrWhiteSpace($dns)) { $dns = $hostName }
         $os = [string](Get-PropValue $marker @('LiveOS', 'OperatingSystem'))
         $ip = [string](Get-PropValue $marker @('LiveIPs', 'IPAddress'))
         if ($ip -and $ip.Contains(';')) { $ip = ($ip -split ';' | Select-Object -First 1).Trim() }
@@ -3101,10 +3069,6 @@ function Invoke-LocalInventoryCollect {
             kind           = 'LocalServerInventory'
             collectedUtc   = $iso
             collectedLocal = $collectedLocal.ToString('yyyy-MM-ddTHH:mm:ss')
-            control        = [ordered]@{
-                file      = $script:ControlFileUsed
-                variables = $script:ControlVariables
-            }
             computer       = [PSCustomObject]$computer
             software       = $(if ($softwareOut.Count -gt 0) { @($softwareOut.ToArray()) } else { New-Object object[] 0 })
             roles          = $(if ($rolesOut.Count -gt 0) { @($rolesOut.ToArray()) } else { New-Object object[] 0 })
@@ -3112,49 +3076,24 @@ function Invoke-LocalInventoryCollect {
 
         $safeName = ($hostName -replace '[^A-Za-z0-9\.\-]', '_')
         if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'computer' }
-        $jsonPath = Join-Path $OutputFolder ("LocalInventory_{0}.json" -f $safeName)
+        $jsonPath = Join-Path $destFolder ("LocalInventory_{0}.json" -f $safeName)
         $json = ConvertTo-Utf8Json $payload
         Write-Utf8File -Path $jsonPath -Content $json
         Write-Host "Wrote $jsonPath" -ForegroundColor Green
 
-        $written = New-Object System.Collections.ArrayList
-        [void]$written.Add($jsonPath)
         if ($KeepHistory) {
-            $histPath = Join-Path $OutputFolder ("LocalInventory_{0}_{1}.json" -f $safeName, $collectedLocal.ToString('yyyyMMdd_HHmmss'))
+            $histPath = Join-Path $destFolder ("LocalInventory_{0}_{1}.json" -f $safeName, $collectedLocal.ToString('yyyyMMdd_HHmmss'))
             Write-Utf8File -Path $histPath -Content $json
-            [void]$written.Add($histPath)
             Write-Host "Wrote $histPath"
         }
         if ($AlsoCsv) {
-            $compCsv = Join-Path $OutputFolder ("Computers_{0}.csv" -f $safeName)
-            $swCsv = Join-Path $OutputFolder ("SoftwareInventory_{0}.csv" -f $safeName)
-            $roleCsv = Join-Path $OutputFolder ("RolesInventory_{0}.csv" -f $safeName)
+            $compCsv = Join-Path $destFolder ("Computers_{0}.csv" -f $safeName)
+            $swCsv = Join-Path $destFolder ("SoftwareInventory_{0}.csv" -f $safeName)
+            $roleCsv = Join-Path $destFolder ("RolesInventory_{0}.csv" -f $safeName)
             [PSCustomObject]$computer | Export-Csv -Path $compCsv -NoTypeInformation -Encoding UTF8
             $softwareOut | Export-Csv -Path $swCsv -NoTypeInformation -Encoding UTF8
             $rolesOut | Export-Csv -Path $roleCsv -NoTypeInformation -Encoding UTF8
-            [void]$written.Add($compCsv)
-            [void]$written.Add($swCsv)
-            [void]$written.Add($roleCsv)
-            Write-Host "Wrote CSV copies in $OutputFolder"
-        }
-        if (-not [string]::IsNullOrWhiteSpace($SharePath)) {
-            if (-not (Test-Path -LiteralPath $SharePath)) {
-                try { New-Item -ItemType Directory -Path $SharePath -Force | Out-Null } catch {
-                    Write-Warning "Share path is not reachable: $SharePath ($($_.Exception.Message))"
-                    $exitCode = 2
-                }
-            }
-            if (Test-Path -LiteralPath $SharePath) {
-                foreach ($f in $written) {
-                    try {
-                        Copy-Item -LiteralPath $f -Destination $SharePath -Force
-                        Write-Host ("Copied {0} -> {1}" -f (Split-Path -Leaf $f), $SharePath)
-                    } catch {
-                        Write-Warning "Copy to share failed for $f : $($_.Exception.Message)"
-                        $exitCode = 2
-                    }
-                }
-            }
+            Write-Host "Wrote CSV copies in $destFolder"
         }
 
         Write-Host ''
@@ -3174,8 +3113,6 @@ function Invoke-LocalInventoryCollect {
     } catch {
         Write-Warning $_.Exception.Message
         $exitCode = 1
-    } finally {
-        try { Stop-Transcript | Out-Null } catch { }
     }
     return $exitCode
 }
@@ -3204,14 +3141,33 @@ if ($resolvedControl -and (Test-Path -LiteralPath $resolvedControl)) {
     }
     $script:ControlFileUsed = $resolvedControl
     Set-ControlVariables -Variables (Get-PropValue $script:ControlObject @('variables', 'Variables'))
-    $reportSection = Get-ControlSection $script:ControlObject 'report'
-    if ($null -eq $reportSection) { $reportSection = $script:ControlObject }
-    Apply-ReportControlSection -Section $reportSection
-    $script:ReportOutputFolder = $OutputFolder
     if ($collectorMode) {
+        Apply-CollectorControlSection -Section $script:ControlObject
         $collectorSection = Get-ControlSection $script:ControlObject 'collector'
-        if ($null -eq $collectorSection) { $collectorSection = $script:ControlObject }
-        Apply-CollectorControlSection -Section $collectorSection
+        if ($collectorSection) { Apply-CollectorControlSection -Section $collectorSection }
+        if (-not $script:BoundParams.ContainsKey('SharePath') -and [string]::IsNullOrWhiteSpace($SharePath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) {
+                $SharePath = $fromFile
+                $script:ControlApplied['SharePath'] = $true
+            }
+        }
+    } else {
+        $reportSection = Get-ControlSection $script:ControlObject 'report'
+        if ($null -eq $reportSection) { $reportSection = $script:ControlObject }
+        Apply-ReportControlSection -Section $reportSection
+        if (-not $script:BoundParams.ContainsKey('LocalInventoryPath') -and [string]::IsNullOrWhiteSpace($LocalInventoryPath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) {
+                $LocalInventoryPath = $fromFile
+                $script:ControlApplied['LocalInventoryPath'] = $true
+            }
+        }
+        if (-not $script:BoundParams.ContainsKey('SharePath') -and [string]::IsNullOrWhiteSpace($SharePath)) {
+            $fromFile = Get-ControlSharePath
+            if ($fromFile) { $SharePath = $fromFile }
+        }
+        $script:ReportOutputFolder = $OutputFolder
     }
     Write-Host "Control file      : $resolvedControl" -ForegroundColor Cyan
 } elseif ($ControlFile -and -not $WriteControlFile) {
@@ -3229,11 +3185,9 @@ if ($WriteControlFile) {
     return
 }
 
-if ($collectorMode -and [string]::IsNullOrWhiteSpace($OutputFolder)) {
-    if ($env:ProgramData) {
-        $OutputFolder = Join-Path $env:ProgramData 'ServerInventory'
-    } else {
-        $OutputFolder = Join-Path $ScriptDir 'ServerInventory'
+if ($collectorMode -and -not $UnregisterScheduledTask -and -not $WriteControlFile) {
+    if ([string]::IsNullOrWhiteSpace($SharePath) -and [string]::IsNullOrWhiteSpace($OutputFolder)) {
+        throw "Local collect writes JSON to a network share. Pass -SharePath '\\\\server\\share' or put SharePath in the control file."
     }
 }
 
@@ -3248,7 +3202,12 @@ if ($RegisterScheduledTask) {
     if ([string]::IsNullOrWhiteSpace($scriptPath)) { $scriptPath = Join-Path $ScriptDir 'Get-ServerInventoryReport.ps1' }
     $taskControl = $script:ControlFileUsed
     if ([string]::IsNullOrWhiteSpace($taskControl)) {
-        $taskControl = Join-Path $OutputFolder 'ServerInventory.control.json'
+        $ctlDir = $OutputFolder
+        if ([string]::IsNullOrWhiteSpace($ctlDir) -and $env:ProgramData) {
+            $ctlDir = Join-Path $env:ProgramData 'ServerInventory'
+        }
+        if ([string]::IsNullOrWhiteSpace($ctlDir)) { $ctlDir = $ScriptDir }
+        $taskControl = Join-Path $ctlDir 'ServerInventory.control.json'
     }
     $taskParent = Split-Path -Parent $taskControl
     if ($taskParent -and -not (Test-Path -LiteralPath $taskParent)) {

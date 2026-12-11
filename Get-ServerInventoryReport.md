@@ -2,7 +2,7 @@
 
 Combines **AD computer reporting** (UAC / last logon / password metadata, formatted Excel template) with **live server inventory** (ping, hardware, installed software, Windows roles). Computers can come from a CSV, a name list, or an AD query.
 
-When WinRM is blocked, collect software and Windows roles **on each server** with the same script (`-CollectLocal` as a scheduled task) and point the combined report at the JSON folder.
+When WinRM is blocked, run **`-CollectLocal` on each server**. It inventories that box only (no domain, no WinRM) and writes JSON to a network share. Point the combined report at the same folder.
 
 ## What you get
 
@@ -83,7 +83,7 @@ A small example file is in `samples/Computers.sample.csv`.
 .\Get-ServerInventoryReport.ps1 -ComputerCsv .\Computers.csv -Domain contoso.com -CsvKeyField DNSHostName `
     -LocalInventoryPath '\\fileserver\ServerInventory$' -SkipWinRM -SkipRemoteFallback
 
-# On each server: collect software and roles locally (no WinRM) and copy JSON to a share
+# On each server: collect this box and write JSON to the share (no domain)
 .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
 
 # On each server: install a daily SYSTEM task that runs -CollectLocal
@@ -112,73 +112,46 @@ Disabled / stale objects stay in the Computers sheet with their AD/CSV data; the
 
 ## Local collector (scheduled task)
 
-Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each server and run it with `-CollectLocal`. It reads Uninstall registry keys and `Get-WindowsFeature` **on the box** (no WinRM) and writes:
+Copy **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** to each server and run `-CollectLocal`. It reads this computer only (no domain, no AD, no WinRM) and writes JSON **directly** to the network share:
 
 ```
-%ProgramData%\ServerInventory\LocalInventory_<COMPUTERNAME>.json
+\\fileserver\ServerInventory$\LocalInventory_<COMPUTERNAME>.json
 ```
 
 ```powershell
-# One-shot collect, copy JSON to a share the report can read
+# Collect this server and write JSON to the share
 .\Get-ServerInventoryReport.ps1 -CollectLocal -SharePath '\\fileserver\ServerInventory$'
 
-# Install a daily 02:30 SYSTEM task (run elevated)
-.\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -SharePath '\\fileserver\ServerInventory$' -DailyAt 02:30 -RunNow
-
-# Optional CSV copies beside the JSON
-.\Get-ServerInventoryReport.ps1 -CollectLocal -AlsoCsv -KeepHistory
+# Daily SYSTEM task (run elevated). The control file holds SharePath.
+.\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json -RunNow
 ```
 
-The scheduled task runs `powershell.exe -File Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile ...` as SYSTEM. Give the task (SYSTEM or a gMSA) write access to the share. Then run the combined report on a management host with `-LocalInventoryPath` and `-SkipWinRM`.
+Give SYSTEM (or a gMSA) write access to the share. The combined report reads the same folder (`SharePath` / `-LocalInventoryPath`).
 
 A sample snapshot is in `samples/LocalInventory.sample.json`.
 
-## JSON control file (system variables)
+## JSON control file
 
-Shared paths, domain, flags, and other settings live in **`ServerInventory.control.json`**. Put reusable values in `variables` and reference them as `%Name%` (Windows environment variables such as `%ProgramData%` also expand).
+For local collect the file only needs the share path. No domain.
 
 ```json
 {
   "kind": "ServerInventoryControl",
-  "variables": {
-    "InventoryShare": "\\\\fileserver\\ServerInventory$",
-    "InventoryLocal": "%ProgramData%\\ServerInventory",
-    "DomainDns": "contoso.com",
-    "CsvPath": "D:\\Reports\\Computers.csv",
-    "ReportFolder": "D:\\Reports\\ServerInventory"
-  },
-  "collector": {
-    "OutputFolder": "%InventoryLocal%",
-    "SharePath": "%InventoryShare%",
-    "DailyAt": "02:00"
-  },
-  "report": {
-    "ComputerCsv": "%CsvPath%",
-    "Domain": "%DomainDns%",
-    "CsvKeyField": "DNSHostName",
-    "OutputFolder": "%ReportFolder%",
-    "LocalInventoryPath": "%InventoryShare%",
-    "SkipWinRM": true,
-    "SkipRemoteFallback": true
-  }
+  "SharePath": "\\\\fileserver\\ServerInventory$",
+  "DailyAt": "02:00"
 }
 ```
 
-A complete sample is `samples/ServerInventory.control.json`. Copy it beside the script or to `%ProgramData%\ServerInventory`. **Do not put passwords in this file.**
+Sample: `samples/ServerInventory.control.json`. Copy it beside the script. **Do not put passwords in this file.**
 
 ```powershell
-# Write a template from current defaults
-.\Get-ServerInventoryReport.ps1 -WriteControlFile -ControlFile .\ServerInventory.control.json
+.\Get-ServerInventoryReport.ps1 -WriteControlFile -ControlFile .\ServerInventory.control.json -SharePath '\\fileserver\ServerInventory$'
 
-# On each server: collect using the collector section (OutputFolder / SharePath)
 .\Get-ServerInventoryReport.ps1 -CollectLocal -ControlFile .\ServerInventory.control.json
 .\Get-ServerInventoryReport.ps1 -RegisterScheduledTask -ControlFile .\ServerInventory.control.json
-
-# Combined report: no prompts for values already in the report section
-.\Get-ServerInventoryReport.ps1 -ControlFile .\ServerInventory.control.json
 ```
 
-Command-line parameters override the control file. If `-ControlFile` is omitted, the script still loads `ServerInventory.control.json` when it sits next to the script or under `%ProgramData%\ServerInventory`. `-CollectLocal` uses the `collector` section (so `OutputFolder` is `%InventoryLocal%`, not the report folder). The full report uses the `report` section.
+Command-line parameters override the file. If `-ControlFile` is omitted, `ServerInventory.control.json` is still loaded when it sits next to the script or under `%ProgramData%\ServerInventory`.
 
 ## Output files
 
@@ -191,11 +164,10 @@ Command-line parameters override the control file. If `-ControlFile` is omitted,
 - `RolesInventory_<domain>_<timestamp>.csv`
 - `ServerStatus_<domain>_<timestamp>.csv`
 
-**Local collect** (`-CollectLocal`, default `%ProgramData%\ServerInventory`):
+**Local collect** (`-CollectLocal`, writes to `-SharePath`):
 
-- `LocalInventory_<COMPUTERNAME>.json`
-- optional timestamped JSON (`-KeepHistory`) and CSV copies (`-AlsoCsv`)
-- copies of those files to `-SharePath` when set
+- `LocalInventory_<COMPUTERNAME>.json` on the network share
+- optional timestamped JSON (`-KeepHistory`) and CSV copies (`-AlsoCsv`) in the same folder
 
 ### Load JSON into Excel, HTML, or SQL
 
