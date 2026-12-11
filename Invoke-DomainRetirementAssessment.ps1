@@ -42,6 +42,9 @@
       dates (Never/empty last). parseFloat was treating 2026-12-01 as 2026.
     - Computer inventory does not request IPv4Address. That property is not in
       LDAP; Get-ADComputer DNS-resolves every host and hangs on stale names.
+    - Every server (member servers, DCs, file servers) is pinged live: DNS is
+      time-boxed, then ICMP, then TCP 445/135 so ICMP-blocked Windows hosts
+      still show as Online. Results appear in the HTML report.
 
     Categories
     ----------
@@ -89,6 +92,15 @@
     Print every domain in the forest and exit (no report). Use this when you
     are not sure which FQDN to pass to -DomainName.
 
+.PARAMETER SkipPing
+    Do not ICMP/TCP-probe servers. Use this on a disconnected jump host.
+
+.PARAMETER PingTimeoutMs
+    Per-attempt timeout for DNS, ICMP, and TCP probes. Default: 1200 ms.
+
+.PARAMETER PingThrottle
+    Concurrent server probes. Default: 32.
+
 .PARAMETER NonInteractive
     Never prompt. If -DomainName / -DomainController are omitted, assess the
     current logon domain even when the forest contains others.
@@ -129,12 +141,15 @@ param(
     [switch] $NoLaunch,
     [switch] $SkipCsv,
     [switch] $ListDomains,
-    [switch] $NonInteractive
+    [switch] $NonInteractive,
+    [switch] $SkipPing,
+    [int]    $PingTimeoutMs    = 1200,
+    [int]    $PingThrottle     = 32
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.1.3'
+$script:AssessmentVersion = '3.2.0'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -776,7 +791,11 @@ function ConvertTo-HtmlTable {
             $text = Format-DisplayValue $val
             $encoded = ConvertTo-HtmlEncoded $text
             $sortEnc = ConvertTo-HtmlEncoded (Get-HtmlSortValue $val $text)
-            [void]$sb.Append("<td title='$encoded' data-sort='$sortEnc'>$encoded</td>")
+            $cell = $encoded
+            if ($prop -eq 'PingStatus') {
+                $cell = Format-PingStatusHtml $text (Get-Safe $row 'PingDetail')
+            }
+            [void]$sb.Append("<td title='$encoded' data-sort='$sortEnc'>$cell</td>")
         }
         [void]$sb.Append('</tr>')
     }
@@ -925,6 +944,205 @@ function New-AlertBox {
     return "<div class='alert-box $cls'>$Html</div>"
 }
 
+function Format-PingStatusHtml {
+    param([string]$Status, [string]$Detail = '')
+    if ([string]::IsNullOrWhiteSpace($Status)) { return '' }
+    $s = $Status
+    $cls = switch ($s) {
+        'Online'     { 'badge badge-online' }
+        'Offline'    { 'badge badge-offline' }
+        'Unresolved' { 'badge badge-dns' }
+        'Skipped'    { 'badge badge-info' }
+        default      { 'badge badge-info' }
+    }
+    $title = if ($Detail) { "$s — $Detail" } else { $s }
+    return "<span class='$cls' title='$(ConvertTo-HtmlEncoded $title)'>$(ConvertTo-HtmlEncoded $s)</span>"
+}
+
+function New-PingResult {
+    param(
+        [string]$Status,
+        [string]$Method = '',
+        [string]$Detail = '',
+        [string]$IP = '',
+        $Ms = $null,
+        [string]$HostName = ''
+    )
+    [PSCustomObject]@{
+        HostName = $HostName
+        Status   = $Status
+        Method   = $Method
+        Detail   = $Detail
+        IP       = $IP
+        Ms       = $Ms
+    }
+}
+
+function Set-RowPingResult {
+    param($Row, $Result)
+    if ($null -eq $Row) { return }
+    if ($null -eq $Result) { return }
+    $Row.PingStatus = [string]$Result.Status
+    $Row.PingDetail = [string]$Result.Detail
+    $Row.PingMethod = [string]$Result.Method
+    $Row.PingIP = [string]$Result.IP
+    $Row.PingMs = $Result.Ms
+}
+
+function Test-LooksLikeIpv4 {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq 'N/A') { return $false }
+    $parsed = $null
+    if (-not [System.Net.IPAddress]::TryParse($Value.Trim(), [ref]$parsed)) { return $false }
+    return ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork)
+}
+
+function Add-ServerPingJob {
+    param($Map, [string]$Name, [string]$DnsName = '', [string]$IP = '')
+    $hostName = $DnsName
+    if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName -eq 'N/A') { $hostName = $Name }
+    $key = Get-HostLookupKey $hostName
+    if (-not $key) { $key = Get-HostLookupKey $Name }
+    if (-not $key) { return }
+    $ip = ''
+    if (Test-LooksLikeIpv4 $IP) { $ip = $IP.Trim() }
+    if ($Map.ContainsKey($key)) {
+        if ($ip -and -not (Test-LooksLikeIpv4 $Map[$key].IP)) { $Map[$key].IP = $ip }
+        return
+    }
+    $Map[$key] = [PSCustomObject]@{
+        Key  = $key
+        Host = $hostName.Trim()
+        IP   = $ip
+        Name = $(if ($Name) { $Name } else { $hostName })
+    }
+    $short = Get-HostShortName $key
+    if ($short -and -not $Map.ContainsKey($short)) { $Map[$short] = $Map[$key] }
+}
+
+function Invoke-ServerPingSweep {
+    param(
+        $Jobs,
+        [int]$TimeoutMs = 1200,
+        [int]$Throttle = 32
+    )
+    $list = @( $Jobs )
+    $map = @{}
+    if ($list.Count -eq 0) { return $map }
+    if ($TimeoutMs -lt 200) { $TimeoutMs = 200 }
+    if ($Throttle -lt 1) { $Throttle = 1 }
+
+    $probe = {
+        param([string]$HostName, [string]$KnownIp, [int]$TimeoutMs)
+        $out = [PSCustomObject]@{
+            HostName = $HostName
+            Status   = 'Offline'
+            Method   = 'No reply'
+            Detail   = 'No ICMP or TCP 445/135 reply'
+            IP       = ''
+            Ms       = $null
+        }
+        $ip = $null
+        $parsed = $null
+        if ($KnownIp -and [System.Net.IPAddress]::TryParse($KnownIp, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $ip = $parsed.ToString()
+        }
+        if (-not $ip -and $HostName -and [System.Net.IPAddress]::TryParse($HostName, [ref]$parsed) -and $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $ip = $parsed.ToString()
+        }
+        if (-not $ip -and $HostName) {
+            try {
+                $ar = [System.Net.Dns]::BeginGetHostAddresses($HostName, $null, $null)
+                if ($ar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+                    $addrs = [System.Net.Dns]::EndGetHostAddresses($ar)
+                    foreach ($a in $addrs) {
+                        if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                            $ip = $a.ToString()
+                            break
+                        }
+                    }
+                }
+            } catch { }
+        }
+        if (-not $ip) {
+            $out.Status = 'Unresolved'
+            $out.Method = 'DNS'
+            $out.Detail = 'DNS lookup failed or timed out'
+            return $out
+        }
+        $out.IP = $ip
+        try {
+            $ping = New-Object System.Net.NetworkInformation.Ping
+            try {
+                $reply = $ping.Send($ip, $TimeoutMs)
+                if ($reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    $out.Status = 'Online'
+                    $out.Method = 'ICMP'
+                    $out.Ms = [int]$reply.RoundtripTime
+                    $out.Detail = "ICMP $($out.Ms) ms"
+                    return $out
+                }
+            } finally { $ping.Dispose() }
+        } catch { }
+        foreach ($port in @(445, 135)) {
+            $client = $null
+            try {
+                $client = New-Object System.Net.Sockets.TcpClient
+                $iar = $client.BeginConnect($ip, $port, $null, $null)
+                if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+                    try { $client.EndConnect($iar) } catch { continue }
+                    if ($client.Connected) {
+                        $out.Status = 'Online'
+                        $out.Method = "TCP $port"
+                        $out.Detail = "ICMP blocked; TCP $port open"
+                        return $out
+                    }
+                }
+            } catch { }
+            finally {
+                if ($client) { try { $client.Close() } catch { } }
+            }
+        }
+        return $out
+    }
+
+    $n = $list.Count
+    $poolSize = [Math]::Min($Throttle, $n)
+    $pool = [runspacefactory]::CreateRunspacePool(1, $poolSize)
+    $pool.Open()
+    $handles = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($j in $list) {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($probe).AddArgument([string]$j.Host).AddArgument([string]$j.IP).AddArgument([int]$TimeoutMs)
+            $handles.Add([PSCustomObject]@{ PS = $ps; Handle = $ps.BeginInvoke(); Key = [string]$j.Key })
+        }
+        $done = 0
+        foreach ($h in $handles) {
+            try {
+                $out = $h.PS.EndInvoke($h.Handle)
+                $item = $null
+                foreach ($o in @($out)) { $item = $o; break }
+                if ($item) { $map[$h.Key] = $item }
+                else { $map[$h.Key] = New-PingResult -Status 'Offline' -Method 'Error' -Detail 'No probe result' -HostName $h.Key }
+            } catch {
+                $map[$h.Key] = New-PingResult -Status 'Offline' -Method 'Error' -Detail $_.Exception.Message -HostName $h.Key
+            } finally {
+                try { $h.PS.Dispose() } catch { }
+                $done++
+                if ($done % 10 -eq 0 -or $done -eq $n) {
+                    Write-Host ("      Pinged {0} / {1} servers" -f $done, $n) -ForegroundColor DarkGray
+                }
+            }
+        }
+    } finally {
+        try { $pool.Close() } catch { }
+        try { $pool.Dispose() } catch { }
+    }
+    return $map
+}
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Setup
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -961,7 +1179,7 @@ $AssessmentDate = Get-Date -Format 'dddd, MMMM dd, yyyy  HH:mm:ss'
 
 Write-Host ''
 Write-Host '╔══════════════════════════════════════════════════════════╗' -ForegroundColor Cyan
-Write-Host '║  Legacy Domain Retirement Assessment  v3.1.3              ║' -ForegroundColor Cyan
+Write-Host ("║  Legacy Domain Retirement Assessment  v{0,-12}     ║" -f $script:AssessmentVersion) -ForegroundColor Cyan
 Write-Host '╚══════════════════════════════════════════════════════════╝' -ForegroundColor Cyan
 Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
@@ -969,6 +1187,8 @@ if ($script:ChosenDC)  { Write-Host "Target DC   : $($script:ChosenDC)" -Foregro
 if ($script:ChosenDomain) { Write-Host "Domain      : $($script:ChosenDomain)" -ForegroundColor Yellow }
 if ($Credential)       { Write-Host "Credential  : $($Credential.UserName)" -ForegroundColor Yellow }
 if ($AccurateLastLogon){ Write-Host 'LastLogon   : Per-DC lastLogon (accurate, slower)' -ForegroundColor Yellow }
+if ($SkipPing)         { Write-Host 'Ping        : Skipped' -ForegroundColor DarkGray }
+else                   { Write-Host "Ping        : Servers ICMP + TCP 445/135 (${PingTimeoutMs} ms, throttle $PingThrottle)" -ForegroundColor Yellow }
 Write-Host "StaleDays   : $StaleDays" -ForegroundColor Yellow
 Write-Host ''
 
@@ -1154,6 +1374,10 @@ $ExchangeServers = @()
 $SccmContainers = @()
 $DfsNamespaces = @()
 $FileServerRows = @()
+$ServerPingRows = @()
+$ServersOnline = @()
+$ServersOffline = @()
+$ServersUnresolved = @()
 $UncDependencyRows = @()
 $MemberFileServers = @()
 $ExternalFileHosts = @()
@@ -1254,7 +1478,7 @@ if ($DemoMode) {
     Write-QueryNote 'Demo' 'Report built from synthetic data. Connect to a domain without -DemoMode for a live assessment.'
 }
 else {
-    Write-Host '[1/24] Domain, forest, RootDSE...' -ForegroundColor White
+    Write-Host '[1/25] Domain, forest, RootDSE...' -ForegroundColor White
     $Domain = Invoke-AdCmd '1/24 Domain' 'Get-ADDomain' { param($p) Get-ADDomain @p -ErrorAction Stop } $null
     $Forest = Invoke-AdCmd '1/24 Forest' 'Get-ADForest' { param($p) Get-ADForest @p -ErrorAction Stop } $null
     $RootDSE = Invoke-AdCmd '1/24 RootDSE' 'Get-ADRootDSE' { param($p) Get-ADRootDSE @p -ErrorAction Stop } $null
@@ -1272,10 +1496,10 @@ else {
     $ForestNC = Get-PropText $RootDSE 'rootDomainNamingContext' ''
     if ($ForestNC -eq 'N/A') { $ForestNC = $DomainNC }
 
-    Write-Host '[2/24] Domain controllers...' -ForegroundColor White
+    Write-Host '[2/25] Domain controllers...' -ForegroundColor White
     $DCs = @(Invoke-AdCmd '2/24 DCs' 'Get-ADDomainController' { param($p) Get-ADDomainController -Filter * @p -ErrorAction Stop })
 
-    Write-Host '[3/24] FSMO / schema / partitions...' -ForegroundColor White
+    Write-Host '[3/25] FSMO / schema / partitions...' -ForegroundColor White
     $schemaObj = $null
     if ($SchemaNC -and $SchemaNC -ne 'N/A') {
         $schemaObj = try {
@@ -1318,18 +1542,18 @@ else {
         }
     }
 
-    Write-Host '[4/24] Sites, subnets, site links...' -ForegroundColor White
+    Write-Host '[4/25] Sites, subnets, site links...' -ForegroundColor White
     $Sites = @(Invoke-AdCmd '4/24 Sites' 'Get-ADReplicationSite' { param($p) Get-ADReplicationSite -Filter * @p -ErrorAction Stop })
     $Subnets = @(Invoke-AdCmd '4/24 Subnets' 'Get-ADReplicationSubnet' { param($p) Get-ADReplicationSubnet -Filter * @p -ErrorAction Stop })
     $SiteLinks = @(Invoke-AdCmd '4/24 SiteLinks' 'Get-ADReplicationSiteLink' { param($p) Get-ADReplicationSiteLink -Filter * @p -ErrorAction Stop })
 
-    Write-Host '[5/24] Users...' -ForegroundColor White
+    Write-Host '[5/25] Users...' -ForegroundColor White
     $AllUsers = @(Invoke-AdQueryWithPropertyFallback '5/24 Users' 'Get-ADUser' {
         param($p, $props)
         Get-ADUser -Filter * -Properties $props -ResultPageSize 500 @p -ErrorAction Stop | Write-AdCount -Noun 'users'
     } $UserProps)
 
-    Write-Host '[6/24] Computers...' -ForegroundColor White
+    Write-Host '[6/25] Computers...' -ForegroundColor White
     Write-Host '      LDAP only. IPv4Address is skipped (it DNS-resolves every host and stalls on stale names).' -ForegroundColor DarkGray
     $AllComputers = @(Invoke-AdQueryWithPropertyFallback '6/24 Computers' 'Get-ADComputer' {
         param($p, $props)
@@ -1365,15 +1589,15 @@ else {
         Write-QueryNote 'LastLogon' 'Using replicated lastLogonTimestamp (LastLogonDate). It can lag 9–14 days. Use -AccurateLastLogon for per-DC lastLogon.'
     }
 
-    Write-Host '[7/24] Groups...' -ForegroundColor White
+    Write-Host '[7/25] Groups...' -ForegroundColor White
     $AllGroups = @(Invoke-AdCmd '7/24 Groups' 'Get-ADGroup' {
         param($p) Get-ADGroup -Filter * -Properties GroupCategory, GroupScope, Members, Mail, Description, ManagedBy, WhenCreated, memberOf, SID @p -ErrorAction Stop
     })
 
-    Write-Host '[8/24] Trusts...' -ForegroundColor White
+    Write-Host '[8/25] Trusts...' -ForegroundColor White
     $Trusts = @(Invoke-AdCmd '8/24 Trusts' 'Get-ADTrust' { param($p) Get-ADTrust -Filter * @p -ErrorAction Stop })
 
-    Write-Host '[9/24] GPOs, links, WMI filters...' -ForegroundColor White
+    Write-Host '[9/25] GPOs, links, WMI filters...' -ForegroundColor White
     if ($DomainNC) {
         $gpoBase = "CN=Policies,CN=System,$DomainNC"
         $RawGPOs = @()
@@ -1417,7 +1641,7 @@ else {
         catch { Write-QueryNote 'WMI Filters' 'No WMI filter container (or access denied).' }
     }
 
-    Write-Host '[10/24] DNS zones (AD partitions)...' -ForegroundColor White
+    Write-Host '[10/25] DNS zones (AD partitions)...' -ForegroundColor White
     $dnsBases = @()
     if ($DomainNC) {
         $dnsBases += [PSCustomObject]@{ Base = "CN=MicrosoftDNS,DC=DomainDnsZones,$DomainNC"; Partition = 'DomainDnsZones' }
@@ -1486,7 +1710,7 @@ else {
         }
     }
 
-    Write-Host '[11/24] DHCP (authorised servers in configuration NC)...' -ForegroundColor White
+    Write-Host '[11/25] DHCP (authorised servers in configuration NC)...' -ForegroundColor White
     if ($ConfigNC -and $ConfigNC -ne 'N/A') {
         try {
             $p = $script:AdServerParam
@@ -1515,7 +1739,7 @@ else {
         catch { Write-ErrorEntry '11/24 DHCP' 'DHCP-ADObject' $_ }
     }
 
-    Write-Host '[12/24] AD CS, templates, AIA/CDP...' -ForegroundColor White
+    Write-Host '[12/25] AD CS, templates, AIA/CDP...' -ForegroundColor White
     if ($ConfigNC -and $ConfigNC -ne 'N/A') {
         $pki = "CN=Public Key Services,CN=Services,$ConfigNC"
         try {
@@ -1569,7 +1793,7 @@ else {
         catch { }
     }
 
-    Write-Host '[13/24] AD FS, Entra Connect, NPS...' -ForegroundColor White
+    Write-Host '[13/25] AD FS, Entra Connect, NPS...' -ForegroundColor White
     if ($ConfigNC -and $ConfigNC -ne 'N/A') {
         try {
             $p = $script:AdServerParam
@@ -1629,7 +1853,7 @@ else {
         }
     }
 
-    Write-Host '[14/24] Replication health...' -ForegroundColor White
+    Write-Host '[14/25] Replication health...' -ForegroundColor White
     $replTargets = @($DCs | ForEach-Object { Get-PropText $_ 'HostName' '' } | Where-Object { $_ -and $_ -ne 'N/A' })
     if ($replTargets.Count -eq 0) { $replTargets = @('*') }
     foreach ($rt in $replTargets) {
@@ -1707,7 +1931,7 @@ else {
         }
     }
 
-    Write-Host '[15/24] SYSVOL / DFSR (from AD, not local registry)...' -ForegroundColor White
+    Write-Host '[15/25] SYSVOL / DFSR (from AD, not local registry)...' -ForegroundColor White
     $SysvolSource = 'AD'
     if ($DomainNC) {
         try {
@@ -1739,7 +1963,7 @@ else {
         }
     }
 
-    Write-Host '[16/24] Kerberos delegation and RBCD...' -ForegroundColor White
+    Write-Host '[16/25] Kerberos delegation and RBCD...' -ForegroundColor White
     try {
         $p = $script:AdServerParam
         $Unconstrained = @(Get-ADObject -LDAPFilter '(&(userAccountControl:1.2.840.113556.1.4.803:=524288)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))' `
@@ -1785,7 +2009,7 @@ else {
     }
     catch { Write-QueryNote 'RBCD' 'msDS-AllowedToActOnBehalfOfOtherIdentity query failed (attribute may not exist at this FL).' }
 
-    Write-Host '[17/24] Organizational units...' -ForegroundColor White
+    Write-Host '[17/25] Organizational units...' -ForegroundColor White
     $OUs = @()
     if ($DomainNC -and $DomainNC -ne 'N/A') {
         # LinkedGroupPolicyObjects resolves each gpLink GUID. A deleted GPO makes
@@ -1816,7 +2040,7 @@ else {
         Write-QueryNote 'OUs' 'Skipped: domain distinguished name was not available.'
     }
 
-    Write-Host '[18/24] Password policy, FGPP, recycle bin, tombstone...' -ForegroundColor White
+    Write-Host '[18/25] Password policy, FGPP, recycle bin, tombstone...' -ForegroundColor White
     try {
         $p = $script:AdServerParam
         $PasswordPolicy = Get-ADDefaultDomainPasswordPolicy @p -ErrorAction Stop
@@ -1859,7 +2083,7 @@ else {
         catch { }
     }
 
-    Write-Host '[19/24] gMSA, KDS root key, BitLocker, LAPS, hybrid join...' -ForegroundColor White
+    Write-Host '[19/25] gMSA, KDS root key, BitLocker, LAPS, hybrid join...' -ForegroundColor White
     try {
         $p = $script:AdServerParam
         $Gmsa = @(Get-ADServiceAccount -Filter * -Properties DNSHostName, Enabled, 'msDS-ManagedPasswordInterval', PrincipalsAllowedToRetrieveManagedPassword @p -ErrorAction Stop |
@@ -1918,7 +2142,7 @@ else {
         catch { }
     }
 
-    Write-Host '[20/24] Exchange, SCCM, DFS, printers, SCPs, FSPs...' -ForegroundColor White
+    Write-Host '[20/25] Exchange, SCCM, DFS, printers, SCPs, FSPs...' -ForegroundColor White
     if ($ConfigNC -and $ConfigNC -ne 'N/A') {
         try {
             $p = $script:AdServerParam
@@ -2010,7 +2234,7 @@ else {
         catch { }
     }
 
-    Write-Host '[21/24] KRBTGT password age...' -ForegroundColor White
+    Write-Host '[21/25] KRBTGT password age...' -ForegroundColor White
     $krbtgt = @($AllUsers | Where-Object { ([string](Get-Safe $_ 'SamAccountName')) -eq 'krbtgt' } | Select-Object -First 1)
     if ($krbtgt) {
         $kPwd = ConvertFrom-AdDate (Get-Safe $krbtgt 'PasswordLastSet')
@@ -2022,7 +2246,7 @@ else {
 #  Projection / classification (shared by live + demo)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-Write-Host '[22/24] Classifying users, computers, groups...' -ForegroundColor White
+Write-Host '[22/25] Classifying users, computers, groups...' -ForegroundColor White
 
 function Get-BestLogon {
     param($Obj)
@@ -2138,6 +2362,11 @@ $ComputerRows = @($AllComputers | ForEach-Object {
         ObjectClass       = 'computer'
         HasCifsSpn        = [bool]((Join-StringList $spns) -match '(^|;)\s*CIFS/')
         IsFileServer      = $false
+        PingStatus        = ''
+        PingDetail        = ''
+        PingMethod        = ''
+        PingIP            = ''
+        PingMs            = $null
     }
 })
 
@@ -2380,6 +2609,11 @@ $FileServerRows = @($script:FileServerMap.Values | ForEach-Object {
         Shares            = Join-StringList $_.Shares
         Sources           = $src
         DistinguishedName = $_.DistinguishedName
+        PingStatus        = ''
+        PingDetail        = ''
+        PingMethod        = ''
+        PingIP            = ''
+        PingMs            = $null
     }
 } | Sort-Object Classification, Name)
 
@@ -2764,6 +2998,11 @@ $DcRows = @($DCs | ForEach-Object {
         OperationMasterRoles  = Format-DisplayValue (Get-Safe $_ 'OperationMasterRoles')
         Enabled               = Get-PropText $_ 'Enabled' ''
         NTDSSettings          = Get-PropText $_ 'NTDSSettingsObjectDN' ''
+        PingStatus            = ''
+        PingDetail            = ''
+        PingMethod            = ''
+        PingIP                = ''
+        PingMs                = $null
     }
 })
 
@@ -2850,10 +3089,117 @@ if ($null -eq $PasswordPolicy) {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════
+#  Live ping of every server (member servers, DCs, file servers)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+Write-Host '[23/25] Pinging servers (ICMP, then TCP 445/135)...' -ForegroundColor White
+
+$serverPingJobs = @{}
+foreach ($c in $ComputerRows) {
+    if ($c.IsServer -or $c.IsDC) {
+        Add-ServerPingJob $serverPingJobs ([string]$c.Name) ([string]$c.DNSHostName) ([string]$c.IPv4Address)
+    }
+}
+foreach ($d in $DcRows) {
+    Add-ServerPingJob $serverPingJobs ([string]$d.HostName) ([string]$d.HostName) ([string]$d.IPv4Address)
+}
+foreach ($f in $FileServerRows) {
+    Add-ServerPingJob $serverPingJobs ([string]$f.Name) ([string]$f.DNSHostName) ([string]$f.IPv4Address)
+}
+
+$uniquePingJobs = New-Object System.Collections.Generic.List[object]
+$seenPingKey = @{}
+foreach ($j in $serverPingJobs.Values) {
+    $jk = [string]$j.Key
+    if ([string]::IsNullOrWhiteSpace($jk) -or $seenPingKey.ContainsKey($jk)) { continue }
+    $seenPingKey[$jk] = $true
+    [void]$uniquePingJobs.Add($j)
+}
+
+$pingByKey = @{}
+if ($SkipPing) {
+    Write-Host '      SkipPing: not probing the network.' -ForegroundColor DarkGray
+    Write-QueryNote 'Ping' 'Server ping was skipped (-SkipPing). Online/Offline columns are empty.'
+} elseif ($DemoMode) {
+    Write-Host '      DemoMode: synthetic ping results (no packets sent).' -ForegroundColor Magenta
+    foreach ($j in $uniquePingJobs) {
+        $offlineDemo = $j.Name -eq 'NPS01' -or $j.Host -like 'nps01*'
+        if ($offlineDemo) {
+            $pingByKey[$j.Key] = New-PingResult -Status 'Offline' -Method 'No reply' -Detail 'Demo: no ICMP or TCP 445/135 reply' -IP '10.10.10.60' -HostName $j.Host
+        } else {
+            $ip = $j.IP
+            if (-not $ip) { $ip = '10.10.10.40' }
+            $pingByKey[$j.Key] = New-PingResult -Status 'Online' -Method 'ICMP' -Detail 'ICMP 1 ms (demo)' -IP $ip -Ms 1 -HostName $j.Host
+        }
+    }
+} else {
+    Write-Host ("      {0} unique server name(s). DNS lookups are time-boxed at {1} ms." -f $uniquePingJobs.Count, $PingTimeoutMs) -ForegroundColor DarkGray
+    try {
+        $pingByKey = Invoke-ServerPingSweep -Jobs @($uniquePingJobs.ToArray()) -TimeoutMs $PingTimeoutMs -Throttle $PingThrottle
+        Write-QueryNote 'Ping' 'Servers were probed with a time-boxed DNS lookup, ICMP, then TCP 445 and 135. ICMP-blocked Windows hosts still count as Online if SMB/RPC answered. Workstations were not scanned.'
+    } catch {
+        Write-ErrorEntry -Step '23/25 Ping' -Category 'Ping' -Err $_
+        Write-QueryNote 'Ping' "Ping sweep failed: $($_.Exception.Message)"
+        $pingByKey = @{}
+    }
+}
+
+function Get-PingResultForHost {
+    param([string]$Name, [string]$DnsName = '')
+    $keys = @(
+        (Get-HostLookupKey $DnsName)
+        (Get-HostLookupKey $Name)
+        (Get-HostShortName (Get-HostLookupKey $DnsName))
+        (Get-HostShortName (Get-HostLookupKey $Name))
+    )
+    foreach ($k in $keys) {
+        if ($k -and $pingByKey.ContainsKey($k)) { return $pingByKey[$k] }
+    }
+    return $null
+}
+
+foreach ($c in $ComputerRows) {
+    if ($c.IsServer -or $c.IsDC) {
+        $r = Get-PingResultForHost ([string]$c.Name) ([string]$c.DNSHostName)
+        if ($r) { Set-RowPingResult $c $r }
+        elseif ($SkipPing) { Set-RowPingResult $c (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
+    }
+}
+foreach ($d in $DcRows) {
+    $r = Get-PingResultForHost ([string]$d.HostName) ([string]$d.HostName)
+    if ($r) { Set-RowPingResult $d $r }
+    elseif ($SkipPing) { Set-RowPingResult $d (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
+}
+foreach ($f in $FileServerRows) {
+    $r = Get-PingResultForHost ([string]$f.Name) ([string]$f.DNSHostName)
+    if ($r) { Set-RowPingResult $f $r }
+    elseif ($SkipPing) { Set-RowPingResult $f (New-PingResult -Status 'Skipped' -Detail 'SkipPing') }
+}
+
+$ServerPingRows = @(
+    $uniquePingJobs | ForEach-Object {
+        $r = if ($pingByKey.ContainsKey($_.Key)) { $pingByKey[$_.Key] } else { $null }
+        [PSCustomObject]@{
+            Name       = $_.Name
+            HostName   = $_.Host
+            PingStatus = $(if ($r) { $r.Status } elseif ($SkipPing) { 'Skipped' } else { 'Offline' })
+            PingMethod = $(if ($r) { $r.Method } else { '' })
+            PingDetail = $(if ($r) { $r.Detail } else { '' })
+            PingIP     = $(if ($r) { $r.IP } else { $_.IP })
+            PingMs     = $(if ($r) { $r.Ms } else { $null })
+        }
+    } | Sort-Object PingStatus, Name
+)
+$ServersOnline     = @($ServerPingRows | Where-Object { $_.PingStatus -eq 'Online' })
+$ServersOffline    = @($ServerPingRows | Where-Object { $_.PingStatus -eq 'Offline' })
+$ServersUnresolved = @($ServerPingRows | Where-Object { $_.PingStatus -eq 'Unresolved' })
+Write-Host ("      Online {0}  Offline {1}  Unresolved {2}" -f $ServersOnline.Count, $ServersOffline.Count, $ServersUnresolved.Count) -ForegroundColor DarkGray
+
+# ═══════════════════════════════════════════════════════════════════════════════
 #  Risk scoring
 # ═══════════════════════════════════════════════════════════════════════════════
 
-Write-Host '[23/24] Computing retirement readiness...' -ForegroundColor White
+Write-Host '[24/25] Computing retirement readiness...' -ForegroundColor White
 
 $Blockers = New-Object 'System.Collections.Generic.List[PSCustomObject]'
 function Add-Blocker {
@@ -2881,6 +3227,15 @@ if ($ActiveComputers.Count -gt 0) {
 }
 if ($ServerComputers.Count -gt 0) {
     Add-Blocker 'Member Servers' 'Critical' $ServerComputers.Count "$($ServerComputers.Count) non-DC server-class computer object(s) in this domain." 'Inventory workloads (SQL, file, print, IIS, app). These are usually the last objects that still need the domain.'
+}
+if ($ServersOnline.Count -gt 0) {
+    Add-Blocker 'Servers Online' 'Critical' $ServersOnline.Count "$($ServersOnline.Count) of $($ServerPingRows.Count) server(s) answered ICMP or TCP 445/135 from this host. Live workloads are still on this domain." 'Migrate those servers before demotion. ICMP-blocked Windows hosts still count as Online if SMB (445) or RPC (135) answered.'
+}
+if ($ServersOffline.Count -gt 0) {
+    Add-Blocker 'Servers Offline' 'Medium' $ServersOffline.Count "$($ServersOffline.Count) server(s) resolved in DNS but did not answer ICMP or TCP 445/135. AD lastLogon/PasswordLastSet can still look active for weeks after a host is powered off." 'Confirm they are powered off or firewalled, then disable the computer objects. Do not treat AD activity alone as proof the box is running.'
+}
+if ($ServersUnresolved.Count -gt 0) {
+    Add-Blocker 'Servers Unresolved DNS' 'Low' $ServersUnresolved.Count "$($ServersUnresolved.Count) server name(s) had no IPv4 address within $($PingTimeoutMs) ms. They may be stale AD objects or missing DNS records." 'Clean up DNS and stale computer accounts. A missing A record is not the same as Offline.'
 }
 if ($MemberFileServers.Count -gt 0) {
     Add-Blocker 'File Servers' 'Critical' $MemberFileServers.Count "$($MemberFileServers.Count) file server(s) in this domain (CIFS SPN, UNC home/profile/script, DFS host, or name/OU hint). $($FileUncRows.Count) user UNC path(s) still point at them." 'Migrate shares (robocopy / DFS replication), rewrite homeDirectory / profilePath / logon scripts, update drive-map GPOs, then re-ACL in the target domain. NAS devices that bind to this domain must be re-joined too.'
@@ -3024,7 +3379,7 @@ function Get-BlockerRows {
 #  CSV / JSON exports
 # ═══════════════════════════════════════════════════════════════════════════════
 
-Write-Host '[24/24] Writing CSV extracts and HTML report...' -ForegroundColor White
+Write-Host '[25/25] Writing CSV extracts and HTML report...' -ForegroundColor White
 
 $DomainDisplayName = Get-PropText $Domain 'DNSRoot' ''
 $ForestDisplayName = Get-PropText $Forest 'Name' ''
@@ -3046,6 +3401,7 @@ Export-AssessmentCsv 'Users-LogonScripts' $LogonScriptUsers
 Export-AssessmentCsv 'Computers' $ComputerRows
 Export-AssessmentCsv 'Computers-Active' $ActiveComputers
 Export-AssessmentCsv 'Computers-Stale' $StaleComputers
+Export-AssessmentCsv 'Servers-Ping' $ServerPingRows
 Export-AssessmentCsv 'FileServers' $FileServerRows
 Export-AssessmentCsv 'UncDependencies' $UncDependencyRows
 Export-AssessmentCsv 'Groups' $GroupRows
@@ -3094,6 +3450,10 @@ $summary = [PSCustomObject]@{
     Computers          = $ComputerRows.Count
     ActiveComputers    = $ActiveComputers.Count
     FileServers        = $FileServerRows.Count
+    ServersPinged      = $ServerPingRows.Count
+    ServersOnline      = $ServersOnline.Count
+    ServersOffline     = $ServersOffline.Count
+    ServersUnresolved  = $ServersUnresolved.Count
     UncDependencies    = $UncDependencyRows.Count
     Groups             = $GroupRows.Count
     Trusts             = $TrustRows.Count
@@ -3193,6 +3553,9 @@ a{color:inherit;text-decoration:none}
 .badge-medium  {background:rgba(240,192,64,.12);color:#f0c040;border:1px solid rgba(240,192,64,.25)}
 .badge-low     {background:rgba(82,196,26,.12); color:#52c41a;border:1px solid rgba(82,196,26,.25)}
 .badge-info    {background:rgba(88,166,255,.12);color:#58a6ff;border:1px solid rgba(88,166,255,.25)}
+.badge-online {background:rgba(34,197,94,.12);color:#22c55e;border:1px solid rgba(34,197,94,.25)}
+.badge-offline{background:rgba(255,77,79,.12);color:#ff4d4f;border:1px solid rgba(255,77,79,.25)}
+.badge-dns    {background:rgba(240,192,64,.12);color:#f0c040;border:1px solid rgba(240,192,64,.25)}
 .table-toolbar{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
 .table-search{background:var(--bg-s);border:1px solid var(--ba);border-radius:5px;padding:6px 12px;color:var(--tp);font-size:13px;width:240px;outline:none}
 .table-search:focus{border-color:var(--blue)}
@@ -3327,13 +3690,14 @@ $SIDHTable      = ConvertTo-HtmlTable 'tblSIDH'     $UsersWithSIDHistory @('Name
 $AdminTable     = ConvertTo-HtmlTable 'tblAdmin'    $AdminCountUsers @('Name','SamAccountName','Enabled','AdminCount','UacFlags','DistinguishedName') 'csv/Users-AdminCount.csv'
 $ScriptTable    = ConvertTo-HtmlTable 'tblScripts'  $LogonScriptUsers @('Name','SamAccountName','ScriptPath','HomeDirectory','ProfilePath','DistinguishedName') 'csv/Users-LogonScripts.csv'
 $KerberosTable  = ConvertTo-HtmlTable 'tblKerb'     (@($NoPreauthUsers + $PwdNotReqUsers) | Select-Object -Unique) @('Name','SamAccountName','DoNotRequirePreAuth','PasswordNotRequired','ReversibleEncryption','UacFlags','DistinguishedName') ''
-$CompsTable     = ConvertTo-HtmlTable 'tblComps'    $ComputerRows @('Name','DNSHostName','Enabled','Activity','LastLogonDisplay','ActivitySource','OperatingSystem','IPv4Address','DistinguishedName') 'csv/Computers.csv' 'Computers'
-$ActCmpTable    = ConvertTo-HtmlTable 'tblActCmp'   $ActiveComputers @('Name','DNSHostName','LastLogonDisplay','OperatingSystem','IPv4Address','DistinguishedName') 'csv/Computers-Active.csv'
-$StaleCmpTable  = ConvertTo-HtmlTable 'tblStaleCmp' $StaleComputers @('Name','DNSHostName','Enabled','LastLogonDisplay','OperatingSystem','DistinguishedName') 'csv/Computers-Stale.csv'
+$CompsTable     = ConvertTo-HtmlTable 'tblComps'    $ComputerRows @('Name','DNSHostName','Enabled','Activity','PingStatus','LastLogonDisplay','ActivitySource','OperatingSystem','PingIP','DistinguishedName') 'csv/Computers.csv' 'Computers'
+$ActCmpTable    = ConvertTo-HtmlTable 'tblActCmp'   $ActiveComputers @('Name','DNSHostName','PingStatus','LastLogonDisplay','OperatingSystem','PingIP','DistinguishedName') 'csv/Computers-Active.csv'
+$StaleCmpTable  = ConvertTo-HtmlTable 'tblStaleCmp' $StaleComputers @('Name','DNSHostName','Enabled','PingStatus','LastLogonDisplay','OperatingSystem','DistinguishedName') 'csv/Computers-Stale.csv'
 $OsTable        = ConvertTo-HtmlTable 'tblOS'       $OsSummary @('Name','Count')
-$SrvTable       = ConvertTo-HtmlTable 'tblSrv'      $ServerComputers @('Name','DNSHostName','OperatingSystem','LastLogonDisplay','Description','DistinguishedName')
-$FileSrvTable   = ConvertTo-HtmlTable 'tblFileSrv'  $FileServerRows @('Name','DNSHostName','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources','DistinguishedName') 'csv/FileServers.csv' 'File server'
-$FileSrvTabTable = ConvertTo-HtmlTable 'tblFileSrvTab' $FileServerRows @('Name','DNSHostName','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources') 'csv/FileServers.csv' 'File server'
+$SrvTable       = ConvertTo-HtmlTable 'tblSrv'      $ServerComputers @('Name','DNSHostName','PingStatus','PingDetail','PingIP','OperatingSystem','LastLogonDisplay','Description','DistinguishedName')
+$PingTable      = ConvertTo-HtmlTable 'tblPing'     $ServerPingRows @('Name','HostName','PingStatus','PingMethod','PingDetail','PingIP','PingMs') 'csv/Servers-Ping.csv' 'Server ping'
+$FileSrvTable   = ConvertTo-HtmlTable 'tblFileSrv'  $FileServerRows @('Name','DNSHostName','PingStatus','PingDetail','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources','DistinguishedName') 'csv/FileServers.csv' 'File server'
+$FileSrvTabTable = ConvertTo-HtmlTable 'tblFileSrvTab' $FileServerRows @('Name','DNSHostName','PingStatus','PingDetail','Classification','Activity','OperatingSystem','HomeDirUsers','ProfileUsers','Shares','Sources') 'csv/FileServers.csv' 'File server'
 $UncDepTable    = ConvertTo-HtmlTable 'tblUncDep'   $UncDependencyRows @('Name','SamAccountName','Kind','Server','Share','TargetType','Path') 'csv/UncDependencies.csv'
 $GroupsTable    = ConvertTo-HtmlTable 'tblGroups'   $GroupRows @('Name','SamAccountName','GroupCategory','GroupScope','MemberCount','NestedIn','Description','DistinguishedName') 'csv/Groups.csv' 'Groups'
 $NestedTable    = ConvertTo-HtmlTable 'tblNested'   $NestedGroups @('NestedGroup','ChildScope','ChildCategory','ParentGroup','NestedDN','ParentDN') 'csv/Groups-Nested.csv'
@@ -3349,7 +3713,7 @@ $CaTable        = ConvertTo-HtmlTable 'tblCA'       $CAs @('Name','dNSHostName',
 $TmplTable      = ConvertTo-HtmlTable 'tblTmpl'     $CaTemplates @('Name','DisplayName','DistinguishedName')
 $AiaTable       = ConvertTo-HtmlTable 'tblAia'      $AiaCdp @('Name','ObjectClass','Container','DistinguishedName')
 $OuTable        = ConvertTo-HtmlTable 'tblOU'       $OuRows @('Name','Description','ProtectedFromAccidentalDeletion','DirectUserOrComputerCount','GpoLinks','DistinguishedName') 'csv/OUs.csv' 'OU'
-$DCTable        = ConvertTo-HtmlTable 'tblDC'       $DcRows @('HostName','Site','IPv4Address','OperatingSystem','IsGlobalCatalog','IsReadOnly','OperationMasterRoles') 'csv/DomainControllers.csv' 'Domain Controller'
+$DCTable        = ConvertTo-HtmlTable 'tblDC'       $DcRows @('HostName','Site','IPv4Address','PingStatus','PingDetail','OperatingSystem','IsGlobalCatalog','IsReadOnly','OperationMasterRoles') 'csv/DomainControllers.csv' 'Domain Controller'
 $FsmoTable      = ConvertTo-HtmlTable 'tblFSMO'     $FsmoRows @('Role','Scope','Holder','Notes') 'csv/FSMO.csv'
 $ReplTable      = ConvertTo-HtmlTable 'tblRepl'     $ReplPartners @('Server','Partner','HealthStatus','LastReplicationSuccess','ConsecutiveReplicationFailures','LastReplicationResult','Partition') 'csv/Replication.csv' 'Replication'
 $FailTable      = ConvertTo-HtmlTable 'tblReplFail' $ReplFailures @('Server','Partner','FailureType','FirstFailureTime','FailureCount','LastError')
@@ -3434,6 +3798,8 @@ $levelCa      = if ($CAs.Count -gt 0) { 'high' } else { 'ok' }
 $levelGpo     = if ($GPOs.Count -gt 0) { 'high' } else { 'ok' }
 $levelStaleU  = if ($StaleUsers.Count -gt 0) { 'med' } else { 'ok' }
 $levelStaleC  = if ($StaleComputers.Count -gt 0) { 'med' } else { 'ok' }
+$levelPingOn  = if ($ServersOnline.Count -gt 0) { 'crit' } else { 'ok' }
+$levelPingOff = if ($ServersOffline.Count -gt 0) { 'med' } else { 'ok' }
 
 $MetricsHtml = @(
     (New-MetricCard 'Active Users' $ActiveUsers.Count "Last $StaleDays days" $levelActiveU)
@@ -3453,6 +3819,8 @@ $MetricsHtml = @(
     (New-MetricCard 'SID History Users' $UsersWithSIDHistory.Count 'Previous migration leftover')
     (New-MetricCard 'AD FS Objects' ([Math]::Max($AdfsObjects.Count, $AdfsSpnComputers.Count)) 'Federation / DRS')
     (New-MetricCard 'File Servers' $FileServerRows.Count "$($FileUncRows.Count) user UNC path(s)" $(if ($MemberFileServers.Count -gt 0) { 'crit' } else { 'ok' }))
+    (New-MetricCard 'Servers Online' $ServersOnline.Count "of $($ServerPingRows.Count) pinged" $levelPingOn)
+    (New-MetricCard 'Servers Offline' $ServersOffline.Count "$($ServersUnresolved.Count) DNS miss" $levelPingOff)
 ) -join "`n"
 
 $NavHtml = @"
@@ -3791,7 +4159,7 @@ $Css
 
 <section id="dcs" class="section">
   <div class="page-title">Domain Controllers</div>
-  <div class="page-sub">$($DcRows.Count) DC(s). Demote gracefully. RODCs have a separate PRP that must be cleared.</div>
+  <div class="page-sub">$($DcRows.Count) DC(s). Ping is ICMP first, then TCP 445/135 if ICMP is blocked. Demote gracefully. RODCs have a separate PRP that must be cleared.</div>
   <div class="card"><div class="card-title">Domain controllers</div>$DCTable</div>
   <div class="card"><div class="card-title">Replication partnerships ($($ReplPartners.Count))</div>$ReplAlertHtml$ReplTable</div>
   <div class="card"><div class="card-title">Replication failures ($($ReplFailures.Count))</div>$FailTable</div>
@@ -3824,26 +4192,28 @@ $Css
 
 <section id="computers" class="section">
   <div class="page-title">Computer Accounts</div>
-  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet (machine passwords rotate ~30 days on healthy PCs). IPv4 is not queried here; Get-ADComputer would DNS-resolve every host and stall on stale names.</div>
+  <div class="page-sub">$($ComputerRows.Count) total &mdash; $($ActiveComputers.Count) active. Activity = the later of LastLogonTimestamp and PasswordLastSet. Live ping covers <strong>servers only</strong> (member servers, DCs, file servers): time-boxed DNS, ICMP, then TCP 445/135. Workstations are not scanned. IPv4 is not queried from AD.</div>
   <div class="tab-bar">
     <button class="tab-btn active" onclick="showTab(this,'tabAllComps')">All ($($ComputerRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabActiveComps')">Active ($($ActiveComputers.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabStaleComps')">Stale ($($StaleComputers.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabServers')">Servers ($($ServerComputers.Count))</button>
+    <button class="tab-btn" onclick="showTab(this,'tabPing')">Ping ($($ServerPingRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabFileSrv')">File servers ($($FileServerRows.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'tabOS')">By OS</button>
   </div>
   <div id="tabAllComps" class="tab-panel active">$CompsTable</div>
   <div id="tabActiveComps" class="tab-panel">$(New-AlertBox 'crit' 'Re-join these computers to the target domain. ActivitySource tells you whether the signal was a logon or a machine-password rotation.')$ActCmpTable</div>
   <div id="tabStaleComps" class="tab-panel">$StaleCmpTable</div>
-  <div id="tabServers" class="tab-panel">$(New-AlertBox 'crit' 'Member servers usually host the workloads that still need this domain.')$SrvTable</div>
+  <div id="tabServers" class="tab-panel">$(New-AlertBox 'crit' 'Member servers usually host the workloads that still need this domain. PingStatus is live from this assessment host.')$SrvTable</div>
+  <div id="tabPing" class="tab-panel">$(New-AlertBox 'high' "<strong>$($ServersOnline.Count) online</strong>, $($ServersOffline.Count) offline, $($ServersUnresolved.Count) DNS miss of $($ServerPingRows.Count) unique server name(s). Online means ICMP echo or TCP 445/135 from this host. AD lastLogon is not used for this column.")$PingTable</div>
   <div id="tabFileSrv" class="tab-panel">$(New-AlertBox 'crit' 'CIFS SPNs, UNC homes/profiles, DFS hosts, and name/OU hints. Domain controllers that only serve SYSVOL/NETLOGON are omitted.')$FileSrvTabTable</div>
   <div id="tabOS" class="tab-panel">$OsTable</div>
 </section>
 
 <section id="fileservers" class="section">
   <div class="page-title">File Servers &amp; UNC Dependencies</div>
-  <div class="page-sub">$($FileServerRows.Count) host(s) &mdash; $($MemberFileServers.Count) in this domain, $($ExternalFileHosts.Count) external/NAS. $($UncDependencyRows.Count) user home / profile / logon-script UNC path(s). Domain DFS roots that use the domain DNS name are listed as namespace UNCs, not as a fake server.</div>
+  <div class="page-sub">$($FileServerRows.Count) host(s) &mdash; $($MemberFileServers.Count) in this domain, $($ExternalFileHosts.Count) external/NAS. PingStatus is live (ICMP, then TCP 445/135). $($UncDependencyRows.Count) user home / profile / logon-script UNC path(s). Domain DFS roots that use the domain DNS name are listed as namespace UNCs, not as a fake server.</div>
   $(if ($FileServerRows.Count -gt 0) { New-AlertBox 'crit' 'Home directories, roaming profiles, and DFS namespaces keep working only while these hosts (and this domain) exist. Migrate data and rewrite the AD attributes before demotion.' } else { New-AlertBox 'ok' 'No CIFS SPNs, UNC home/profile/script paths, DFS hosts, or file-server name hints were found.' })
   <div class="card"><div class="card-title">Detected file servers ($($FileServerRows.Count))</div>$FileSrvTable</div>
   <div class="card"><div class="card-title">User UNC paths ($($UncDependencyRows.Count))</div>$UncDepTable</div>
@@ -3982,7 +4352,8 @@ $Css
       <div class="guidance-item"><div class="guidance-label">OU Directory object not found</div><div class="guidance-body">Get-ADOrganizationalUnit -Properties LinkedGroupPolicyObjects resolves each GPO GUID and aborts the whole OU list if one GPO was deleted. This build reads OUs via LDAP and counts gpLink instead.</div></div>
       <div class="guidance-item"><div class="guidance-label">Wrong domain in a forest</div><div class="guidance-body">Pass <code>-DomainName child.contoso.com</code>, or run with no domain argument to pick from a numbered list. <code>-ListDomains</code> prints every forest domain and exits.</div></div>
       <div class="guidance-item"><div class="guidance-label">Invalid computer/user properties</div><div class="guidance-body">Attributes such as <code>ms-Mcs-AdmPwdExpirationTime</code> (legacy LAPS) are not in every forest. The user and computer queries now drop unknown attributes and continue instead of returning an empty inventory.</div></div>
-      <div class="guidance-item"><div class="guidance-label">Stuck on [6/24] Computers</div><div class="guidance-body"><code>IPv4Address</code> is not stored in AD. Requesting it makes Get-ADComputer DNS-lookup every computer; stale names time out for seconds each. This build reads computers over LDAP only and prints a count as pages arrive.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Stuck on [6/25] Computers</div><div class="guidance-body"><code>IPv4Address</code> is not stored in AD. Requesting it makes Get-ADComputer DNS-lookup every computer; stale names time out for seconds each. This build reads computers over LDAP only and prints a count as pages arrive.</div></div>
+      <div class="guidance-item"><div class="guidance-label">Server ping Online vs Offline</div><div class="guidance-body">Member servers, DCs, and file servers are probed in parallel. DNS is time-boxed, then ICMP, then TCP 445 and 135. ICMP-blocked Windows hosts still show <strong>Online</strong> if SMB/RPC answered. <strong>Unresolved</strong> means no A record within the timeout. Workstations are not pinged. Pass <code>-SkipPing</code> on a disconnected jump box.</div></div>
     </div>
   </div>
 </section>
