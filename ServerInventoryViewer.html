@@ -1,0 +1,580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Server Inventory</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --ink: #15202b;
+      --muted: #5c6b7a;
+      --line: #dce3ea;
+      --accent: #1565c0;
+      --accent-soft: #e8f1fb;
+      --ok: #1b7f4e;
+      --ok-bg: #e7f6ee;
+      --warn: #9a6700;
+      --warn-bg: #fff6dd;
+      --shadow: 0 1px 2px rgba(16, 24, 32, 0.06), 0 8px 24px rgba(16, 24, 32, 0.06);
+      --radius: 12px;
+      --font: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101418;
+        --surface: #181e24;
+        --ink: #e8eef4;
+        --muted: #9aa8b5;
+        --line: #2c3640;
+        --accent: #6eb3f7;
+        --accent-soft: #1b2c3d;
+        --ok: #5ee0a0;
+        --ok-bg: #163427;
+        --warn: #f0c14b;
+        --warn-bg: #3a2e12;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .sub { color: var(--muted); font-size: 0.85rem; }
+    .grow { flex: 1; }
+    button, .btn {
+      appearance: none;
+      border: 0;
+      background: var(--accent);
+      color: #fff;
+      font: inherit;
+      font-weight: 600;
+      padding: 10px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button.ghost {
+      background: transparent;
+      color: var(--ink);
+      border: 1px solid var(--line);
+    }
+    button:hover { filter: brightness(1.05); }
+    input[type="search"] {
+      font: inherit;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink);
+      min-width: 220px;
+    }
+    main { padding: 24px; max-width: 1400px; margin: 0 auto; }
+    .drop {
+      border: 1.5px dashed var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: 56px 24px;
+      text-align: center;
+      box-shadow: var(--shadow);
+    }
+    .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+    .drop h2 { margin: 0 0 8px; font-size: 1.25rem; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+    }
+    .kpi .n { font-size: 1.6rem; font-weight: 700; letter-spacing: -0.03em; }
+    .kpi .l { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      margin: 8px 0 16px;
+      flex-wrap: wrap;
+    }
+    .tabs button {
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 14px;
+    }
+    .tabs button[aria-selected="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: auto;
+      max-height: calc(100vh - 280px);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      vertical-align: top;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      cursor: pointer;
+      user-select: none;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    tr:hover td { background: var(--accent-soft); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .card h3 { margin: 0 0 10px; font-size: 1rem; }
+    .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 10px; font-size: 0.85rem; }
+    .kv span:first-child { color: var(--muted); }
+    .hidden { display: none !important; }
+    .err { color: #b42318; margin-top: 12px; }
+    .hint { color: var(--muted); font-size: 0.8rem; margin-top: 12px; }
+    footer.meta { color: var(--muted); font-size: 0.8rem; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Server Inventory</h1>
+      <div class="sub" id="fileMeta">Open a LocalInventory or ServerInventory JSON export</div>
+    </div>
+    <div class="grow"></div>
+    <input id="search" type="search" placeholder="Filter tables…" class="hidden" autocomplete="off">
+    <button type="button" class="ghost hidden" id="clearBtn">Clear</button>
+    <button type="button" id="loadBtn">Load JSON</button>
+    <input id="file" type="file" accept=".json,application/json" multiple hidden>
+  </header>
+  <main>
+    <section id="empty" class="drop">
+      <h2>Load an inventory JSON file</h2>
+      <p class="sub">Use the button, or drop one or more <code>LocalInventory_*.json</code> / <code>ServerInventory_*.json</code> files here.</p>
+      <p class="err hidden" id="emptyErr"></p>
+    </section>
+    <section id="app" class="hidden">
+      <div class="kpis" id="kpis"></div>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+        <button type="button" role="tab" data-tab="computers">Computers</button>
+        <button type="button" role="tab" data-tab="software">Software</button>
+        <button type="button" role="tab" data-tab="roles">Roles</button>
+        <button type="button" role="tab" data-tab="status">Status</button>
+      </div>
+      <div id="overview" class="cards"></div>
+      <div id="computers" class="panel hidden"></div>
+      <div id="software" class="panel hidden"></div>
+      <div id="roles" class="panel hidden"></div>
+      <div id="status" class="panel hidden"></div>
+      <footer class="meta" id="footer"></footer>
+    </section>
+  </main>
+  <script>
+    const state = {
+      files: [],
+      computers: [],
+      software: [],
+      roles: [],
+      status: [],
+      summary: {},
+      tab: "overview",
+      sort: {},
+      q: ""
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const fileInput = $("file");
+    const empty = $("empty");
+    const app = $("app");
+
+    $("loadBtn").addEventListener("click", () => fileInput.click());
+    $("clearBtn").addEventListener("click", reset);
+    fileInput.addEventListener("change", (e) => readFiles(e.target.files));
+    $("search").addEventListener("input", (e) => { state.q = e.target.value; renderTables(); });
+
+    document.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tab = btn.dataset.tab;
+        renderTabs();
+      });
+    });
+
+    ["dragenter", "dragover"].forEach((ev) => {
+      document.addEventListener(ev, (e) => {
+        e.preventDefault();
+        empty.classList.add("over");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      document.addEventListener(ev, (e) => {
+        e.preventDefault();
+        empty.classList.remove("over");
+      });
+    });
+    document.addEventListener("drop", (e) => {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        readFiles(e.dataTransfer.files);
+      }
+    });
+
+    function reset() {
+      state.files = [];
+      state.computers = [];
+      state.software = [];
+      state.roles = [];
+      state.status = [];
+      state.summary = {};
+      state.q = "";
+      $("search").value = "";
+      fileInput.value = "";
+      app.classList.add("hidden");
+      empty.classList.remove("hidden");
+      $("search").classList.add("hidden");
+      $("clearBtn").classList.add("hidden");
+      $("fileMeta").textContent = "Open a LocalInventory or ServerInventory JSON export";
+    }
+
+    function arr(v) {
+      if (!v) return [];
+      return Array.isArray(v) ? v : [v];
+    }
+
+    function val(row, keys) {
+      for (const k of keys) {
+        if (row && row[k] != null && row[k] !== "") return row[k];
+      }
+      return "";
+    }
+
+    function normalize(raw, fileName) {
+      const kind = String(raw.kind || "");
+      if (kind === "LocalServerInventory" || (raw.computer && !raw.computers)) {
+        const c = raw.computer || {};
+        return {
+          computers: [c],
+          software: arr(raw.software),
+          roles: arr(raw.roles),
+          status: [{
+            ComputerName: c.Name,
+            OperatingSystem: c.OperatingSystem,
+            IPAddress: c.LiveIPs,
+            Method: c.InventoryMethod || "Local",
+            AppCount: c.AppCount,
+            RoleCount: c.RoleCount,
+            Error: c.InventoryError,
+            Ping: "Local"
+          }],
+          summary: {
+            kind,
+            collectedUtc: raw.collectedUtc || c.CollectedUtc,
+            fileName
+          }
+        };
+      }
+      return {
+        computers: arr(raw.computers),
+        software: arr(raw.software),
+        roles: arr(raw.roles),
+        status: arr(raw.status),
+        summary: Object.assign({ kind, fileName }, raw.summary || {})
+      };
+    }
+
+    function readFiles(fileList) {
+      const files = Array.from(fileList).filter((f) => /\.json$/i.test(f.name) || f.type.indexOf("json") >= 0);
+      if (!files.length) {
+        $("emptyErr").textContent = "Choose a .json file.";
+        $("emptyErr").classList.remove("hidden");
+        return;
+      }
+      Promise.all(files.map((f) => f.text().then((t) => ({ name: f.name, raw: JSON.parse(t) }))))
+        .then((items) => {
+          resetKeep();
+          for (const item of items) {
+            const n = normalize(item.raw, item.name);
+            state.files.push(item.name);
+            state.computers.push.apply(state.computers, n.computers);
+            state.software.push.apply(state.software, n.software);
+            state.roles.push.apply(state.roles, n.roles);
+            state.status.push.apply(state.status, n.status);
+            Object.assign(state.summary, n.summary);
+          }
+          show();
+        })
+        .catch((err) => {
+          $("emptyErr").textContent = "Could not read JSON: " + err.message;
+          $("emptyErr").classList.remove("hidden");
+          empty.classList.remove("hidden");
+        });
+    }
+
+    function resetKeep() {
+      state.files = [];
+      state.computers = [];
+      state.software = [];
+      state.roles = [];
+      state.status = [];
+      state.summary = {};
+    }
+
+    function show() {
+      empty.classList.add("hidden");
+      app.classList.remove("hidden");
+      $("search").classList.remove("hidden");
+      $("clearBtn").classList.remove("hidden");
+      $("fileMeta").textContent = state.files.join(", ");
+      renderKpis();
+      renderOverview();
+      renderTables();
+      renderTabs();
+    }
+
+    function renderKpis() {
+      const hosts = state.computers.length;
+      const apps = state.software.length;
+      const roles = state.roles.length;
+      const methods = {};
+      state.computers.forEach((c) => {
+        const m = val(c, ["InventoryMethod", "Method"]) || "Unknown";
+        methods[m] = (methods[m] || 0) + 1;
+      });
+      const bits = [
+        [hosts, "Computers"],
+        [apps, "Software rows"],
+        [roles, "Roles / features"],
+        [state.summary.Domain || state.summary.kind || "JSON", "Source"]
+      ];
+      $("kpis").innerHTML = bits.map(([n, l]) =>
+        `<div class="kpi"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`
+      ).join("");
+    }
+
+    function kv(label, value) {
+      if (value == null || value === "") return "";
+      return `<span>${esc(label)}</span><span>${esc(value)}</span>`;
+    }
+
+    function renderOverview() {
+      const first = state.computers[0] || {};
+      const collected = state.summary.collectedUtc || state.summary.Generated || first.CollectedUtc || "";
+      let html = `<article class="card"><h3>Run</h3><div class="kv">
+        ${kv("Files", state.files.join(", "))}
+        ${kv("Kind", state.summary.kind || "")}
+        ${kv("Collected", collected)}
+        ${kv("Domain", state.summary.Domain || first.Domain || "")}
+        ${kv("Computers", state.computers.length)}
+        ${kv("Software", state.software.length)}
+        ${kv("Roles", state.roles.length)}
+      </div></article>`;
+
+      state.computers.slice(0, 12).forEach((c) => {
+        html += `<article class="card"><h3>${esc(val(c, ["Name", "ComputerName"]) || "Computer")}</h3><div class="kv">
+          ${kv("DNS", val(c, ["DNSHostName"]))}
+          ${kv("OS", val(c, ["OperatingSystem", "LiveOS"]))}
+          ${kv("IP", val(c, ["LiveIPs", "IPv4Address", "PingIP"]))}
+          ${kv("RAM (GB)", val(c, ["RAMGB"]))}
+          ${kv("Manufacturer", val(c, ["Manufacturer"]))}
+          ${kv("Model", val(c, ["Model"]))}
+          ${kv("Serial", val(c, ["SerialNumber"]))}
+          ${kv("Apps", val(c, ["AppCount"]))}
+          ${kv("Roles", val(c, ["RoleCount"]))}
+          ${kv("Method", val(c, ["InventoryMethod", "Method"]))}
+        </div></article>`;
+      });
+      $("overview").innerHTML = html;
+      $("footer").textContent = state.computers.length > 12
+        ? "Showing 12 of " + state.computers.length + " computers on Overview. Use the Computers tab for the full list."
+        : "";
+    }
+
+    const cols = {
+      computers: [
+        ["Name", ["Name", "ComputerName"]],
+        ["DNS", ["DNSHostName"]],
+        ["OS", ["OperatingSystem"]],
+        ["IP", ["LiveIPs", "IPv4Address", "PingIP"]],
+        ["RAM GB", ["RAMGB"]],
+        ["Disk free GB", ["DiskC_FreeGB"]],
+        ["Apps", ["AppCount"]],
+        ["Roles", ["RoleCount"]],
+        ["Method", ["InventoryMethod", "Method"]],
+        ["Enabled", ["Enabled"]]
+      ],
+      software: [
+        ["Computer", ["ComputerName", "Name"]],
+        ["Application", ["DisplayName"]],
+        ["Version", ["DisplayVersion"]],
+        ["Publisher", ["Publisher"]],
+        ["Arch", ["Architecture"]],
+        ["Install date", ["InstallDate"]],
+        ["Method", ["Method"]]
+      ],
+      roles: [
+        ["Computer", ["ComputerName"]],
+        ["Name", ["Name"]],
+        ["Display name", ["DisplayName"]],
+        ["Type", ["FeatureType"]],
+        ["State", ["InstallState"]],
+        ["Parent", ["Parent"]],
+        ["Method", ["Method"]]
+      ],
+      status: [
+        ["Computer", ["ComputerName", "Name"]],
+        ["OS", ["OperatingSystem"]],
+        ["IP", ["IPAddress", "PingIP"]],
+        ["Ping", ["Ping"]],
+        ["Method", ["Method", "InventoryMethod"]],
+        ["Apps", ["AppCount"]],
+        ["Roles", ["RoleCount"]],
+        ["Error", ["Error", "InventoryError"]]
+      ]
+    };
+
+    function matchRow(row, keys, q) {
+      if (!q) return true;
+      const n = q.toLowerCase();
+      return keys.some((pair) => String(val(row, pair[1])).toLowerCase().indexOf(n) >= 0)
+        || Object.keys(row).some((k) => String(row[k]).toLowerCase().indexOf(n) >= 0);
+    }
+
+    function sortRows(rows, tab) {
+      const s = state.sort[tab];
+      if (!s) return rows;
+      const spec = cols[tab][s.i];
+      if (!spec) return rows;
+      const copy = rows.slice();
+      copy.sort((a, b) => {
+        const av = String(val(a, spec[1])).toLowerCase();
+        const bv = String(val(b, spec[1])).toLowerCase();
+        if (av < bv) return s.dir;
+        if (av > bv) return -s.dir;
+        return 0;
+      });
+      return copy;
+    }
+
+    function badge(v) {
+      const s = String(v);
+      if (/^(Local|Success|true|Installed)$/i.test(s)) return `<span class="badge ok">${esc(s)}</span>`;
+      if (/^(Failed|false|Error)/i.test(s) || s.length > 40) return `<span class="badge warn">${esc(s)}</span>`;
+      if (!s) return "";
+      return `<span class="badge">${esc(s)}</span>`;
+    }
+
+    function renderTable(tab, rows) {
+      const spec = cols[tab];
+      const q = state.q.trim();
+      let filtered = rows.filter((r) => matchRow(r, spec, q));
+      filtered = sortRows(filtered, tab);
+      const max = 1000;
+      const shown = filtered.slice(0, max);
+      const head = spec.map((c, i) => `<th data-i="${i}">${esc(c[0])}</th>`).join("");
+      const body = shown.map((r) => {
+        const tds = spec.map((c) => {
+          const v = val(r, c[1]);
+          if (c[0] === "Method" || c[0] === "Ping" || c[0] === "Enabled" || c[0] === "State") return `<td>${badge(v)}</td>`;
+          return `<td title="${esc(v)}">${esc(v)}</td>`;
+        }).join("");
+        return `<tr>${tds}</tr>`;
+      }).join("");
+      const note = filtered.length > max
+        ? `<p class="hint">Showing ${max} of ${filtered.length} matching rows.</p>`
+        : `<p class="hint">${filtered.length} row${filtered.length === 1 ? "" : "s"}.</p>`;
+      const el = $(tab);
+      el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body || `<tr><td colspan="${spec.length}">No rows</td></tr>`}</tbody></table>${note}`;
+      el.querySelectorAll("th").forEach((th) => {
+        th.addEventListener("click", () => {
+          const i = Number(th.dataset.i);
+          const cur = state.sort[tab] || { i: -1, dir: 1 };
+          state.sort[tab] = { i, dir: cur.i === i ? -cur.dir : 1 };
+          renderTables();
+        });
+      });
+    }
+
+    function renderTables() {
+      renderTable("computers", state.computers);
+      renderTable("software", state.software);
+      renderTable("roles", state.roles);
+      renderTable("status", state.status);
+    }
+
+    function renderTabs() {
+      document.querySelectorAll("[data-tab]").forEach((btn) => {
+        btn.setAttribute("aria-selected", btn.dataset.tab === state.tab ? "true" : "false");
+      });
+      ["overview", "computers", "software", "roles", "status"].forEach((id) => {
+        const el = $(id);
+        if (id === "overview") el.classList.toggle("hidden", state.tab !== "overview");
+        else el.classList.toggle("hidden", state.tab !== id);
+      });
+    }
+
+    function esc(v) {
+      return String(v == null ? "" : v)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+  </script>
+</body>
+</html>

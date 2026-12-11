@@ -181,7 +181,7 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 
 **Excel / Power Query:** Data → Get Data → From File → From JSON. Expand `computers`, `software`, or `roles`.
 
-**HTML template:** fetch or embed the file and bind `software` / `roles` arrays.
+**HTML viewer:** open [ServerInventoryViewer.html](ServerInventoryViewer.html) in a browser and click **Load JSON**. It reads `LocalInventory_*.json` and `ServerInventory_*.json` (one file or several). No web server is required.
 
 **SQL Server:**
 

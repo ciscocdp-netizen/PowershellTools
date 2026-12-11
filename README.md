@@ -15,4 +15,6 @@ When WinRM is blocked, run the same script with **`-CollectLocal`** on each serv
 
 Sample control file: `samples/ServerInventory.control.json`.
 
+Open **[ServerInventoryViewer.html](ServerInventoryViewer.html)** in a browser and click **Load JSON** to inspect those exports.
+
 See **[Get-ServerInventoryReport.md](Get-ServerInventoryReport.md)** for requirements, CSV columns, scheduled-task setup, and JSON/SQL examples. Sample files: `samples/Computers.sample.csv`, `samples/LocalInventory.sample.json`, `samples/ServerInventory.control.json`.
