@@ -31,8 +31,9 @@
     - Every dataset is also written as CSV for Excel / ticketing.
     - OU inventory reads LDAP gpLink and does not resolve LinkedGroupPolicyObjects
       (deleted GPOs previously aborted the whole OU query).
-    - Multi-domain forests: pick a domain interactively, or pass -DomainName /
-      -ListDomains. Queries are pinned to a DC in that domain.
+    - Interactive by default: pick a forest domain (or type any DNS name,
+      including another forest), optional credentials, stale-days / ping /
+      lastLogon options, then Assess another domain after the report.
     - File servers are detected from CIFS SPNs, UNC home/profile/script paths,
       DFS namespace hosts, published printers, and name/OU hints.
     - User/computer property lists retry without schema-optional attributes
@@ -60,8 +61,8 @@
     Target a specific DC for LDAP queries. Default: a DC in the selected domain.
 
 .PARAMETER DomainName
-    DNS or NetBIOS name of the domain to assess. If omitted and the forest has
-    more than one domain, you are prompted to pick (unless -NonInteractive).
+    DNS or NetBIOS name of the domain to assess. If omitted (the usual
+    interactive path), you pick from the forest list or type any DNS name.
 
 .PARAMETER Credential
     Alternate credentials. Example: -Credential (Get-Credential)
@@ -103,10 +104,12 @@
 
 .PARAMETER NonInteractive
     Never prompt. If -DomainName / -DomainController are omitted, assess the
-    current logon domain even when the forest contains others.
+    current logon domain. Use this for scheduled / unattended runs.
 
 .EXAMPLE
     .\Invoke-DomainRetirementAssessment.ps1
+    Interactive: pick a domain (or type any DNS name), optional credentials,
+    then Assess another domain when the report finishes.
 
 .EXAMPLE
     .\Invoke-DomainRetirementAssessment.ps1 -ListDomains
@@ -149,7 +152,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
-$script:AssessmentVersion = '3.2.0'
+$script:AssessmentVersion = '3.3.0'
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -427,7 +430,66 @@ function Get-MatchingForestDomain {
     return $null
 }
 
+function Test-CanPrompt {
+    if ($NonInteractive) { return $false }
+    try { return [bool][Environment]::UserInteractive } catch { return $true }
+}
+
+function Read-HostDefault {
+    param([string]$Prompt, [string]$Default = '')
+    $suffix = if ([string]::IsNullOrWhiteSpace($Default)) { '' } else { " [$Default]" }
+    try {
+        $raw = Read-Host ($Prompt + $suffix)
+    } catch {
+        return $Default
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+    return $raw.Trim()
+}
+
+function Read-YesNo {
+    param([string]$Prompt, [bool]$DefaultYes = $false)
+    $hint = if ($DefaultYes) { 'Y/n' } else { 'y/N' }
+    $raw = Read-HostDefault "$Prompt [$hint]" ''
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $DefaultYes }
+    return ($raw -match '^(y|yes)$')
+}
+
+function Read-InteractiveSessionOptions {
+    if (-not (Test-CanPrompt)) { return }
+    if ($script:OptionsPrompted) {
+        if (-not (Read-YesNo 'Change stale-days / ping / lastLogon / output options?' $false)) { return }
+        $script:OptionsPrompted = $false
+    }
+    $script:OptionsPrompted = $true
+
+    Write-Host ''
+    Write-Host 'Assessment options (Enter keeps the default):' -ForegroundColor Cyan
+
+    $sd = Read-HostDefault 'Days without activity before an object is stale' ([string]$StaleDays)
+    $n = 0
+    if ([int]::TryParse($sd, [ref]$n) -and $n -gt 0) {
+        Set-Variable -Name StaleDays -Value $n -Scope Script
+    }
+
+    $out = Read-HostDefault 'Report output folder' $OutputPath
+    if (-not [string]::IsNullOrWhiteSpace($out)) {
+        Set-Variable -Name OutputPath -Value $out.Trim() -Scope Script
+    }
+
+    $acc = Read-YesNo 'Query lastLogon on every DC (slower, more accurate)?' ([bool]$AccurateLastLogon)
+    Set-Variable -Name AccurateLastLogon -Value $acc -Scope Script
+
+    $doPing = Read-YesNo 'Ping servers to record Online/Offline?' (-not [bool]$SkipPing)
+    Set-Variable -Name SkipPing -Value (-not $doPing) -Scope Script
+
+    $open = Read-YesNo 'Open the HTML report when finished?' (-not [bool]$NoLaunch)
+    Set-Variable -Name NoLaunch -Value (-not $open) -Scope Script
+}
+
 function Resolve-AssessmentTarget {
+    param([switch]$ForcePrompt)
+
     $hint = @{}
     if ($script:AdServerParam.ContainsKey('Server')) { $hint['Server'] = $script:AdServerParam['Server'] }
     if ($script:AdServerParam.ContainsKey('Credential')) { $hint['Credential'] = $script:AdServerParam['Credential'] }
@@ -449,7 +511,7 @@ function Resolve-AssessmentTarget {
     }
     $script:ForestDomainList = $domains
 
-    if ($ListDomains) {
+    if ($ListDomains -and -not $ForcePrompt) {
         Write-Host ''
         Write-Host "Forest : $(if ($forestName) { $forestName } else { '(unknown)' })" -ForegroundColor Cyan
         if ($domains.Count -eq 0) {
@@ -464,79 +526,104 @@ function Resolve-AssessmentTarget {
             }
         }
         Write-Host ''
-        Write-Host 'Re-run with -DomainName <fqdn> (or omit -ListDomains to pick interactively).' -ForegroundColor Yellow
+        Write-Host 'Re-run without -ListDomains to pick a domain interactively, or pass -DomainName <fqdn>.' -ForegroundColor Yellow
         return 'LIST'
     }
 
+    $logonDomain = ''
+    try {
+        $cur = Get-ADDomain @hint -ErrorAction Stop
+        $logonDomain = Get-PropText $cur 'DNSRoot'
+        if ($logonDomain -eq 'N/A') { $logonDomain = '' }
+    }
+    catch { }
+
+    $defaultDomain = $null
+    $defaultDc = $null
+    if (-not $ForcePrompt) {
+        if ($DomainController) { $defaultDc = $DomainController }
+        if ($DomainName) {
+            $m = Get-MatchingForestDomain -InputName $DomainName -DomainList $domains
+            $defaultDomain = $(if ($m) { $m } else { $DomainName })
+        }
+        elseif ($DomainController) {
+            try {
+                $dcObj = Get-ADDomainController -Identity $DomainController @hint -ErrorAction Stop
+                $fromDc = Get-PropText $dcObj 'Domain' ''
+                if ($fromDc -and $fromDc -ne 'N/A') { $defaultDomain = $fromDc }
+            }
+            catch { }
+        }
+    }
+    if (-not $defaultDomain) { $defaultDomain = $logonDomain }
+    if (-not $defaultDomain -and $domains.Count -eq 1) { $defaultDomain = $domains[0] }
+
+    $canPrompt = Test-CanPrompt
     $chosenDomain = $null
     $chosenDc = $null
 
-    if ($DomainController) {
-        $chosenDc = $DomainController
-        try {
-            $dcObj = Get-ADDomainController -Identity $DomainController @hint -ErrorAction Stop
-            $chosenDomain = Get-PropText $dcObj 'Domain' ''
-            if ($chosenDomain -eq 'N/A') { $chosenDomain = $null }
-        }
-        catch { }
-        if (-not $chosenDomain) {
-            $m = Get-MatchingForestDomain -InputName $DomainName -DomainList $domains
-            if ($m) { $chosenDomain = $m }
-        }
-    }
-
-    if (-not $chosenDomain -and $DomainName) {
-        $m = Get-MatchingForestDomain -InputName $DomainName -DomainList $domains
-        $chosenDomain = $(if ($m) { $m } else { $DomainName })
-    }
-
-    if (-not $chosenDomain -and $domains.Count -eq 1) {
-        $chosenDomain = $domains[0]
-    }
-
-    $shouldPrompt = (-not $chosenDomain) -and ($domains.Count -gt 1) -and (-not $NonInteractive)
-    $interactive = $true
-    try { $interactive = [Environment]::UserInteractive } catch { }
-    if ($shouldPrompt -and $interactive) {
+    if ($canPrompt) {
         Write-Host ''
-        Write-Host "Forest '$forestName' contains $($domains.Count) domains." -ForegroundColor Yellow
-        Write-Host 'Select the domain you plan to retire:' -ForegroundColor Yellow
-        $i = 1
-        foreach ($d in $domains) {
-            Write-Host ("  [{0}] {1}" -f $i, $d) -ForegroundColor White
-            $i++
+        Write-Host 'Select the domain to assess.' -ForegroundColor Cyan
+        Write-Host 'Pick a number, or type any DNS / NetBIOS name (this forest, a trust, or another reachable forest).' -ForegroundColor Yellow
+        if ($forestName) {
+            Write-Host "Forest     : $forestName" -ForegroundColor Yellow
         }
-        Write-Host '  [Enter] current logon domain' -ForegroundColor DarkGray
-        $raw = Read-Host 'Domain number or DNS name'
-        if (-not [string]::IsNullOrWhiteSpace($raw)) {
-            $raw = $raw.Trim()
+        if ($domains.Count -eq 0) {
+            Write-Host '  (no forest domains discovered — type a DNS name)' -ForegroundColor DarkGray
+        }
+        else {
+            $i = 1
+            foreach ($d in $domains) {
+                $mark = ''
+                if ($logonDomain -and $d -ieq $logonDomain) { $mark = '  (current logon)' }
+                Write-Host ("  [{0}] {1}{2}" -f $i, $d, $mark) -ForegroundColor White
+                $i++
+            }
+        }
+        Write-Host '  Or type a DNS name that is not listed.' -ForegroundColor DarkGray
+
+        $attempts = 0
+        while ([string]::IsNullOrWhiteSpace($chosenDomain) -and $attempts -lt 8) {
+            $attempts++
+            $raw = Read-HostDefault 'Domain number or DNS name' $defaultDomain
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                Write-Host 'A domain name is required.' -ForegroundColor Yellow
+                continue
+            }
             $asInt = 0
-            if ([int]::TryParse($raw, [ref]$asInt) -and $asInt -ge 1 -and $asInt -le $domains.Count) {
-                $chosenDomain = $domains[$asInt - 1]
+            if ([int]::TryParse($raw, [ref]$asInt)) {
+                if ($asInt -ge 1 -and $asInt -le $domains.Count) {
+                    $chosenDomain = $domains[$asInt - 1]
+                }
+                else {
+                    Write-Host "Not a valid list number. Enter 1-$($domains.Count) or a DNS name." -ForegroundColor Yellow
+                }
+                continue
             }
-            else {
-                $m = Get-MatchingForestDomain -InputName $raw -DomainList $domains
-                $chosenDomain = $(if ($m) { $m } else { $raw })
-            }
+            $m = Get-MatchingForestDomain -InputName $raw -DomainList $domains
+            $chosenDomain = $(if ($m) { $m } else { $raw })
+        }
+        if ([string]::IsNullOrWhiteSpace($chosenDomain)) {
+            throw 'No domain selected. Re-run and pick a number or type a DNS name, or pass -DomainName / -NonInteractive.'
         }
     }
-    elseif ($shouldPrompt -and -not $interactive) {
-        Write-Host 'Multiple forest domains found; session is non-interactive. Assessing the current logon domain. Pass -DomainName to target another.' -ForegroundColor Yellow
+    else {
+        $chosenDomain = $defaultDomain
+        if ($DomainController) { $chosenDc = $DomainController }
+        if ([string]::IsNullOrWhiteSpace($chosenDomain)) {
+            throw 'Unable to determine the target domain. Pass -DomainName or -DomainController, or run interactively.'
+        }
+        if ($domains.Count -gt 1 -and -not $DomainName -and -not $DomainController) {
+            Write-Host "Multiple forest domains found; -NonInteractive is set. Assessing $chosenDomain. Pass -DomainName to target another." -ForegroundColor Yellow
+        }
     }
 
-    if (-not $chosenDomain) {
-        try {
-            $cur = Get-ADDomain @hint -ErrorAction Stop
-            $chosenDomain = Get-PropText $cur 'DNSRoot'
-        }
-        catch {
-            throw "Unable to determine the target domain. Pass -DomainName or -DomainController. $($_.Exception.Message)"
-        }
-    }
+    $domSplat = @{}
+    if ($hint.ContainsKey('Credential')) { $domSplat['Credential'] = $hint['Credential'] }
+    if ($script:SessionCredential) { $domSplat['Credential'] = $script:SessionCredential }
 
     if (-not $chosenDc) {
-        $domSplat = @{}
-        if ($hint.ContainsKey('Credential')) { $domSplat['Credential'] = $hint['Credential'] }
         try {
             $domObj = Get-ADDomain -Identity $chosenDomain @domSplat -ErrorAction Stop
             $chosenDc = Get-PropText $domObj 'PDCEmulator'
@@ -550,8 +637,40 @@ function Resolve-AssessmentTarget {
                 if (-not $chosenDc -or $chosenDc -eq 'N/A') { $chosenDc = Get-PropText $found 'Name' }
             }
             catch {
-                $chosenDc = $chosenDomain
+                if ($defaultDc) { $chosenDc = $defaultDc }
+                else { $chosenDc = $chosenDomain }
             }
+        }
+    }
+
+    if ($canPrompt) {
+        $dcInput = Read-HostDefault 'Domain controller to query (Enter = auto)' $(if ($chosenDc) { $chosenDc } else { '' })
+        if (-not [string]::IsNullOrWhiteSpace($dcInput)) { $chosenDc = $dcInput }
+
+        $hasCred = $null -ne $script:SessionCredential
+        $credPrompt = if ($hasCred) {
+            "Use alternate credentials (currently $($script:SessionCredential.UserName))?"
+        }
+        else {
+            'Use alternate credentials for this domain?'
+        }
+        if (Read-YesNo $credPrompt $hasCred) {
+            $needNew = -not $hasCred
+            if ($hasCred) {
+                $needNew = Read-YesNo 'Prompt for a new username/password?' $false
+            }
+            if ($needNew) {
+                try {
+                    $cred = Get-Credential -Message "Credentials for $chosenDomain"
+                    if ($null -ne $cred) { $script:SessionCredential = $cred }
+                }
+                catch {
+                    Write-Warning "Credential prompt cancelled. Using $(if ($script:SessionCredential) { $script:SessionCredential.UserName } else { 'the current logon' })."
+                }
+            }
+        }
+        else {
+            $script:SessionCredential = $null
         }
     }
 
@@ -559,10 +678,13 @@ function Resolve-AssessmentTarget {
     $script:ChosenDC = $chosenDc
     $script:AdServerParam = @{}
     if ($chosenDc) { $script:AdServerParam['Server'] = $chosenDc }
-    if ($Credential) { $script:AdServerParam['Credential'] = $Credential }
+    if ($script:SessionCredential) { $script:AdServerParam['Credential'] = $script:SessionCredential }
 
     Write-Host "Assessing  : $chosenDomain" -ForegroundColor Green
     Write-Host "Query DC   : $chosenDc" -ForegroundColor Green
+    if ($script:SessionCredential) {
+        Write-Host "Credential : $($script:SessionCredential.UserName)" -ForegroundColor Green
+    }
     if ($domains.Count -gt 1) {
         Write-Host "Forest     : $(Join-StringList $domains ', ')" -ForegroundColor Yellow
     }
@@ -1173,13 +1295,22 @@ function Invoke-ServerPingSweep {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  Setup
+#  Setup (repeats when the operator chooses Assess another domain)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+$script:SessionCredential = $Credential
+$script:AssessAgain = $true
+$script:AssessLoopStarted = $false
+$script:OptionsPrompted = $false
+$script:AdModuleImported = $false
+
+do {
 $script:AdServerParam = @{}
-if ($DomainController) { $script:AdServerParam['Server'] = $DomainController }
-elseif ($DomainName)   { $script:AdServerParam['Server'] = $DomainName }
-if ($Credential)       { $script:AdServerParam['Credential'] = $Credential }
+if ($script:SessionCredential) { $script:AdServerParam['Credential'] = $script:SessionCredential }
+if (-not $script:AssessLoopStarted) {
+    if ($DomainController) { $script:AdServerParam['Server'] = $DomainController }
+    elseif ($DomainName)   { $script:AdServerParam['Server'] = $DomainName }
+}
 
 $script:ChosenDomain = $DomainName
 $script:ChosenDC = $DomainController
@@ -1188,15 +1319,23 @@ $script:ForestDomainList = New-Object 'System.Collections.Generic.List[string]'
 if ($DemoMode) {
     $script:ChosenDomain = 'legacy.corp'
     $script:ChosenDC = 'demo'
+    $script:AssessAgain = $false
 }
 else {
-    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-        throw "The ActiveDirectory module is not installed. Install RSAT (Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0) or run with -DemoMode."
+    if (-not $script:AdModuleImported) {
+        if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+            throw "The ActiveDirectory module is not installed. Install RSAT (Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0) or run with -DemoMode."
+        }
+        Import-Module ActiveDirectory -ErrorAction Stop
+        $script:AdModuleImported = $true
     }
-    Import-Module ActiveDirectory -ErrorAction Stop
-    $targetResult = Resolve-AssessmentTarget
+    $targetResult = Resolve-AssessmentTarget -ForcePrompt:$script:AssessLoopStarted
     if ($targetResult -eq 'LIST') { return }
+    Read-InteractiveSessionOptions
 }
+
+if ($null -ne $script:ErrorLog) { $script:ErrorLog.Clear() }
+if ($null -ne $script:QueryNotes) { $script:QueryNotes.Clear() }
 
 $DateStamp  = Get-Date -Format 'yyyyMMdd_HHmmss'
 $ReportRoot = Join-Path $OutputPath $DateStamp
@@ -1214,7 +1353,7 @@ Write-Host "Report Path : $ReportRoot" -ForegroundColor Yellow
 if ($DemoMode)         { Write-Host 'Mode        : DEMO (synthetic data, no AD queries)' -ForegroundColor Magenta }
 if ($script:ChosenDC)  { Write-Host "Target DC   : $($script:ChosenDC)" -ForegroundColor Yellow }
 if ($script:ChosenDomain) { Write-Host "Domain      : $($script:ChosenDomain)" -ForegroundColor Yellow }
-if ($Credential)       { Write-Host "Credential  : $($Credential.UserName)" -ForegroundColor Yellow }
+if ($script:SessionCredential) { Write-Host "Credential  : $($script:SessionCredential.UserName)" -ForegroundColor Yellow }
 if ($AccurateLastLogon){ Write-Host 'LastLogon   : Per-DC lastLogon (accurate, slower)' -ForegroundColor Yellow }
 if ($SkipPing)         { Write-Host 'Ping        : Skipped' -ForegroundColor DarkGray }
 else                   { Write-Host "Ping        : Servers ICMP + TCP 445/135 (${PingTimeoutMs} ms, throttle $PingThrottle)" -ForegroundColor Yellow }
@@ -1743,7 +1882,7 @@ else {
     if ($ConfigNC -and $ConfigNC -ne 'N/A') {
         try {
             $p = $script:AdServerParam
-            $targetDomain = if ($DomainName) { $DomainName } else { Get-PropText $Domain 'DNSRoot' '' }
+            $targetDomain = if ($script:ChosenDomain) { $script:ChosenDomain } elseif ($DomainName) { $DomainName } else { Get-PropText $Domain 'DNSRoot' '' }
             if (-not $targetDomain -or $targetDomain -eq 'N/A') {
                 $targetDomain = ($DomainNC -replace '^DC=', '' -replace ',DC=', '.')
             }
@@ -1889,7 +2028,7 @@ else {
         $got = $false
         try {
             $replSplat = @{ Target = $rt; AuthType = 'Negotiate'; ErrorAction = 'Stop' }
-            if ($Credential) { $replSplat['Credential'] = $Credential }
+            if ($script:SessionCredential) { $replSplat['Credential'] = $script:SessionCredential }
             $ReplPartners += @(Get-ADReplicationPartnerMetadata @replSplat | ForEach-Object {
                 $fail = 0
                 try { $fail = [int](Get-Safe $_ 'ConsecutiveReplicationFailures' 0) } catch { $fail = 0 }
@@ -1913,7 +2052,7 @@ else {
         if ($rt -ne '*') {
             try {
                 $failSplat = @{ Target = $rt; ErrorAction = 'Stop' }
-                if ($Credential) { $failSplat['Credential'] = $Credential }
+                if ($script:SessionCredential) { $failSplat['Credential'] = $script:SessionCredential }
                 $ReplFailures += @(Get-ADReplicationFailure @failSplat | ForEach-Object {
                     [PSCustomObject]@{
                         Server          = $rt
@@ -3431,7 +3570,8 @@ Write-Host '[25/25] Writing CSV extracts and HTML report...' -ForegroundColor Wh
 $DomainDisplayName = Get-PropText $Domain 'DNSRoot' ''
 $ForestDisplayName = Get-PropText $Forest 'Name' ''
 if ($DomainDisplayName -eq 'N/A' -or [string]::IsNullOrWhiteSpace($DomainDisplayName)) {
-    if ($DomainName) { $DomainDisplayName = $DomainName }
+    if ($script:ChosenDomain) { $DomainDisplayName = $script:ChosenDomain }
+    elseif ($DomainName) { $DomainDisplayName = $DomainName }
     elseif ($DomainController) { $DomainDisplayName = $DomainController }
     elseif ($DemoMode) { $DomainDisplayName = 'legacy.corp (demo)' }
     else { $DomainDisplayName = '(unknown domain)' }
@@ -4469,3 +4609,14 @@ if (-not $NoLaunch -and -not $DemoMode) {
 if ($DemoMode) {
     Write-Host 'DemoMode: HTML generated; not launching a browser from this host by default.' -ForegroundColor DarkGray
 }
+
+$script:AssessLoopStarted = $true
+if ((Test-CanPrompt) -and -not $DemoMode) {
+    Write-Host ''
+    $script:AssessAgain = Read-YesNo 'Assess another domain?' $false
+}
+else {
+    $script:AssessAgain = $false
+}
+
+} while ($script:AssessAgain)
