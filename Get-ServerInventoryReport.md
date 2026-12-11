@@ -174,6 +174,7 @@ Command-line parameters override the file. If `-ControlFile` is omitted, `Server
 
 - `LocalInventory_<COMPUTERNAME>.json` on the network share
 - optional timestamped JSON (`-KeepHistory`) and CSV copies (`-AlsoCsv`) in the same folder
+- If the share is unreachable, the same files go in the directory from which you ran the script (or next to the `.ps1` when the working directory is `C:\Windows\System32`)
 
 ### Load JSON into Excel, HTML, or SQL
 

@@ -125,6 +125,8 @@
 .PARAMETER SharePath
     Network folder for -CollectLocal JSON (for example \\fileserver\ServerInventory$).
     This is the primary output, not a copy. The combined report reads the same path.
+    If the share cannot be reached, JSON is written in the directory from which
+    the script was run (or next to the script when that directory is System32).
 
 .PARAMETER KeepHistory
     With -CollectLocal, also write a timestamped JSON copy.
@@ -2963,20 +2965,41 @@ function Register-LocalInventoryTask {
     }
 }
 
+function Test-FolderExists {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try { return [bool](Test-Path -LiteralPath $Path -ErrorAction Stop) }
+    catch { return $false }
+}
+
+function Get-CollectLocalFallbackFolder {
+    if (-not [string]::IsNullOrWhiteSpace($OutputFolder)) { return $OutputFolder.Trim() }
+    $cwd = ''
+    try { $cwd = ([string](Get-Location).Path).Trim() } catch { $cwd = '' }
+    if ($cwd -and $cwd -notmatch '(?i)[\\/]Windows[\\/](System32|SysWOW64)$') {
+        return $cwd
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) { return $ScriptDir.Trim() }
+    if ($env:ProgramData) { return (Join-Path $env:ProgramData 'ServerInventory') }
+    return '.'
+}
+
 function Resolve-CollectOutputFolder {
     if (-not [string]::IsNullOrWhiteSpace($SharePath)) {
-        try {
-            if (-not (Test-Path -LiteralPath $SharePath)) {
-                New-Item -ItemType Directory -Path $SharePath -Force | Out-Null
-            }
-        } catch { }
-        if (Test-Path -LiteralPath $SharePath) { return $SharePath }
-        Write-Warning "Share path is not reachable: $SharePath. Writing locally instead."
+        $share = $SharePath.Trim()
+        if (Test-FolderExists $share) { return $share }
+        # Do not New-Item UNC roots such as \\server\share$ — that path is not a
+        # legal local directory and throws "The path is not of a legal form."
+        if ($share -notmatch '^\\\\') {
+            try { New-Item -ItemType Directory -Path $share -Force | Out-Null } catch { }
+            if (Test-FolderExists $share) { return $share }
+        }
+        $fallback = Get-CollectLocalFallbackFolder
+        Write-Warning "Share path is not reachable: $share. Writing to '$fallback' instead."
         $script:CollectShareFailed = $true
+        return $fallback
     }
-    if (-not [string]::IsNullOrWhiteSpace($OutputFolder)) { return $OutputFolder }
-    if ($env:ProgramData) { return (Join-Path $env:ProgramData 'ServerInventory') }
-    return (Join-Path $ScriptDir 'ServerInventory')
+    return (Get-CollectLocalFallbackFolder)
 }
 
 function Invoke-LocalInventoryCollect {
