@@ -191,6 +191,34 @@ function Write-LogLine {
     }
 }
 
+function Get-CountOf {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    # Do not use @($Value) here. PowerShell's array binder throws
+    # "Argument types do not match" for List[object] (PSToObjectArrayBinder).
+    if ($Value -is [string]) { return 1 }
+    if ($Value -is [System.Collections.ICollection]) { return [int]$Value.Count }
+    $n = 0
+    foreach ($item in $Value) { $n++ }
+    return $n
+}
+
+function Get-TruncatedText {
+    param($Value, [int]$MaxLength)
+    $text = [string]$Value
+    if ($MaxLength -lt 1 -or $text.Length -le $MaxLength) { return $text }
+    if ($MaxLength -le 3) { return $text.Substring(0, $MaxLength) }
+    return $text.Substring(0, $MaxLength - 3) + '...'
+}
+
+function Write-ColoredLine {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [ConsoleColor]$Color = [ConsoleColor]::Gray
+    )
+    Write-Host $Text -ForegroundColor $Color
+}
+
 function Write-Banner {
     param([string]$Text = 'Add SAML Notification Email')
     $line = '=' * 72
@@ -831,7 +859,7 @@ function Get-SamlEnterpriseApps {
     $samlApps = @($servicePrincipals | Where-Object { $_.preferredSingleSignOnMode -eq 'saml' } | Sort-Object { $_.displayName })
     $script:Stats.AppsFound = $samlApps.Count
     Write-Ok ("Found {0} SAML Enterprise App(s)." -f $samlApps.Count)
-    Write-Dbg ("Raw SP count from Graph={0}; SAML after filter={1}" -f @($servicePrincipals).Count, $samlApps.Count)
+    Write-Dbg ("Raw SP count from Graph={0}; SAML after filter={1}" -f (Get-CountOf $servicePrincipals), $samlApps.Count)
     return $samlApps
 }
 
@@ -848,17 +876,18 @@ function New-SamlAppEvaluation {
     Write-Dbg ("Evaluate [{0}/{1}] {2}  appId={3}  id={4}  enabled={5}" -f $Index, $Total, $sp.displayName, $sp.appId, $sp.id, $sp.accountEnabled)
 
     $existing = @($sp.notificationEmailAddresses | Where-Object { $_ })
-    $validCerts = @(Get-ValidSamlSigningCerts -KeyCredentials $sp.keyCredentials -NowUtc $NowUtc)
+    $validCerts = Get-ValidSamlSigningCerts -KeyCredentials $sp.keyCredentials -NowUtc $NowUtc
     $nextExpiry = $null
     if ($validCerts.Count -gt 0) {
         $nextExpiry = ($validCerts | Sort-Object End | Select-Object -First 1).End
     }
 
-    $toAdd = @()
+    $toAdd = New-Object System.Collections.Generic.List[string]
     foreach ($e in @($EmailsToAdd)) {
+        if ([string]::IsNullOrWhiteSpace([string]$e)) { continue }
         $hit = $false
         foreach ($ex in $existing) { if ($ex -ieq $e) { $hit = $true; break } }
-        if (-not $hit) { $toAdd += $e }
+        if (-not $hit) { $toAdd.Add([string]$e) }
     }
 
     $eligible = [bool]$sp.accountEnabled -and ($validCerts.Count -gt 0)
@@ -870,7 +899,10 @@ function New-SamlAppEvaluation {
         $skipReason = 'No valid SAML signing cert'
     }
 
-    $newList = @($existing) + @($toAdd)
+    $newList = New-Object System.Collections.Generic.List[string]
+    foreach ($ex in $existing) { $newList.Add([string]$ex) }
+    foreach ($a in $toAdd) { $newList.Add($a) }
+
     $action = 'Pending'
     if ($skipReason) {
         $action = "Skipped - $skipReason"
@@ -886,17 +918,17 @@ function New-SamlAppEvaluation {
         ($existing -join '; '), $validCerts.Count, $nextExpiry, ($toAdd -join '; '), $eligible, $action)
 
     return [pscustomobject]@{
-        Index                      = $Index
+        Index                      = [int]$Index
         DisplayName                = [string]$sp.displayName
         AppId                      = [string]$sp.appId
         ObjectId                   = [string]$sp.id
         AccountEnabled             = [bool]$sp.accountEnabled
-        ValidSigningCerts          = $validCerts.Count
+        ValidSigningCerts          = [int]$validCerts.Count
         EarliestValidCertExpiryUtc = $(if ($nextExpiry) { $nextExpiry.ToString('yyyy-MM-dd HH:mm:ss') } else { '' })
         ExistingEmails             = $existing
         EmailsToAdd                = $toAdd
         NewEmailList               = $newList
-        Eligible                   = $eligible
+        Eligible                   = [bool]$eligible
         SkipReason                 = $skipReason
         Action                     = $action
         EmailsBefore               = ($existing -join '; ')
@@ -914,60 +946,75 @@ function Show-SamlAppTable {
         [int]$MaxRows = 40
     )
 
-    $rows = @($Evaluations)
-    if ($rows.Count -eq 0) {
+    $total = Get-CountOf $Evaluations
+    if ($total -eq 0) {
         Write-WarnLine 'No SAML apps to display.'
         return
     }
 
     Write-Host ''
     $header = '    {0,4}  {1,-8} {2,-6} {3,5}  {4,-19} {5,-36} {6}' -f '#', 'Status', 'On', 'Certs', 'Next expiry UTC', 'Display name', 'Current emails'
-    Write-Host $header -ForegroundColor DarkCyan
-    Write-Host ('    ' + ('-' * 110)) -ForegroundColor DarkCyan
+    Write-ColoredLine -Text $header -Color DarkCyan
+    Write-ColoredLine -Text ('    ' + ('-' * 110)) -Color DarkCyan
 
     $shown = 0
-    foreach ($row in $rows) {
+    foreach ($row in $Evaluations) {
         $shown++
         if ($shown -gt $MaxRows) { break }
-        $status = if ($row.Eligible) {
-            if ($row.EmailsToAdd.Count -gt 0) { 'READY' } else { 'HAS' }
+        try {
+            $addCount = Get-CountOf $row.EmailsToAdd
+            $status = 'SKIP'
+            [ConsoleColor]$fg = [ConsoleColor]::DarkYellow
+            if ($row.Eligible) {
+                if ($addCount -gt 0) {
+                    $status = 'READY'
+                    $fg = [ConsoleColor]::Green
+                }
+                else {
+                    $status = 'HAS'
+                    $fg = [ConsoleColor]::DarkGreen
+                }
+            }
+            $on     = $(if ($row.AccountEnabled) { 'Yes' } else { 'No' })
+            $mark   = $(if ($row.Selected) { '*' } else { ' ' })
+            $name   = Get-TruncatedText $row.DisplayName 36
+            $emails = Get-TruncatedText $row.EmailsBefore 40
+            $expiry = Get-TruncatedText $row.EarliestValidCertExpiryUtc 19
+            $line = [string]::Format(
+                '{0} {1,4}  {2,-8} {3,-6} {4,5}  {5,-19} {6,-36} {7}',
+                [string]$mark,
+                [string]$row.Index,
+                [string]$status,
+                [string]$on,
+                [string]$row.ValidSigningCerts,
+                [string]$expiry,
+                [string]$name,
+                [string]$emails
+            )
+            Write-ColoredLine -Text $line -Color $fg
         }
-        else {
-            'SKIP'
+        catch {
+            Write-Dbg ("Show-SamlAppTable row $shown failed: $($_.Exception.Message)")
+            Write-WarnLine ("Could not render row {0}: {1}" -f $shown, $_.Exception.Message)
         }
-        $color = switch ($status) {
-            'READY' { [ConsoleColor]::Green }
-            'HAS'   { [ConsoleColor]::DarkGreen }
-            default { [ConsoleColor]::DarkYellow }
-        }
-        $on = if ($row.AccountEnabled) { 'Yes' } else { 'No' }
-        $name = $row.DisplayName
-        if ($name.Length -gt 36) { $name = $name.Substring(0, 33) + '...' }
-        $emails = $row.EmailsBefore
-        if ($emails.Length -gt 40) { $emails = $emails.Substring(0, 37) + '...' }
-        $mark = if ($row.Selected) { '*' } else { ' ' }
-        $line = '{0} {1,4}  {2,-8} {3,-6} {4,5}  {5,-19} {6,-36} {7}' -f `
-            $mark, $row.Index, $status, $on, $row.ValidSigningCerts, $row.EarliestValidCertExpiryUtc, $name, $emails
-        Write-Host $line -ForegroundColor $color
     }
 
-    if ($rows.Count -gt $MaxRows) {
-        Write-Host ("    ... {0} more row(s). Use 'grid' or a larger selection to inspect them." -f ($rows.Count - $MaxRows)) -ForegroundColor DarkGray
+    if ($total -gt $MaxRows) {
+        Write-ColoredLine -Text ("    ... {0} more row(s). Use 'grid' or a larger selection to inspect them." -f ($total - $MaxRows)) -Color DarkGray
     }
 }
 
 function Show-EvaluationSummary {
     param($Evaluations)
-    $all = @($Evaluations)
-    $elig = @($all | Where-Object { $_.Eligible })
-    $ready = @($elig | Where-Object { $_.EmailsToAdd.Count -gt 0 })
-    $has   = @($elig | Where-Object { $_.EmailsToAdd.Count -eq 0 })
-    $dis   = @($all | Where-Object { -not $_.AccountEnabled })
-    $nocert = @($all | Where-Object { $_.AccountEnabled -and $_.ValidSigningCerts -eq 0 })
-    $sel   = @($all | Where-Object { $_.Selected })
+    $elig = @($Evaluations | Where-Object { $_.Eligible })
+    $ready = @($elig | Where-Object { (Get-CountOf $_.EmailsToAdd) -gt 0 })
+    $has   = @($elig | Where-Object { (Get-CountOf $_.EmailsToAdd) -eq 0 })
+    $dis   = @($Evaluations | Where-Object { -not $_.AccountEnabled })
+    $nocert = @($Evaluations | Where-Object { $_.AccountEnabled -and $_.ValidSigningCerts -eq 0 })
+    $sel   = @($Evaluations | Where-Object { $_.Selected })
 
     Write-Host ''
-    Write-Info ("SAML apps discovered     : {0}" -f $all.Count)
+    Write-Info ("SAML apps discovered     : {0}" -f (Get-CountOf $Evaluations))
     Write-Info ("Eligible (enabled+cert)  : {0}" -f $elig.Count)
     Write-Ok   ("Would update             : {0}" -f $ready.Count)
     Write-Info ("Already has address(es)  : {0}" -f $has.Count)
@@ -1255,7 +1302,7 @@ function Show-ActionSummary {
         elseif ($g.Name -like 'Failed*') { $color = [ConsoleColor]::Red }
         elseif ($g.Name -like 'WhatIf*') { $color = [ConsoleColor]::Yellow }
         elseif ($g.Name -like 'Skipped*') { $color = [ConsoleColor]::DarkYellow }
-        Write-Host ("  {0,-42} {1}" -f $g.Name, $g.Count) -ForegroundColor $color
+        Write-ColoredLine -Text ("  {0,-42} {1}" -f $g.Name, $g.Count) -Color $color
     }
 
     Write-Host ''
@@ -1310,7 +1357,14 @@ function Invoke-InteractiveMenu {
         Select-DefaultTargets $Evaluations
     }
 
-    Show-SamlAppTable $Evaluations
+    try {
+        Show-SamlAppTable $Evaluations
+    }
+    catch {
+        Write-ErrLine $_.Exception.Message
+        Write-WarnLine 'Table display failed; the action menu is still available. Try option 6 or export the CSV.'
+        Write-Dbg ("Show-SamlAppTable failed: $($_.Exception.Message)")
+    }
     Show-EvaluationSummary $Evaluations
 
     while ($true) {
@@ -1407,7 +1461,7 @@ function Invoke-InteractiveMenu {
                 $Emails = @(Read-EmailAddressesInteractive $Emails)
                 $now = [datetime]::UtcNow
                 $n = 0
-                $total = @($Evaluations).Count
+                $total = Get-CountOf $Evaluations
                 foreach ($e in $Evaluations) {
                     $n++
                     $fresh = New-SamlAppEvaluation -ServicePrincipal $e.ServicePrincipal -EmailsToAdd $Emails -NowUtc $now -Index $n -Total $total
