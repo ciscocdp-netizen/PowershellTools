@@ -156,6 +156,7 @@ $script:Stats            = [ordered]@{
     Failed        = 0
     Skipped       = 0
     NoChange      = 0
+    CertsHydrated = 0
 }
 
 #endregion
@@ -201,6 +202,38 @@ function Get-CountOf {
     $n = 0
     foreach ($item in $Value) { $n++ }
     return $n
+}
+
+function Get-GraphProperty {
+    param($Object, [string[]]$Name)
+    if ($null -eq $Object) { return $null }
+    foreach ($n in $Name) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            foreach ($k in $Object.Keys) {
+                if ([string]$k -ieq $n) { return $Object[$k] }
+            }
+        }
+        foreach ($p in $Object.PSObject.Properties) {
+            if ($p.Name -ieq $n) { return $p.Value }
+        }
+    }
+    return $null
+}
+
+function Get-EnumerableItems {
+    param($Value)
+    $items = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Value) { return $items }
+    if ($Value -is [string] -or $Value -is [System.Collections.IDictionary]) {
+        $items.Add($Value)
+        return $items
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        foreach ($item in $Value) { $items.Add($item) }
+        return $items
+    }
+    $items.Add($Value)
+    return $items
 }
 
 function Get-TruncatedText {
@@ -585,6 +618,7 @@ function Get-GraphAllPages {
 function ConvertTo-UtcDateTime {
     param($Value)
     if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
     if ($Value -is [datetime]) {
         if ($Value.Kind -eq [DateTimeKind]::Unspecified) {
             return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc)
@@ -592,47 +626,95 @@ function ConvertTo-UtcDateTime {
         return $Value.ToUniversalTime()
     }
     $styles = [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal'
-    return [datetime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, $styles)
+    try {
+        return [datetime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, $styles)
+    }
+    catch {
+        Write-Dbg ("Date parse failed for '$Value': $($_.Exception.Message)")
+        return $null
+    }
+}
+
+function Test-IsSamlSigningCertType {
+    param($Type)
+    $t = [string]$Type
+    return ($t -ieq 'AsymmetricX509Cert' -or $t -ieq 'X509CertAndPassword')
+}
+
+function Get-SamlSigningCertInventory {
+    param($KeyCredentials, [datetime]$NowUtc)
+
+    $valid   = New-Object System.Collections.Generic.List[object]
+    $expired = New-Object System.Collections.Generic.List[object]
+    $future  = New-Object System.Collections.Generic.List[object]
+    $other   = 0
+    $index   = 0
+    foreach ($kc in (Get-EnumerableItems $KeyCredentials)) {
+        $index++
+        if ($null -eq $kc) { continue }
+        $usage = [string](Get-GraphProperty $kc @('usage', 'Usage'))
+        $type  = [string](Get-GraphProperty $kc @('type', 'Type'))
+        $start = ConvertTo-UtcDateTime (Get-GraphProperty $kc @('startDateTime', 'StartDateTime'))
+        $end   = ConvertTo-UtcDateTime (Get-GraphProperty $kc @('endDateTime', 'EndDateTime'))
+        $keyId = [string](Get-GraphProperty $kc @('keyId', 'KeyId'))
+
+        $isSign = ($usage -ieq 'Sign') -and (Test-IsSamlSigningCertType $type)
+        if (-not $isSign) {
+            $other++
+            Write-Dbg ("  cert[$index] keyId=$keyId SKIP: not a SAML signing cert (usage=$usage type=$type)")
+            continue
+        }
+
+        $item = [pscustomobject]@{ KeyId = $keyId; Start = $start; End = $end }
+        if ($null -eq $end -or $end -le $NowUtc) {
+            Write-Dbg ("  cert[$index] keyId=$keyId EXPIRED end=$end")
+            $expired.Add($item)
+        }
+        elseif ($null -ne $start -and $start -gt $NowUtc) {
+            Write-Dbg ("  cert[$index] keyId=$keyId FUTURE start=$start")
+            $future.Add($item)
+        }
+        else {
+            Write-Dbg ("  cert[$index] keyId=$keyId VALID $start -> $end")
+            $valid.Add($item)
+        }
+    }
+
+    return [pscustomobject]@{
+        Valid   = $valid
+        Expired = $expired
+        Future  = $future
+        Other   = $other
+        Total   = $index
+    }
 }
 
 function Get-ValidSamlSigningCerts {
     param($KeyCredentials, [datetime]$NowUtc)
+    $inv = Get-SamlSigningCertInventory -KeyCredentials $KeyCredentials -NowUtc $NowUtc
+    return $inv.Valid
+}
 
-    $valid = New-Object System.Collections.Generic.List[object]
-    $index = 0
-    foreach ($kc in @($KeyCredentials)) {
-        $index++
-        if ($null -eq $kc) { continue }
-        $usage = [string]$kc.usage
-        $type  = [string]$kc.type
-        $start = ConvertTo-UtcDateTime $kc.startDateTime
-        $end   = ConvertTo-UtcDateTime $kc.endDateTime
-        $keyId = [string]$kc.keyId
+function Get-ServicePrincipalKeyCredentials {
+    param($ServicePrincipal)
 
-        $reason = $null
-        if ($usage -ne 'Sign' -or $type -ne 'AsymmetricX509Cert') {
-            $reason = "not a SAML signing cert (usage=$usage type=$type)"
-        }
-        elseif ($null -eq $end -or $end -le $NowUtc) {
-            $reason = "expired or missing end ($end)"
-        }
-        elseif ($null -ne $start -and $start -gt $NowUtc) {
-            $reason = "not yet valid (start=$start)"
-        }
+    $creds = Get-GraphProperty $ServicePrincipal @('keyCredentials', 'KeyCredentials')
+    if ((Get-CountOf $creds) -gt 0) { return $creds }
 
-        if ($reason) {
-            Write-Dbg ("  cert[$index] keyId=$keyId SKIP: $reason")
-            continue
-        }
+    $id = [string](Get-GraphProperty $ServicePrincipal @('id', 'Id'))
+    if ([string]::IsNullOrWhiteSpace($id)) { return $creds }
 
-        Write-Dbg ("  cert[$index] keyId=$keyId VALID $start -> $end")
-        $valid.Add([pscustomobject]@{
-            KeyId = $keyId
-            Start = $start
-            End   = $end
-        })
+    Write-Dbg ("List payload had no keyCredentials; GET servicePrincipals/$id")
+    try {
+        $detail = Invoke-GraphWithRetry -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals/{0}?`$select=id,keyCredentials" -f $id)
+        $creds = Get-GraphProperty $detail @('keyCredentials', 'KeyCredentials')
+        if ((Get-CountOf $creds) -gt 0) { $script:Stats.CertsHydrated++ }
     }
-    return $valid
+    catch {
+        $info = Get-GraphErrorDetail $_
+        Write-Dbg ("GET keyCredentials failed for $id : $($info.Text)")
+    }
+    return $creds
 }
 
 function Test-EmailAddressValue {
@@ -875,11 +957,21 @@ function New-SamlAppEvaluation {
     $sp = $ServicePrincipal
     Write-Dbg ("Evaluate [{0}/{1}] {2}  appId={3}  id={4}  enabled={5}" -f $Index, $Total, $sp.displayName, $sp.appId, $sp.id, $sp.accountEnabled)
 
-    $existing = @($sp.notificationEmailAddresses | Where-Object { $_ })
-    $validCerts = Get-ValidSamlSigningCerts -KeyCredentials $sp.keyCredentials -NowUtc $NowUtc
+    $existingRaw = Get-GraphProperty $sp @('notificationEmailAddresses', 'NotificationEmailAddresses')
+    $existing = New-Object System.Collections.Generic.List[string]
+    foreach ($addr in (Get-EnumerableItems $existingRaw)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$addr)) { $existing.Add([string]$addr) }
+    }
+
+    $keyCreds = Get-ServicePrincipalKeyCredentials -ServicePrincipal $sp
+    $certInv  = Get-SamlSigningCertInventory -KeyCredentials $keyCreds -NowUtc $NowUtc
+    $validCerts = $certInv.Valid
     $nextExpiry = $null
-    if ($validCerts.Count -gt 0) {
+    if ((Get-CountOf $validCerts) -gt 0) {
         $nextExpiry = ($validCerts | Sort-Object End | Select-Object -First 1).End
+    }
+    elseif ((Get-CountOf $certInv.Expired) -gt 0) {
+        $nextExpiry = ($certInv.Expired | Sort-Object End -Descending | Select-Object -First 1).End
     }
 
     $toAdd = New-Object System.Collections.Generic.List[string]
@@ -890,12 +982,15 @@ function New-SamlAppEvaluation {
         if (-not $hit) { $toAdd.Add([string]$e) }
     }
 
-    $eligible = [bool]$sp.accountEnabled -and ($validCerts.Count -gt 0)
+    $eligible = [bool]$sp.accountEnabled -and ((Get-CountOf $validCerts) -gt 0)
     $skipReason = ''
     if (-not $sp.accountEnabled) {
         $skipReason = 'Disabled'
     }
-    elseif ($validCerts.Count -eq 0) {
+    elseif ((Get-CountOf $validCerts) -eq 0 -and (Get-CountOf $certInv.Expired) -gt 0) {
+        $skipReason = 'No valid SAML signing cert (expired present)'
+    }
+    elseif ((Get-CountOf $validCerts) -eq 0) {
         $skipReason = 'No valid SAML signing cert'
     }
 
@@ -914,8 +1009,8 @@ function New-SamlAppEvaluation {
         $action = 'Would update'
     }
 
-    Write-Dbg ("  existing=[{0}] validCerts={1} nextExpiry={2} toAdd=[{3}] eligible={4} action={5}" -f `
-        ($existing -join '; '), $validCerts.Count, $nextExpiry, ($toAdd -join '; '), $eligible, $action)
+    Write-Dbg ("  existing=[{0}] validCerts={1} expired={2} nextExpiry={3} toAdd=[{4}] eligible={5} action={6}" -f `
+        ($existing -join '; '), (Get-CountOf $validCerts), (Get-CountOf $certInv.Expired), $nextExpiry, ($toAdd -join '; '), $eligible, $action)
 
     return [pscustomobject]@{
         Index                      = [int]$Index
@@ -923,7 +1018,8 @@ function New-SamlAppEvaluation {
         AppId                      = [string]$sp.appId
         ObjectId                   = [string]$sp.id
         AccountEnabled             = [bool]$sp.accountEnabled
-        ValidSigningCerts          = [int]$validCerts.Count
+        ValidSigningCerts          = [int](Get-CountOf $validCerts)
+        ExpiredSigningCerts        = [int](Get-CountOf $certInv.Expired)
         EarliestValidCertExpiryUtc = $(if ($nextExpiry) { $nextExpiry.ToString('yyyy-MM-dd HH:mm:ss') } else { '' })
         ExistingEmails             = $existing
         EmailsToAdd                = $toAdd
@@ -953,7 +1049,7 @@ function Show-SamlAppTable {
     }
 
     Write-Host ''
-    $header = '    {0,4}  {1,-8} {2,-6} {3,5}  {4,-19} {5,-36} {6}' -f '#', 'Status', 'On', 'Certs', 'Next expiry UTC', 'Display name', 'Current emails'
+    $header = '    {0,4}  {1,-8} {2,-6} {3,7}  {4,-19} {5,-36} {6}' -f '#', 'Status', 'On', 'Certs', 'Next expiry UTC', 'Display name', 'Current emails'
     Write-ColoredLine -Text $header -Color DarkCyan
     Write-ColoredLine -Text ('    ' + ('-' * 110)) -Color DarkCyan
 
@@ -963,7 +1059,7 @@ function Show-SamlAppTable {
         if ($shown -gt $MaxRows) { break }
         try {
             $addCount = Get-CountOf $row.EmailsToAdd
-            $status = 'SKIP'
+            $status = 'NONE'
             [ConsoleColor]$fg = [ConsoleColor]::DarkYellow
             if ($row.Eligible) {
                 if ($addCount -gt 0) {
@@ -975,18 +1071,29 @@ function Show-SamlAppTable {
                     $fg = [ConsoleColor]::DarkGreen
                 }
             }
+            elseif (-not $row.AccountEnabled) {
+                $status = 'DIS'
+                $fg = [ConsoleColor]::DarkGray
+            }
+            elseif ([int]$row.ExpiredSigningCerts -gt 0) {
+                $status = 'EXP'
+            }
             $on     = $(if ($row.AccountEnabled) { 'Yes' } else { 'No' })
             $mark   = $(if ($row.Selected) { '*' } else { ' ' })
             $name   = Get-TruncatedText $row.DisplayName 36
             $emails = Get-TruncatedText $row.EmailsBefore 40
             $expiry = Get-TruncatedText $row.EarliestValidCertExpiryUtc 19
+            $certText = [string]$row.ValidSigningCerts
+            if ([int]$row.ExpiredSigningCerts -gt 0) {
+                $certText = '{0}/{1}e' -f $row.ValidSigningCerts, $row.ExpiredSigningCerts
+            }
             $line = [string]::Format(
-                '{0} {1,4}  {2,-8} {3,-6} {4,5}  {5,-19} {6,-36} {7}',
+                '{0} {1,4}  {2,-8} {3,-6} {4,7}  {5,-19} {6,-36} {7}',
                 [string]$mark,
                 [string]$row.Index,
                 [string]$status,
                 [string]$on,
-                [string]$row.ValidSigningCerts,
+                [string]$certText,
                 [string]$expiry,
                 [string]$name,
                 [string]$emails
@@ -1002,6 +1109,7 @@ function Show-SamlAppTable {
     if ($total -gt $MaxRows) {
         Write-ColoredLine -Text ("    ... {0} more row(s). Use 'grid' or a larger selection to inspect them." -f ($total - $MaxRows)) -Color DarkGray
     }
+    Write-Host '    Status: READY=will update  HAS=already present  DIS=disabled  EXP=expired cert  NONE=no signing cert' -ForegroundColor DarkGray
 }
 
 function Show-EvaluationSummary {
@@ -1010,7 +1118,8 @@ function Show-EvaluationSummary {
     $ready = @($elig | Where-Object { (Get-CountOf $_.EmailsToAdd) -gt 0 })
     $has   = @($elig | Where-Object { (Get-CountOf $_.EmailsToAdd) -eq 0 })
     $dis   = @($Evaluations | Where-Object { -not $_.AccountEnabled })
-    $nocert = @($Evaluations | Where-Object { $_.AccountEnabled -and $_.ValidSigningCerts -eq 0 })
+    $expired = @($Evaluations | Where-Object { $_.AccountEnabled -and $_.ValidSigningCerts -eq 0 -and $_.ExpiredSigningCerts -gt 0 })
+    $nocert = @($Evaluations | Where-Object { $_.AccountEnabled -and $_.ValidSigningCerts -eq 0 -and $_.ExpiredSigningCerts -eq 0 })
     $sel   = @($Evaluations | Where-Object { $_.Selected })
 
     Write-Host ''
@@ -1019,8 +1128,13 @@ function Show-EvaluationSummary {
     Write-Ok   ("Would update             : {0}" -f $ready.Count)
     Write-Info ("Already has address(es)  : {0}" -f $has.Count)
     Write-WarnLine ("Disabled                 : {0}" -f $dis.Count)
-    Write-WarnLine ("No valid signing cert    : {0}" -f $nocert.Count)
+    Write-WarnLine ("Enabled, cert expired    : {0}" -f $expired.Count)
+    Write-WarnLine ("Enabled, no signing cert : {0}" -f $nocert.Count)
     Write-Info ("Currently selected       : {0}" -f $sel.Count)
+    if ($script:Stats.CertsHydrated -gt 0) {
+        Write-Info ("Per-app cert refresh     : {0}" -f $script:Stats.CertsHydrated)
+    }
+    Write-Host '  Status: READY=will update  HAS=already present  DIS=disabled  EXP=expired cert  NONE=no signing cert' -ForegroundColor DarkGray
 }
 
 function ConvertTo-IndexSelection {
@@ -1118,11 +1232,36 @@ function Set-SamlAppSelection {
     Write-Ok ("Selected {0} app(s)." -f @($Evaluations | Where-Object { $_.Selected }).Count)
 }
 
-function Show-UpdatePreview {
+function Get-SelectedUpdateCandidates {
     param($Evaluations)
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $Evaluations) {
+        if (-not $e.Selected) { continue }
+        if ((Get-CountOf $e.EmailsToAdd) -eq 0) { continue }
+        $rows.Add($e)
+    }
+    return $rows
+}
 
-    $targets = @($Evaluations | Where-Object { $_.Selected -and $_.Eligible -and $_.EmailsToAdd.Count -gt 0 })
-    $blocked = @($Evaluations | Where-Object { $_.Selected -and -not ($_.Eligible -and $_.EmailsToAdd.Count -gt 0) })
+function Show-UpdatePreview {
+    param(
+        $Evaluations,
+        [switch]$IncludeNonEligible
+    )
+
+    $targets = Get-SelectedUpdateCandidates $Evaluations
+    if (-not $IncludeNonEligible) {
+        $filtered = New-Object System.Collections.Generic.List[object]
+        foreach ($t in $targets) {
+            if ($t.Eligible) { $filtered.Add($t) }
+        }
+        $targets = $filtered
+    }
+    $blocked = @($Evaluations | Where-Object {
+        $_.Selected -and -not (
+            ($IncludeNonEligible -or $_.Eligible) -and ((Get-CountOf $_.EmailsToAdd) -gt 0)
+        )
+    })
 
     Write-Section 'Preview'
     if ($targets.Count -eq 0) {
@@ -1161,7 +1300,8 @@ function Show-UpdatePreview {
 function Invoke-SamlNotificationUpdate {
     param(
         $Evaluations,
-        [string]$BaseUri = 'https://graph.microsoft.com/v1.0/servicePrincipals'
+        [string]$BaseUri = 'https://graph.microsoft.com/v1.0/servicePrincipals',
+        [switch]$IgnoreEligibility
     )
 
     $targets = @($Evaluations | Where-Object { $_.Selected })
@@ -1172,23 +1312,23 @@ function Invoke-SamlNotificationUpdate {
         $i++
         Write-Progress -Activity 'Updating SAML notification emails' -Status $row.DisplayName -PercentComplete (($i / $total) * 100)
 
-        if (-not $row.AccountEnabled -and -not $IncludeDisabled) {
+        if (-not $IgnoreEligibility -and -not $row.AccountEnabled -and -not $IncludeDisabled) {
             $row.Action = 'Skipped - Disabled'
             $script:Stats.Skipped++
             continue
         }
-        if ($row.ValidSigningCerts -eq 0 -and -not $IncludeNoValidCert) {
+        if (-not $IgnoreEligibility -and $row.ValidSigningCerts -eq 0 -and -not $IncludeNoValidCert) {
             $row.Action = 'Skipped - No valid SAML signing cert'
             $script:Stats.Skipped++
             continue
         }
-        if ($row.EmailsToAdd.Count -eq 0) {
+        if ((Get-CountOf $row.EmailsToAdd) -eq 0) {
             $row.Action = 'No change - Already present'
             $row.EmailsAfter = ($row.ExistingEmails -join '; ')
             $script:Stats.NoChange++
             continue
         }
-        if (-not $row.Eligible -and -not $IncludeDisabled -and -not $IncludeNoValidCert) {
+        if (-not $IgnoreEligibility -and -not $row.Eligible -and -not $IncludeDisabled -and -not $IncludeNoValidCert) {
             $row.Action = "Skipped - $($row.SkipReason)"
             $script:Stats.Skipped++
             continue
@@ -1257,7 +1397,9 @@ function ConvertTo-ReportRow {
         ObjectId                   = $Evaluation.ObjectId
         AccountEnabled             = $Evaluation.AccountEnabled
         ValidSigningCerts          = $Evaluation.ValidSigningCerts
+        ExpiredSigningCerts        = $Evaluation.ExpiredSigningCerts
         EarliestValidCertExpiryUtc = $Evaluation.EarliestValidCertExpiryUtc
+        SkipReason                 = $Evaluation.SkipReason
         Selected                   = $Evaluation.Selected
         Action                     = $Evaluation.Action
         EmailsBefore               = $Evaluation.EmailsBefore
@@ -1342,6 +1484,81 @@ function Select-DefaultTargets {
     Write-Dbg "Default selection: $count eligible app(s) that need an update"
 }
 
+function Complete-InteractiveApply {
+    param(
+        $Evaluations,
+        [string]$ReportFile,
+        [switch]$WhatIfOnly
+    )
+
+    $candidates = Get-SelectedUpdateCandidates $Evaluations
+    $candidateCount = Get-CountOf $candidates
+    if ($candidateCount -eq 0) {
+        $selected = @($Evaluations | Where-Object { $_.Selected })
+        if ((Get-CountOf $selected) -eq 0) {
+            Write-WarnLine 'No apps are selected. Use option 2 (for example: eligible, 4, 1,3,5-9, /name, or grid).'
+            return $false
+        }
+        Write-WarnLine 'Selected app(s) already have those notification address(es). Nothing to add.'
+        foreach ($s in $selected) {
+            Write-Host ("    {0}. {1}  ({2})" -f $s.Index, $s.DisplayName, $s.Action) -ForegroundColor DarkYellow
+        }
+        return $false
+    }
+
+    $nonEligible = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $candidates) {
+        if (-not $c.Eligible) { $nonEligible.Add($c) }
+    }
+    $ignoreEligibility = $false
+    if ((Get-CountOf $nonEligible) -gt 0) {
+        Write-WarnLine ("{0} selected app(s) are outside the default filter (disabled and/or no currently valid cert):" -f (Get-CountOf $nonEligible))
+        foreach ($n in $nonEligible) {
+            Write-Host ("    {0}. {1}  ({2})" -f $n.Index, $n.DisplayName, $n.SkipReason) -ForegroundColor DarkYellow
+        }
+        if (-not (Confirm-Yes 'Apply notification emails to these selected apps anyway?' $true)) {
+            $kept = 0
+            foreach ($c in $candidates) { if ($c.Eligible) { $kept++ } }
+            if ($kept -eq 0) {
+                Write-Info 'Apply cancelled. Nothing eligible remained.'
+                return $false
+            }
+        }
+        else {
+            $ignoreEligibility = $true
+        }
+    }
+
+    Show-UpdatePreview -Evaluations $Evaluations -IncludeNonEligible:$ignoreEligibility
+    $verb = 'Apply PATCH'
+    if ($WhatIfOnly) { $verb = 'WhatIf PATCH' }
+    $tenantHint = ''
+    try {
+        $tid = (Get-MgContext).TenantId
+        if ($tid) { $tenantHint = " in tenant $tid" }
+    } catch { }
+    $applyPrompt = '{0} to {1} selected app(s){2}?' -f $verb, $candidateCount, $tenantHint
+    if (-not (Confirm-Yes $applyPrompt ([bool]$WhatIfOnly))) {
+        Write-Info 'Cancelled.'
+        return $false
+    }
+
+    $prevWhatIf = $WhatIfPreference
+    if ($WhatIfOnly) { $WhatIfPreference = $true }
+    $script:BulkConfirmed = $true
+    try {
+        Invoke-SamlNotificationUpdate -Evaluations $Evaluations -IgnoreEligibility:$ignoreEligibility
+    }
+    finally {
+        $WhatIfPreference = $prevWhatIf
+        $script:BulkConfirmed = $false
+    }
+    Export-SamlReport -Evaluations $Evaluations -Path $ReportFile | Out-Null
+    Show-ActionSummary $Evaluations
+    if (-not $WhatIfOnly) { Open-ReportInteractive $ReportFile }
+    return $(-not $WhatIfOnly)
+}
+
 function Invoke-InteractiveMenu {
     param(
         $Evaluations,
@@ -1398,43 +1615,11 @@ function Invoke-InteractiveMenu {
                 Show-EvaluationSummary $Evaluations
             }
             '^3$' {
-                $toWrite = @($Evaluations | Where-Object { $_.Selected -and $_.Eligible -and $_.EmailsToAdd.Count -gt 0 }).Count
-                if ($toWrite -eq 0) {
-                    Write-WarnLine 'Nothing to apply. Change the selection first.'
-                }
-                else {
-                    Show-UpdatePreview $Evaluations
-                    if (-not (Confirm-Yes ("Apply PATCH to $toWrite app(s) in tenant $((Get-MgContext).TenantId)?") $false)) {
-                        Write-Info 'Apply cancelled.'
-                    }
-                    else {
-                        $script:BulkConfirmed = $true
-                        try {
-                            Invoke-SamlNotificationUpdate -Evaluations $Evaluations
-                        }
-                        finally {
-                            $script:BulkConfirmed = $false
-                        }
-                        Export-SamlReport -Evaluations $Evaluations -Path $ReportFile | Out-Null
-                        Show-ActionSummary $Evaluations
-                        Open-ReportInteractive $ReportFile
-                        return
-                    }
-                }
+                $applied = Complete-InteractiveApply -Evaluations $Evaluations -ReportFile $ReportFile
+                if ($applied) { return }
             }
             '^4$' {
-                $prevWhatIf = $WhatIfPreference
-                $WhatIfPreference = $true
-                $script:BulkConfirmed = $true
-                try {
-                    Invoke-SamlNotificationUpdate -Evaluations $Evaluations
-                }
-                finally {
-                    $WhatIfPreference = $prevWhatIf
-                    $script:BulkConfirmed = $false
-                }
-                Export-SamlReport -Evaluations $Evaluations -Path $ReportFile | Out-Null
-                Show-ActionSummary $Evaluations
+                [void](Complete-InteractiveApply -Evaluations $Evaluations -ReportFile $ReportFile -WhatIfOnly)
             }
             '^5$' {
                 Export-SamlReport -Evaluations $Evaluations -Path $ReportFile | Out-Null
@@ -1599,6 +1784,7 @@ try {
 
     $evaluations = New-Object System.Collections.Generic.List[object]
     $n = 0
+    Write-Step 'Evaluating apps and refreshing signing certs when the list payload omitted them...'
     foreach ($sp in $apps) {
         $n++
         Write-Progress -Activity 'Evaluating SAML apps' -Status $sp.displayName -PercentComplete (($n / [Math]::Max(1, $apps.Count)) * 100)
