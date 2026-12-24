@@ -1,0 +1,79 @@
+# Get-ScheduledTaskInventory
+
+Inventories **Task Scheduler 2.0** tasks on Windows Server **2008 and later** (and Windows Vista+). The script itself runs in **Windows PowerShell 5.1**.
+
+`Get-ScheduledTask` does not exist on Server 2008 / 2008 R2 (it is an OS cmdlet from Server 2012, not part of WMF). This script therefore tries several collection methods until one works.
+
+## Fallback order ( `-Method Auto` )
+
+| Order | Method | Typical OS | How it talks to the target |
+|---|---|---|---|
+| 1 | **WinRM** `Get-ScheduledTask` + `Get-ScheduledTaskInfo` | Server 2012 / Windows 8+ | WinRM (HTTP 5985, then HTTPS 5986) |
+| 2 | **COM** `Schedule.Service` | Server 2008 / Vista+ | RPC Task Scheduler 2.0 |
+| 3 | **CIM** `MSFT_ScheduledTask` | Server 2012+ | CIM/WMI DCOM |
+| 4 | **schtasks.exe** `/Query /FO CSV /V` | 2008+ | RPC (`/S` `/U` `/P`) |
+| 5 | **Task XML** under `%SystemRoot%\System32\Tasks` | 2008+ | Local disk or `\\host\C$\Windows\System32\Tasks` |
+
+Each task row includes `CollectionMethod` so you can see which path succeeded. Per-host outcome (ping, method, task count, error) is written to a second CSV.
+
+Local hosts skip the WinRM hop and try `Get-ScheduledTask` in-process, then COM → CIM → schtasks → XML.
+
+## What you get
+
+Timestamped files in `-OutputFolder` (defaults to the script directory):
+
+| File | Contents |
+|---|---|
+| `ScheduledTasks_<stamp>.csv` | One row per task |
+| `ScheduledTaskHosts_<stamp>.csv` | One row per computer (ping, method, errors) |
+| `ScheduledTasks_<stamp>.html` | Filterable dashboard (opened unless `-NoLaunch`) |
+| `ScheduledTasks_<stamp>.xlsx` | Excel workbook if the **ImportExcel** module is installed |
+
+Task columns include name/path, state, enabled, last/next run, last result (HRESULT + friendly name), author, run-as / logon type / run level, actions, triggers, and common settings.
+
+## Requirements
+
+- Windows PowerShell **5.1** on the machine that runs the script
+- Administrative rights on each target (or equivalent Task Scheduler access)
+- For remote 2008: RPC (COM / schtasks) and/or admin share (XML). WinRM is optional.
+- Optional: **ImportExcel** for `.xlsx` output
+
+Server 2008 (non-R2) cannot host WMF 5.1. Inventory those boxes **from** a 2008 R2 / 2012+ / Windows 10+ management station.
+
+## Examples
+
+```powershell
+# Local computer
+.\Get-ScheduledTaskInventory.ps1
+
+# Two remote servers; omit the large \Microsoft\ tree
+.\Get-ScheduledTaskInventory.ps1 -ComputerName srv01, srv02.contoso.com -ExcludeMicrosoftTasks
+
+# CSV of computers (same style as Get-ServerInventoryReport.ps1)
+.\Get-ScheduledTaskInventory.ps1 -ComputerCsv .\Computers.csv -CsvKeyField DNSHostName -Credential (Get-Credential)
+
+# Force the 2008-capable COM API
+.\Get-ScheduledTaskInventory.ps1 -ComputerName old08.contoso.com -Method Com
+
+# Names from a file; do not skip hosts that fail ping
+Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -SkipPing
+```
+
+## Parameters worth knowing
+
+| Parameter | Purpose |
+|---|---|
+| `-Method` | `Auto`, `WinRM`, `Com`, `Cim`, `SchTasks`, `Xml` |
+| `-ExcludeMicrosoftTasks` | Drop `\Microsoft\...` OS maintenance tasks |
+| `-TaskName` / `-TaskPath` | Wildcard filters after collection |
+| `-Credential` | Used for WinRM, COM `Connect()`, CIM, schtasks, and the admin share |
+| `-WinRMUseSSL` | HTTPS first (certificate errors are ignored either way) |
+| `-TryUnreachable` | Collect even when ping fails |
+| `-PassThru` | Also emit task objects to the pipeline |
+
+## Notes
+
+- **schtasks** verbose CSV headers are localized. English Windows is the reliable case for that fallback; COM / WinRM / CIM / XML do not depend on UI language.
+- **schtasks `/U` `/P`** puts the password on the process command line. Prefer COM or WinRM when you pass `-Credential`.
+- Last run / next run are **not** stored in task XML, so the XML fallback has definition data only (actions, triggers, principal), not runtime status.
+- Hidden tasks are included (COM `GetTasks(1)`).
