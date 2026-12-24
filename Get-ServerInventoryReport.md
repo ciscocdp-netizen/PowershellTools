@@ -102,9 +102,9 @@ Stages typically include: load computers, AD enrichment, filters, replication me
 ## How live inventory works
 
 1. **Local JSON** (optional): load `<ServerName>_YY-MM-DD.json` from `-LocalInventoryPath`. Matching hosts get hardware, software, and roles from the snapshot (`InventoryMethod = Local`) and are not contacted over WinRM.
-2. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name.
-3. Remaining enabled hosts that reply (override with `-LiveEnabledOnly:$false`) are inventoried over **WinRM** in parallel: hardware (CIM/WMI), Uninstall-hive software, and installed Windows roles/features in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Hosts that still fail are retried over WinRM HTTPS (`-UseSSL`) with the same skip. Use `-WinRMUseSSL` to go HTTPS on the first attempt. Pass `-SkipWinRM` to skip this step.
-4. Hosts still missing inventory fall back to **WMI** (hardware and `Win32_ServerFeature` roles) and **Remote Registry** (software). Remote Registry uses the current logon; it cannot use `-Credential`. Pass `-SkipRemoteFallback` when DCOM/RPC is also blocked.
+2. Parallel ICMP ping of every computer that has a DNS name, IP, or NetBIOS name. Ping is **informational**: hosts that time out are still inventoried (many DCs block ICMP). Pass `-RequirePing:$true` to restore the old ping-must-succeed gate.
+3. Remaining enabled hosts (`-LiveEnabledOnly:$false` includes disabled) are inventoried over **WinRM** in parallel: hardware (CIM/WMI), Uninstall-hive software, and installed Windows roles/features in one hop. **Certificate errors are ignored** (self-signed, CN mismatch, untrusted CA). Failed hosts are retried by **IP (Negotiate)** then WinRM HTTPS. Use `-WinRMUseSSL` to go HTTPS on the first attempt. Pass `-SkipWinRM` to skip this step.
+4. Hosts still missing software or roles fall back to **WMI** (hardware and `Win32_ServerFeature` roles) and **Remote Registry** (software), trying FQDN, ping IP, and AD IP. Remote Registry uses the current logon; it cannot use `-Credential`. Pass `-SkipRemoteFallback` when DCOM/RPC is also blocked. If WMI and RPC both return Access Denied, run `-CollectLocal` on that server.
 
 Roles are listed individually on **RolesInventory** (`Name`, `DisplayName`, `FeatureType` of Role / Role Service / Feature, parent, path). The Computers sheet also has `InstalledRoles` (Role names only), `WindowsFeatures` (all installed feature names), `RoleCount`, and `FeatureCount`. Pass `-SkipRolesInventory` to omit this.
 

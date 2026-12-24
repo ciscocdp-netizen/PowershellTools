@@ -72,7 +72,13 @@
     Alternate credentials for AD, WinRM, and WMI.
 
 .PARAMETER PingTimeoutMs
-    ICMP timeout in milliseconds. Default 1000.
+    ICMP timeout in milliseconds. Default 1000. Ping is informational: hosts
+    that do not reply are still inventoried unless -RequirePing is set.
+
+.PARAMETER RequirePing
+    Only attempt WinRM / WMI / Remote Registry on hosts that replied to ICMP.
+    Off by default because many servers (especially domain controllers) block
+    ping but still accept WinRM or RPC.
 
 .PARAMETER ThrottleLimit
     WinRM fan-out throttle. Default 32.
@@ -281,6 +287,8 @@ param(
     [switch]$IncludeSystemComponents,
 
     [bool]$LiveEnabledOnly = $true,
+
+    [bool]$RequirePing = $false,
 
     [switch]$WinRMUseSSL,
 
@@ -721,6 +729,25 @@ function Import-ComputerCsvFile {
     }
 
     $rows = @(Import-Csv -LiteralPath $Path)
+    if ($rows.Count -gt 0) {
+        $rename = @{}
+        foreach ($h in $rows[0].PSObject.Properties.Name) {
+            $n = Get-NormalizedCsvHeader $h
+            if ($n -and $n -ne $h) { $rename[$h] = $n }
+        }
+        if ($rename.Count -gt 0) {
+            $cleaned = New-Object System.Collections.Generic.List[object]
+            foreach ($row in $rows) {
+                $h = [ordered]@{}
+                foreach ($p in $row.PSObject.Properties) {
+                    $name = if ($rename.ContainsKey($p.Name)) { $rename[$p.Name] } else { $p.Name }
+                    $h[$name] = $p.Value
+                }
+                $cleaned.Add([pscustomobject]$h)
+            }
+            $rows = @($cleaned)
+        }
+    }
     $list = New-Object System.Collections.Generic.List[object]
     $knownLookup = @{}
     foreach ($c in $script:ComputerColumns) { $knownLookup[$c.ToLowerInvariant()] = $true }
@@ -1153,16 +1180,110 @@ function Get-EnumerableCount {
     return $n
 }
 
+function Get-NormalizedCsvHeader {
+    param([string]$Header)
+    if ([string]::IsNullOrWhiteSpace($Header)) { return $Header }
+    $h = $Header.Trim().Trim([char]0xFEFF)
+    $h = [regex]::Replace($h, '[\u21C5\u2191\u2193\u2195\u21A8\s]+$', '')
+    return $h.Trim()
+}
+
+function Get-RemoteConnectNames {
+    param($Record)
+    $list = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @(
+        [string]$Record.Target
+        [string]$Record.PingIP
+        [string]$Record.IPv4Address
+        [string]$Record.DNSHostName
+        [string]$Record.Name
+        [string](Get-PropValue $Record 'CsvKeyValue')
+    )) {
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        foreach ($part in @($n -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            if ($seen.ContainsKey($part)) { continue }
+            $seen[$part] = $true
+            $list.Add($part)
+        }
+    }
+    return ,$list.ToArray()
+}
+
+function Add-InventoryTargetMapKey {
+    param($Index, [string]$Key, $Record)
+    if ([string]::IsNullOrWhiteSpace($Key) -or $null -eq $Record) { return }
+    $k = $Key.Trim()
+    if ($k.Contains(';')) {
+        foreach ($part in @($k -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            Add-InventoryTargetMapKey $Index $part $Record
+        }
+        return
+    }
+    if (-not $Index.ContainsKey($k)) { $Index[$k] = $Record }
+    if ($k -like '*.*') {
+        $short = ($k -split '\.')[0]
+        if ($short -and -not $Index.ContainsKey($short)) { $Index[$short] = $Record }
+    }
+}
+
+function Register-InventoryTargetMap {
+    param($Index, $Records)
+    foreach ($rec in $Records) {
+        foreach ($k in @(Get-RemoteConnectNames $rec)) {
+            Add-InventoryTargetMapKey $Index $k $rec
+        }
+    }
+}
+
+function Resolve-WinRMRecord {
+    param($Item, $TargetMap)
+    if ($null -eq $Item -or $null -eq $TargetMap) { return $null }
+    foreach ($k in @(
+        [string](Get-PropValue $Item 'PSComputerName')
+        [string](Get-PropValue $Item 'Name')
+        [string](Get-PropValue $Item 'DNSHostName')
+    )) {
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        if ($TargetMap.ContainsKey($k)) { return $TargetMap[$k] }
+        if ($k -like '*.*') {
+            $short = ($k -split '\.')[0]
+            if ($TargetMap.ContainsKey($short)) { return $TargetMap[$short] }
+        }
+    }
+    return $null
+}
+
+function Test-InventoryIncomplete {
+    param($Record, [bool]$DoSoftware, [bool]$DoRoles, [bool]$DoHardware)
+    $method = [string]$Record.InventoryMethod
+    if ([string]::IsNullOrWhiteSpace($method) -or $method -eq 'Failed') { return $true }
+    if ($DoSoftware -and -not $Record.AppCount) { return $true }
+    if ($DoRoles -and -not $Record.RoleCount) { return $true }
+    if ($DoHardware -and -not $Record.Manufacturer -and $null -eq $Record.RAMGB) { return $true }
+    return $false
+}
+
 function Get-WinRMTargetNames {
-    param($Records)
+    param($Records, [switch]$IpOnly)
     $names = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($rec in $Records) {
-        $t = [string]$rec.Target
-        if ([string]::IsNullOrWhiteSpace($t)) { continue }
-        if ($seen.ContainsKey($t)) { continue }
-        $seen[$t] = $true
-        $names.Add($t)
+        $candidates = @()
+        if ($IpOnly) {
+            $candidates = @($rec.PingIP, $rec.IPv4Address)
+        } else {
+            $candidates = @($rec.Target)
+        }
+        foreach ($raw in $candidates) {
+            if ([string]::IsNullOrWhiteSpace([string]$raw)) { continue }
+            foreach ($t in @([string]$raw -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                if ($IpOnly -and $t -notmatch '^\d+\.\d+\.\d+\.\d+$') { continue }
+                if ($seen.ContainsKey($t)) { continue }
+                $seen[$t] = $true
+                $names.Add($t)
+            }
+        }
     }
     return ,$names.ToArray()
 }
@@ -1896,13 +2017,19 @@ function Invoke-ParallelPing {
             }
             try {
                 if (-not $j.Task.IsCompleted) { [void]$j.Task.Wait(1) }
+                if ($j.Task.IsFaulted) { throw $j.Task.Exception }
                 $r = $j.Task.Result
-                if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                $status = Get-PropValue $r 'Status'
+                if ($status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
                     $j.Record.Ping = 'Success'
-                    $j.Record.PingIP = $r.Address.ToString()
+                    $addr = Get-PropValue $r 'Address'
+                    if ($addr) { $j.Record.PingIP = $addr.ToString() }
                     $success++
+                } elseif ($null -ne $status) {
+                    $j.Record.Ping = [string]$status
                 } else {
-                    $j.Record.Ping = $r.Status.ToString()
+                    $j.Record.Ping = 'Error'
+                    $j.Record.InventoryError = 'Ping completed with no Status'
                 }
             } catch {
                 $msg = $_.Exception.Message
@@ -1999,9 +2126,8 @@ function Import-WinRMInventoryRaw {
 
     $done = [int]$AlreadyDone
     foreach ($item in @($RawItems)) {
-        $t = [string](Get-PropValue $item 'PSComputerName')
-        if (-not $t -or -not $TargetMap.ContainsKey($t)) { continue }
-        $rec = $TargetMap[$t]
+        $rec = Resolve-WinRMRecord -Item $item -TargetMap $TargetMap
+        if ($null -eq $rec) { continue }
         $isMarker = $false
         $mp = $item.PSObject.Properties['__Marker']
         if ($mp -and $mp.Value) { $isMarker = $true }
@@ -2060,40 +2186,94 @@ function Set-WinRMInventoryErrors {
         $t = $null
         if ($e.TargetObject) { $t = [string]$e.TargetObject }
         if (-not $t -and $e.OriginInfo) { $t = [string]$e.OriginInfo.PSComputerName }
-        if ($t -and $TargetMap.ContainsKey($t) -and -not $TargetMap[$t].InventoryMethod) {
-            $TargetMap[$t].InventoryError = 'WinRM: ' + ($e.Exception.Message -replace '\s+', ' ')
+        $rec = $null
+        if ($t -and $TargetMap.ContainsKey($t)) { $rec = $TargetMap[$t] }
+        elseif ($t) {
+            $rec = Resolve-WinRMRecord -Item ([pscustomobject]@{ PSComputerName = $t }) -TargetMap $TargetMap
+        }
+        if ($rec -and -not $rec.InventoryMethod) {
+            $rec.InventoryError = 'WinRM: ' + ($e.Exception.Message -replace '\s+', ' ')
         }
     }
+}
+
+function Invoke-WinRMInventoryPass {
+    param(
+        $Records,
+        $TargetMap,
+        $SoftwareList,
+        $RolesList,
+        [bool]$DoSoftware,
+        [bool]$DoHardware,
+        [bool]$DoRoles,
+        [int]$AliveCount,
+        [int]$AlreadyDone,
+        [switch]$UseSSL,
+        [switch]$IpOnly
+    )
+
+    $names = @(Get-WinRMTargetNames -Records $Records -IpOnly:$IpOnly)
+    if ($names.Count -eq 0) { return @{ Done = $AlreadyDone; Caught = $null } }
+
+    $icParams = @{
+        ComputerName  = $names
+        ScriptBlock   = $script:RemoteInventoryBlock
+        ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$DoSoftware, [bool]$DoHardware, [bool]$DoRoles)
+        ThrottleLimit = $ThrottleLimit
+        ErrorAction   = 'SilentlyContinue'
+        ErrorVariable = 'wsmanErrors'
+    }
+    if ($Credential) { $icParams['Credential'] = $Credential }
+    if ($script:WinRMSessionOption) { $icParams['SessionOption'] = $script:WinRMSessionOption }
+    if ($UseSSL) { $icParams['UseSSL'] = $true }
+    if ($IpOnly) { $icParams['Authentication'] = 'Negotiate' }
+
+    $wsmanErrors = $null
+    $raw = @()
+    $caught = $null
+    try { $raw = @(Invoke-Command @icParams) } catch { $caught = $_.Exception.Message; $raw = @() }
+    $done = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $TargetMap -SoftwareList $SoftwareList -RolesList $RolesList -DoSoftware $DoSoftware -DoRoles $DoRoles -AliveCount $AliveCount -AlreadyDone $AlreadyDone
+    Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $TargetMap
+    return @{ Done = $done; Caught = $caught; Errors = $wsmanErrors }
 }
 
 function Invoke-WmiHardwareFallback {
     param($Record, $Credential)
 
-    $t = $Record.Target
-    $wmi = @{ ComputerName = $t; ErrorAction = 'Stop' }
-    if ($Credential) { $wmi['Credential'] = $Credential }
-
-    try {
-        $cs = Get-WmiObject -Class Win32_ComputerSystem @wmi
-        $Record.Manufacturer = [string]$cs.Manufacturer
-        $Record.Model = [string]$cs.Model
-        if ($cs.TotalPhysicalMemory) {
-            $Record.RAMGB = [math]::Round(([double]$cs.TotalPhysicalMemory) / 1GB, 2)
+    $wmi = $null
+    $cs = $null
+    $lastMsg = ''
+    foreach ($t in @(Get-RemoteConnectNames $Record)) {
+        $tryWmi = @{ ComputerName = $t; ErrorAction = 'Stop' }
+        if ($Credential) { $tryWmi['Credential'] = $Credential }
+        try {
+            $cs = Get-WmiObject -Class Win32_ComputerSystem @tryWmi
+            $wmi = $tryWmi
+            break
+        } catch {
+            $lastMsg = $_.Exception.Message -replace '\s+', ' '
         }
-        $Record.LogicalProcessors = $cs.NumberOfLogicalProcessors
-        $roles = @{
-            0 = 'Standalone Workstation'; 1 = 'Member Workstation'
-            2 = 'Standalone Server'; 3 = 'Member Server'
-            4 = 'Backup Domain Controller'; 5 = 'Primary Domain Controller'
-        }
-        $dr = [int]$cs.DomainRole
-        if ($roles.ContainsKey($dr)) { $Record.DomainRole = $roles[$dr] }
-    } catch {
+    }
+    if ($null -eq $cs -or $null -eq $wmi) {
         $prev = [string]$Record.InventoryError
-        $msg = 'WMI: ' + ($_.Exception.Message -replace '\s+', ' ')
+        $msg = 'WMI: ' + $(if ($lastMsg) { $lastMsg } else { 'no reachable name' })
         $Record.InventoryError = if ($prev) { "$prev | $msg" } else { $msg }
         return $false
     }
+
+    $Record.Manufacturer = [string]$cs.Manufacturer
+    $Record.Model = [string]$cs.Model
+    if ($cs.TotalPhysicalMemory) {
+        $Record.RAMGB = [math]::Round(([double]$cs.TotalPhysicalMemory) / 1GB, 2)
+    }
+    $Record.LogicalProcessors = $cs.NumberOfLogicalProcessors
+    $roles = @{
+        0 = 'Standalone Workstation'; 1 = 'Member Workstation'
+        2 = 'Standalone Server'; 3 = 'Member Server'
+        4 = 'Backup Domain Controller'; 5 = 'Primary Domain Controller'
+    }
+    $dr = [int]$cs.DomainRole
+    if ($roles.ContainsKey($dr)) { $Record.DomainRole = $roles[$dr] }
 
     try {
         $os = Get-WmiObject -Class Win32_OperatingSystem @wmi
@@ -2137,15 +2317,18 @@ function Invoke-WmiHardwareFallback {
 function Invoke-WmiRolesFallback {
     param($Record, $Credential, $Results)
 
-    $t = $Record.Target
-    $wmi = @{ ComputerName = $t; ErrorAction = 'Stop' }
-    if ($Credential) { $wmi['Credential'] = $Credential }
-
-    try {
-        $feats = @(Get-WmiObject -Class Win32_ServerFeature @wmi)
-    } catch {
-        return $false
+    $feats = $null
+    foreach ($t in @(Get-RemoteConnectNames $Record)) {
+        $wmi = @{ ComputerName = $t; ErrorAction = 'Stop' }
+        if ($Credential) { $wmi['Credential'] = $Credential }
+        try {
+            $feats = @(Get-WmiObject -Class Win32_ServerFeature @wmi)
+            break
+        } catch {
+            $feats = $null
+        }
     }
+    if ($null -eq $feats) { return $false }
 
     $allNames = New-Object System.Collections.ArrayList
     foreach ($f in $feats) {
@@ -2185,57 +2368,60 @@ function Invoke-WmiRolesFallback {
 function Invoke-RemoteRegistrySoftware {
     param($Record, [bool]$IncludeSys, $Results)
 
-    $t = $Record.Target
     $regViews = @(
         @{ Sub = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall';             Arch = 'x64' },
         @{ Sub = 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; Arch = 'x86' }
     )
-    $base = $null
-    try {
-        $base = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $t)
-        $count = 0
-        foreach ($view in $regViews) {
-            $uk = $base.OpenSubKey($view.Sub)
-            if (-not $uk) { continue }
-            try {
-                foreach ($name in $uk.GetSubKeyNames()) {
-                    $ak = $uk.OpenSubKey($name)
-                    if (-not $ak) { continue }
-                    try {
-                        $dn = [string]$ak.GetValue('DisplayName')
-                        if ([string]::IsNullOrWhiteSpace($dn)) { continue }
-                        $sys = $ak.GetValue('SystemComponent')
-                        if (-not $IncludeSys -and $null -ne $sys -and [int]$sys -eq 1) { continue }
-                        [void]$Results.Add([PSCustomObject]@{
-                            ComputerName    = $Record.Name
-                            DNSHostName     = $Record.DNSHostName
-                            IPAddress       = $Record.PingIP
-                            OperatingSystem = $Record.OperatingSystem
-                            DisplayName     = $dn.Trim()
-                            DisplayVersion  = [string]$ak.GetValue('DisplayVersion')
-                            Publisher       = [string]$ak.GetValue('Publisher')
-                            InstallDate     = [string]$ak.GetValue('InstallDate')
-                            InstallLocation = [string]$ak.GetValue('InstallLocation')
-                            Architecture    = $view.Arch
-                            KeyName         = $name
-                            Method          = 'RemoteRegistry'
-                        })
-                        $count++
-                    } finally { $ak.Close() }
-                }
-            } finally { $uk.Close() }
+    $lastMsg = ''
+    foreach ($t in @(Get-RemoteConnectNames $Record)) {
+        $base = $null
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $t)
+            $count = 0
+            foreach ($view in $regViews) {
+                $uk = $base.OpenSubKey($view.Sub)
+                if (-not $uk) { continue }
+                try {
+                    foreach ($name in $uk.GetSubKeyNames()) {
+                        $ak = $uk.OpenSubKey($name)
+                        if (-not $ak) { continue }
+                        try {
+                            $dn = [string]$ak.GetValue('DisplayName')
+                            if ([string]::IsNullOrWhiteSpace($dn)) { continue }
+                            $sys = $ak.GetValue('SystemComponent')
+                            if (-not $IncludeSys -and $null -ne $sys -and [int]$sys -eq 1) { continue }
+                            [void]$Results.Add([PSCustomObject]@{
+                                ComputerName    = $Record.Name
+                                DNSHostName     = $Record.DNSHostName
+                                IPAddress       = $Record.PingIP
+                                OperatingSystem = $Record.OperatingSystem
+                                DisplayName     = $dn.Trim()
+                                DisplayVersion  = [string]$ak.GetValue('DisplayVersion')
+                                Publisher       = [string]$ak.GetValue('Publisher')
+                                InstallDate     = [string]$ak.GetValue('InstallDate')
+                                InstallLocation = [string]$ak.GetValue('InstallLocation')
+                                Architecture    = $view.Arch
+                                KeyName         = $name
+                                Method          = 'RemoteRegistry'
+                            })
+                            $count++
+                        } finally { $ak.Close() }
+                    }
+                } finally { $uk.Close() }
+            }
+            $Record.InventoryMethod = if ($Record.InventoryMethod) { "$($Record.InventoryMethod)+RemoteRegistry" } else { 'RemoteRegistry' }
+            $Record.AppCount = $count
+            return $true
+        } catch {
+            $lastMsg = $_.Exception.Message -replace '\s+', ' '
+        } finally {
+            if ($base) { $base.Close() }
         }
-        $Record.InventoryMethod = if ($Record.InventoryMethod) { "$($Record.InventoryMethod)+RemoteRegistry" } else { 'RemoteRegistry' }
-        $Record.AppCount = $count
-        return $true
-    } catch {
-        $prev = [string]$Record.InventoryError
-        $msg = 'RPC: ' + ($_.Exception.Message -replace '\s+', ' ')
-        $Record.InventoryError = if ($prev) { "$prev | $msg" } else { $msg }
-        return $false
-    } finally {
-        if ($base) { $base.Close() }
     }
+    $prev = [string]$Record.InventoryError
+    $msg = 'RPC: ' + $(if ($lastMsg) { $lastMsg } else { 'no reachable name' })
+    $Record.InventoryError = if ($prev) { "$prev | $msg" } else { $msg }
+    return $false
 }
 
 function Apply-HardwareMarker {
@@ -2931,7 +3117,7 @@ function Apply-ReportControlSection {
         'ServersOnly', 'EnabledOnly', 'SkipAdLookup', 'SkipReplicationMetadata',
         'SkipLiveInventory', 'SkipSoftwareInventory', 'SkipHardwareInventory',
         'SkipRolesInventory', 'IncludeSystemComponents', 'LiveEnabledOnly',
-        'WinRMUseSSL', 'SkipWinRM', 'SkipRemoteFallback'
+        'WinRMUseSSL', 'SkipWinRM', 'SkipRemoteFallback', 'RequirePing'
     )
     foreach ($name in $bools) {
         if ($script:BoundParams.ContainsKey($name)) { continue }
@@ -3708,7 +3894,8 @@ if ($source -eq 'Csv' -or $ComputerCsv) {
     if ([string]::IsNullOrWhiteSpace($CsvKeyField) -or -not (Test-ParamProvided 'CsvKeyField')) {
         $CsvKeyField = Select-CsvKeyFieldInteractive -Headers $csvHeaders -Records $records -Default (Get-RecommendedCsvKeyField -Headers $csvHeaders)
     } else {
-        $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField } | Select-Object -First 1)
+        $want = Get-NormalizedCsvHeader $CsvKeyField
+        $resolvedKey = @($csvHeaders | Where-Object { $_ -ieq $CsvKeyField -or $_ -ieq $want } | Select-Object -First 1)
         if ($resolvedKey.Count -eq 0 -or -not $resolvedKey[0]) {
             throw "CSV field '$CsvKeyField' was not found. Available: $($csvHeaders -join ', ')"
         }
@@ -4062,9 +4249,16 @@ if (-not $SkipLiveInventory) {
         if ($rec.Ping -eq 'Success') { $pingOkCount++ }
     }
     foreach ($rec in $liveCandidates) {
-        if ($rec.Ping -eq 'Success' -and $rec.Target) { $alive.Add($rec) }
+        if (-not $rec.Target) { continue }
+        if ($RequirePing -and $rec.Ping -ne 'Success') { continue }
+        $alive.Add($rec)
     }
-    Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f $pingOkCount, $records.Count, $alive.Count)
+    $noIcmp = @($alive | Where-Object { $_.Ping -ne 'Success' }).Count
+    if ($RequirePing) {
+        Write-Host ("{0} of {1} computer(s) replied to ping ({2} selected for live inventory)." -f $pingOkCount, $records.Count, $alive.Count)
+    } else {
+        Write-Host ("{0} of {1} computer(s) replied to ping. Trying live inventory on {2} host(s) ({3} with no ICMP reply)." -f $pingOkCount, $records.Count, $alive.Count, $noIcmp)
+    }
     Complete-RunStage -Name 'Ping' -Detail ("up {0}/{1}" -f $pingOkCount, $records.Count)
 
     $aliveRemote = New-Object System.Collections.Generic.List[object]
@@ -4081,35 +4275,33 @@ if (-not $SkipLiveInventory) {
         Enable-WinRMSkipCertificateErrors
         Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $aliveRemote.Count -Item 'Invoke-Command running (this can take several minutes)'
         $targetToRecord = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
-        foreach ($rec in $aliveRemote) {
-            foreach ($k in @($rec.Target, $rec.DNSHostName, $rec.Name, $rec.PingIP)) {
-                if ($k -and -not $targetToRecord.ContainsKey([string]$k)) { $targetToRecord[[string]$k] = $rec }
-            }
-        }
+        Register-InventoryTargetMap $targetToRecord $aliveRemote
 
-        $icParams = @{
-            ComputerName  = Get-WinRMTargetNames -Records $aliveRemote
-            ScriptBlock   = $script:RemoteInventoryBlock
-            ArgumentList  = @([bool]$IncludeSystemComponents, [bool]$doSw, [bool]$doHw, [bool]$doRoles)
-            ThrottleLimit = $ThrottleLimit
-            ErrorAction   = 'SilentlyContinue'
-            ErrorVariable = 'wsmanErrors'
-        }
-        if ($Credential) { $icParams['Credential'] = $Credential }
-        if ($script:WinRMSessionOption) { $icParams['SessionOption'] = $script:WinRMSessionOption }
-        if ($WinRMUseSSL) { $icParams['UseSSL'] = $true }
-
-        $wsmanErrors = $null
-        $raw = @()
-        $winRmCaught = $null
         $winRmStart = Get-Date
-        try { $raw = @(Invoke-Command @icParams) } catch { $winRmCaught = $_.Exception.Message; $raw = @() }
-        Update-RunProgress -Stage 'WinRM inventory' -Current 0 -Total $aliveRemote.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
-
-        $winRmDone = Import-WinRMInventoryRaw -RawItems $raw -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone 0
-        Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
+        $pass = Invoke-WinRMInventoryPass -Records $aliveRemote -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoHardware $doHw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone 0 -UseSSL:$WinRMUseSSL
+        $winRmDone = [int]$pass.Done
+        Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $aliveRemote.Count -Item 'processing results' -Stats ('returned in {0}' -f (Format-Duration ((Get-Date) - $winRmStart)))
         if ($winRmDone -eq 0) {
-            Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
+            Write-WinRMErrorSummary -ErrorRecords $pass.Errors -CaughtMessage $pass.Caught
+        }
+
+        $remain = New-Object System.Collections.Generic.List[object]
+        foreach ($rec in $aliveRemote) {
+            if (-not $rec.InventoryMethod) { $remain.Add($rec) }
+        }
+        if ($remain.Count -gt 0) {
+            $ipNames = @(Get-WinRMTargetNames -Records $remain -IpOnly)
+            if ($ipNames.Count -gt 0) {
+                Write-Host ("Retrying {0} host(s) over WinRM by IP (Negotiate)..." -f $remain.Count) -ForegroundColor Yellow
+                Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $aliveRemote.Count -Item 'IP retry (Negotiate)'
+                Register-InventoryTargetMap $targetToRecord $remain
+                $beforeRetry = $winRmDone
+                $pass = Invoke-WinRMInventoryPass -Records $remain -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoHardware $doHw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone $winRmDone -IpOnly
+                $winRmDone = [int]$pass.Done
+                if ($winRmDone -eq $beforeRetry) {
+                    Write-WinRMErrorSummary -ErrorRecords $pass.Errors -CaughtMessage $pass.Caught
+                }
+            }
         }
 
         $sslRetry = New-Object System.Collections.Generic.List[object]
@@ -4119,19 +4311,11 @@ if (-not $SkipLiveInventory) {
         if ($sslRetry.Count -gt 0 -and -not $WinRMUseSSL) {
             Write-Host ("Retrying {0} host(s) over WinRM HTTPS, ignoring certificate errors..." -f $sslRetry.Count) -ForegroundColor Yellow
             Update-RunProgress -Stage 'WinRM inventory' -Current $winRmDone -Total $aliveRemote.Count -Item 'HTTPS retry (skip certificate checks)'
-            $icSsl = [hashtable]$icParams.Clone()
-            $icSsl['ComputerName'] = Get-WinRMTargetNames -Records $sslRetry
-            $icSsl['UseSSL'] = $true
-            if ($script:WinRMSessionOption) { $icSsl['SessionOption'] = $script:WinRMSessionOption }
-            $wsmanErrors = $null
-            $rawSsl = @()
-            $winRmCaught = $null
-            try { $rawSsl = @(Invoke-Command @icSsl) } catch { $winRmCaught = $_.Exception.Message; $rawSsl = @() }
             $beforeRetry = $winRmDone
-            $winRmDone = Import-WinRMInventoryRaw -RawItems $rawSsl -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone $winRmDone
-            Set-WinRMInventoryErrors -ErrorRecords $wsmanErrors -TargetMap $targetToRecord
+            $pass = Invoke-WinRMInventoryPass -Records $sslRetry -TargetMap $targetToRecord -SoftwareList $software -RolesList $roles -DoSoftware $doSw -DoHardware $doHw -DoRoles $doRoles -AliveCount $aliveRemote.Count -AlreadyDone $winRmDone -UseSSL
+            $winRmDone = [int]$pass.Done
             if ($winRmDone -eq $beforeRetry) {
-                Write-WinRMErrorSummary -ErrorRecords $wsmanErrors -CaughtMessage $winRmCaught
+                Write-WinRMErrorSummary -ErrorRecords $pass.Errors -CaughtMessage $pass.Caught
             }
         }
 
@@ -4143,14 +4327,16 @@ if (-not $SkipLiveInventory) {
 
     $fallback = New-Object System.Collections.Generic.List[object]
     foreach ($rec in $alive) {
-        if (-not $rec.InventoryMethod) { $fallback.Add($rec) }
+        if (Test-InventoryIncomplete -Record $rec -DoSoftware $doSw -DoRoles $doRoles -DoHardware $doHw) {
+            $fallback.Add($rec)
+        }
     }
     if ($SkipRemoteFallback) {
         Write-RunStage -Name 'Fallback inventory' -Detail 'skipped (-SkipRemoteFallback)'
         Complete-RunStage -Name 'Fallback inventory' -Detail 'skipped'
     } elseif ($fallback.Count -gt 0 -and ($doSw -or $doHw -or $doRoles)) {
         Write-RunStage -Name 'Fallback inventory' -Detail ("{0} host(s) via WMI / Remote Registry" -f $fallback.Count)
-        Write-Host ("WinRM/local inventory missing on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
+        Write-Host ("WinRM/local inventory missing software/roles on {0} host(s); trying WMI / Remote Registry..." -f $fallback.Count) -ForegroundColor Yellow
         $fbIndex = 0
         foreach ($rec in $fallback) {
             $fbIndex++
@@ -4159,9 +4345,15 @@ if (-not $SkipLiveInventory) {
             $hwOk = $false
             $swOk = $false
             $roleOk = $false
-            if ($doHw) { $hwOk = Invoke-WmiHardwareFallback -Record $rec -Credential $Credential }
-            if ($doSw) { $swOk = Invoke-RemoteRegistrySoftware -Record $rec -IncludeSys $IncludeSystemComponents -Results $software }
-            if ($doRoles) { $roleOk = Invoke-WmiRolesFallback -Record $rec -Credential $Credential -Results $roles }
+            if ($doHw -and -not $rec.Manufacturer -and $null -eq $rec.RAMGB) {
+                $hwOk = Invoke-WmiHardwareFallback -Record $rec -Credential $Credential
+            }
+            if ($doSw -and -not $rec.AppCount) {
+                $swOk = Invoke-RemoteRegistrySoftware -Record $rec -IncludeSys $IncludeSystemComponents -Results $software
+            }
+            if ($doRoles -and -not $rec.RoleCount) {
+                $roleOk = Invoke-WmiRolesFallback -Record $rec -Credential $Credential -Results $roles
+            }
             if ($hwOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'WMI' }
             elseif ($roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'WMI' }
             if (-not $hwOk -and -not $swOk -and -not $roleOk -and -not $rec.InventoryMethod) { $rec.InventoryMethod = 'Failed' }
