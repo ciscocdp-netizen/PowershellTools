@@ -1,0 +1,5 @@
+UserPrincipalName,DisplayName,Department
+alice@contoso.com,Alice Admin,IT
+bob@contoso.com,Bob Builder,Facilities
+jane.doe@contoso.com,Jane Doe,Finance
+guest@fabrikam.com,Guest User,External
