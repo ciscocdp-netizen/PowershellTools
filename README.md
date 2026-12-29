@@ -19,4 +19,4 @@ See **[Get-ServerInventoryReport.md](Get-ServerInventoryReport.md)** for require
 
 WinRM `Get-ScheduledTask` → COM `Schedule.Service` → CIM `MSFT_ScheduledTask` → `schtasks.exe` → task XML under `System32\Tasks`.
 
-Pass computer names, a CSV, or pipeline input. Output is CSV plus an HTML dashboard (Excel too if ImportExcel is installed). See **[Get-ScheduledTaskInventory.md](Get-ScheduledTaskInventory.md)**.
+Pass computer names, a CSV path, pipeline input, or run with no arguments / `-PickCsv` to choose a computer CSV from a file-picker dialog. Output is CSV plus an HTML dashboard (Excel too if ImportExcel is installed). See **[Get-ScheduledTaskInventory.md](Get-ScheduledTaskInventory.md)**.

@@ -22,14 +22,22 @@
 
 .PARAMETER ComputerName
     One or more names, DNS names, or IPs. Aliases: CN, Name, PSComputerName, DNSHostName.
-    Pipeline input is accepted. Default: the local computer.
+    Pipeline input is accepted. With no names and no CSV, an interactive
+    source picker is shown (CSV file dialog, typed names, or local).
 
 .PARAMETER ComputerCsv
-    CSV of computer objects. Identity column is -CsvKeyField, or the first of
-    DNSHostName, Name, ComputerName, CN that exists.
+    CSV of computer objects. Identity column is -CsvKeyField, or you are asked
+    which column to use (file picker / interactive) / the first of DNSHostName,
+    Name, ComputerName, CN that exists (non-interactive).
+
+.PARAMETER PickCsv
+    Open a Windows file-picker dialog and import the selected computer CSV.
+    Implied when you run the script with no computer names and choose option 1.
 
 .PARAMETER CsvKeyField
-    Column to use from -ComputerCsv (for example Name or DNSHostName).
+    Column to use from the computer CSV (for example Name or DNSHostName).
+    If omitted in an interactive session, the script lists columns with sample
+    values and asks which to key on.
 
 .PARAMETER Credential
     Alternate credentials for WinRM, COM Connect, CIM, schtasks, and the admin share.
@@ -78,7 +86,11 @@
 
 .EXAMPLE
     .\Get-ScheduledTaskInventory.ps1
-    Inventory scheduled tasks on the local computer.
+    Interactive: pick CSV (file dialog), type names, or inventory this computer.
+
+.EXAMPLE
+    .\Get-ScheduledTaskInventory.ps1 -PickCsv -ExcludeMicrosoftTasks -Credential (Get-Credential)
+    File picker for a computer CSV, then inventory every host in that file.
 
 .EXAMPLE
     .\Get-ScheduledTaskInventory.ps1 -ComputerName srv01, srv02.contoso.com -ExcludeMicrosoftTasks
@@ -113,6 +125,8 @@ param(
     [string[]]$ComputerName,
 
     [string]$ComputerCsv,
+
+    [switch]$PickCsv,
 
     [string]$CsvKeyField,
 
@@ -738,6 +752,168 @@ end {
     function Write-InfoLine {
         param([string]$Text)
         Write-Host "  [i] $Text" -ForegroundColor Cyan
+    }
+
+    function Test-IsInteractiveHost {
+        try {
+            return [bool]([Environment]::UserInteractive -and $Host.Name -ne 'ServerRemoteHost')
+        } catch {
+            return $false
+        }
+    }
+
+    function Get-CsvPathInteractive {
+        $path = $null
+        $initial = $PSScriptRoot
+        if ([string]::IsNullOrWhiteSpace($initial)) {
+            try { $initial = [Environment]::GetFolderPath('Desktop') } catch { $initial = (Get-Location).Path }
+        }
+
+        $dialogScript = {
+            param([string]$Title, [string]$Filter, [string]$InitialDirectory)
+            Add-Type -AssemblyName System.Windows.Forms | Out-Null
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog
+            $dlg.Title = $Title
+            $dlg.Filter = $Filter
+            $dlg.FilterIndex = 1
+            $dlg.Multiselect = $false
+            $dlg.CheckFileExists = $true
+            $dlg.RestoreDirectory = $true
+            if ($InitialDirectory -and (Test-Path -LiteralPath $InitialDirectory)) {
+                $dlg.InitialDirectory = $InitialDirectory
+            }
+            $owner = New-Object System.Windows.Forms.Form
+            $owner.TopMost = $true
+            $owner.ShowInTaskbar = $false
+            try {
+                $result = $dlg.ShowDialog($owner)
+                if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+                    return [string]$dlg.FileName
+                }
+            } finally {
+                try { $owner.Dispose() } catch { }
+                try { $dlg.Dispose() } catch { }
+            }
+            return ''
+        }
+
+        try {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop | Out-Null
+            $isSta = $false
+            try {
+                $isSta = ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA')
+            } catch { }
+            if ($isSta) {
+                $path = [string](& $dialogScript 'Select a computer CSV' 'CSV files (*.csv)|*.csv|Text files (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*' $initial)
+            } else {
+                $rs = [runspacefactory]::CreateRunspace()
+                $rs.ApartmentState = 'STA'
+                $rs.ThreadOptions = 'ReuseThread'
+                $rs.Open()
+                $ps = [powershell]::Create()
+                $ps.Runspace = $rs
+                try {
+                    [void]$ps.AddScript($dialogScript.ToString())
+                    [void]$ps.AddArgument('Select a computer CSV')
+                    [void]$ps.AddArgument('CSV files (*.csv)|*.csv|Text files (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*')
+                    [void]$ps.AddArgument($initial)
+                    $out = $ps.Invoke()
+                    if ($out -and @($out).Count -gt 0) { $path = [string](@($out)[0]) }
+                } finally {
+                    $ps.Dispose()
+                    $rs.Dispose()
+                }
+            }
+        } catch {
+            $path = $null
+        }
+
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            Write-WarnLine 'File picker cancelled or Windows Forms unavailable. Paste a CSV path, or leave blank to abort.'
+            $path = Read-Host 'Computer CSV path'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($path)) {
+            $path = $path.Trim().Trim('"')
+        }
+        return $path
+    }
+
+    function Get-RecommendedCsvKeyField {
+        param($Headers)
+        $headerList = New-Object System.Collections.ArrayList
+        foreach ($h in $Headers) {
+            if ($null -ne $h -and -not [string]::IsNullOrWhiteSpace([string]$h)) {
+                [void]$headerList.Add([string]$h)
+            }
+        }
+        $preferred = @(
+            'DNSHostName', 'dNSHostName', 'FQDN', 'HostName',
+            'Name', 'ComputerName', 'CN',
+            'SamAccountName', 'sAMAccountName',
+            'DistinguishedName', 'DN'
+        )
+        foreach ($p in $preferred) {
+            foreach ($h in $headerList) {
+                if ($h -ieq $p) { return $h }
+            }
+        }
+        if ($headerList.Count -gt 0) { return [string]$headerList[0] }
+        return 'Name'
+    }
+
+    function Select-CsvKeyFieldInteractive {
+        param(
+            $Headers,
+            $Records,
+            [string]$Default
+        )
+
+        $headerList = New-Object System.Collections.ArrayList
+        foreach ($h in $Headers) {
+            if ($null -ne $h -and -not [string]::IsNullOrWhiteSpace([string]$h)) {
+                [void]$headerList.Add([string]$h)
+            }
+        }
+        if ($headerList.Count -eq 0) {
+            throw 'CSV has no header row to key on.'
+        }
+        if ([string]::IsNullOrWhiteSpace($Default)) {
+            $Default = Get-RecommendedCsvKeyField -Headers $headerList
+        }
+        if ($headerList.Count -eq 1) { return [string]$headerList[0] }
+
+        Write-Host ''
+        Write-Host 'Select the CSV column that holds the computer name / DNS name:' -ForegroundColor Cyan
+        for ($i = 0; $i -lt $headerList.Count; $i++) {
+            $h = [string]$headerList[$i]
+            $mark = ''
+            if ($h -ieq $Default) { $mark = '  [recommended]' }
+            $samples = New-Object System.Collections.ArrayList
+            if ($null -ne $Records) {
+                foreach ($rec in $Records) {
+                    $v = Get-PropValue $rec $h
+                    if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
+                        [void]$samples.Add([string]$v)
+                    }
+                    if ($samples.Count -ge 2) { break }
+                }
+            }
+            $sampleText = ''
+            if ($samples.Count -gt 0) { $sampleText = '  e.g. ' + ($samples -join ', ') }
+            Write-Host ('  {0,2}. {1}{2}{3}' -f ($i + 1), $h, $mark, $sampleText)
+        }
+
+        $raw = Read-Host "Enter number or column name [$Default]"
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+
+        $n = 0
+        if ([int]::TryParse($raw, [ref]$n)) {
+            if ($n -ge 1 -and $n -le $headerList.Count) { return [string]$headerList[$n - 1] }
+        }
+        foreach ($h in $headerList) {
+            if ($h -ieq $raw) { return [string]$h }
+        }
+        throw "CSV column '$raw' was not found. Choose one of: $($headerList -join ', ')"
     }
 
     #endregion Helpers
@@ -1888,7 +2064,48 @@ render();
         [void]$targets.Add($v)
     }
 
+    $interactive = Test-IsInteractiveHost
+
+    if ($PickCsv -and [string]::IsNullOrWhiteSpace($ComputerCsv)) {
+        Write-Step 'Opening file picker for a computer CSV'
+        $ComputerCsv = Get-CsvPathInteractive
+        if ([string]::IsNullOrWhiteSpace($ComputerCsv)) {
+            throw 'No CSV path provided.'
+        }
+    }
+
     foreach ($n in $script:PipelineNames) { Add-TargetName $n }
+
+    if ($targets.Count -eq 0 -and [string]::IsNullOrWhiteSpace($ComputerCsv)) {
+        if ($interactive) {
+            Write-Host ''
+            Write-Host 'Select computer source:' -ForegroundColor Cyan
+            Write-Host '  1. Import CSV file (file picker)'
+            Write-Host '  2. Enter computer names'
+            Write-Host '  3. This computer only'
+            $sel = Read-Host 'Enter 1, 2, or 3 [1]'
+            if ([string]::IsNullOrWhiteSpace($sel)) { $sel = '1' }
+            switch ($sel) {
+                '1' {
+                    Write-Step 'Opening file picker for a computer CSV'
+                    $ComputerCsv = Get-CsvPathInteractive
+                    if ([string]::IsNullOrWhiteSpace($ComputerCsv)) {
+                        throw 'No CSV path provided.'
+                    }
+                }
+                '2' {
+                    $raw = Read-Host 'Enter computer names (comma or space separated)'
+                    foreach ($n in @($raw -split '[,;\s]+')) { Add-TargetName $n }
+                    if ($targets.Count -eq 0) { throw 'No computer names provided.' }
+                }
+                '3' {
+                    Add-TargetName $env:COMPUTERNAME
+                    Write-InfoLine "Inventorying local host $($env:COMPUTERNAME)"
+                }
+                default { throw 'Invalid selection. Enter 1, 2, or 3.' }
+            }
+        }
+    }
 
     if ($ComputerCsv) {
         if (-not (Test-Path -LiteralPath $ComputerCsv)) {
@@ -1896,21 +2113,38 @@ render();
         }
         Write-Step "Loading computer CSV $ComputerCsv"
         $csvRows = @(Import-Csv -LiteralPath $ComputerCsv)
-        $headers = @()
-        if ($csvRows.Count -gt 0) { $headers = @($csvRows[0].PSObject.Properties.Name) }
+        if ($csvRows.Count -eq 0) {
+            throw "CSV is empty: $ComputerCsv"
+        }
+        $headers = @($csvRows[0].PSObject.Properties.Name)
         $key = $CsvKeyField
         if ([string]::IsNullOrWhiteSpace($key)) {
-            foreach ($candidate in @('DNSHostName', 'Name', 'ComputerName', 'CN', 'SamAccountName')) {
-                if ($headers | Where-Object { $_ -ieq $candidate }) { $key = $candidate; break }
+            if ($interactive) {
+                $key = Select-CsvKeyFieldInteractive -Headers $headers -Records $csvRows -Default (Get-RecommendedCsvKeyField -Headers $headers)
+            } else {
+                $key = Get-RecommendedCsvKeyField -Headers $headers
             }
+        } else {
+            $resolved = @($headers | Where-Object { $_ -ieq $key } | Select-Object -First 1)
+            if ($resolved.Count -eq 0) {
+                throw "CSV column '$key' was not found. Available: $($headers -join ', ')"
+            }
+            $key = [string]$resolved[0]
         }
         if ([string]::IsNullOrWhiteSpace($key)) {
-            throw 'CSV has no usable identity column. Pass -CsvKeyField.'
+            throw 'CSV has no usable identity column. Pass -CsvKeyField or pick a column.'
         }
         Write-InfoLine "CSV key field: $key"
+        $blankKey = 0
         foreach ($row in $csvRows) {
-            Add-TargetName ([string](Get-PropValue $row $key))
+            $v = [string](Get-PropValue $row $key)
+            if ([string]::IsNullOrWhiteSpace($v)) { $blankKey++; continue }
+            Add-TargetName $v
         }
+        if ($blankKey -gt 0) {
+            Write-WarnLine ("{0} CSV row(s) had a blank '{1}' value and were skipped." -f $blankKey, $key)
+        }
+        Write-InfoLine ("Loaded {0} computer(s) from CSV." -f $targets.Count)
     }
 
     if ($targets.Count -eq 0) {

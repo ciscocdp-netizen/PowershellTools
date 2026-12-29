@@ -40,11 +40,26 @@ Task columns include name/path, state, enabled, last/next run, last result (HRES
 
 Server 2008 (non-R2) cannot host WMF 5.1. Inventory those boxes **from** a 2008 R2 / 2012+ / Windows 10+ management station.
 
+## Computer list (CSV file picker)
+
+With no computer names on the command line, the script asks how to choose targets:
+
+1. **Import CSV file (file picker)** — Windows Open File dialog (CSV/TXT). Then pick the column that holds the name or DNS name (sample values shown).
+2. **Enter computer names** — type a comma- or space-separated list.
+3. **This computer only**
+
+`-PickCsv` skips the menu and opens the file dialog immediately. The same CSV layout as `Get-ServerInventoryReport.ps1` works (`DNSHostName`, `Name`, `ComputerName`, …). A file with a single `Name` column is enough.
+
+If the file dialog cannot run (no UI / WinForms missing) or you cancel it, the script falls back to asking for a path.
+
 ## Examples
 
 ```powershell
-# Local computer
+# Interactive: file picker, typed names, or local
 .\Get-ScheduledTaskInventory.ps1
+
+# File picker, then inventory every host in the CSV
+.\Get-ScheduledTaskInventory.ps1 -PickCsv -ExcludeMicrosoftTasks -Credential (Get-Credential)
 
 # Two remote servers; omit the large \Microsoft\ tree
 .\Get-ScheduledTaskInventory.ps1 -ComputerName srv01, srv02.contoso.com -ExcludeMicrosoftTasks
@@ -63,6 +78,9 @@ Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -Sk
 
 | Parameter | Purpose |
 |---|---|
+| `-PickCsv` | Open a file picker and import the selected computer CSV |
+| `-ComputerCsv` | Path to a computer CSV (skips the picker) |
+| `-CsvKeyField` | CSV column to use as the host name (prompted if omitted) |
 | `-Method` | `Auto`, `WinRM`, `Com`, `Cim`, `SchTasks`, `Xml` |
 | `-ExcludeMicrosoftTasks` | Drop `\Microsoft\...` OS maintenance tasks |
 | `-TaskName` / `-TaskPath` | Wildcard filters after collection |
