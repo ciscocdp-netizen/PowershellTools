@@ -16,10 +16,16 @@
     Step 1 - Expire: the password expiration attribute on the computer object in AD
              is set to a time in the past, so the LAPS client rotates the password
              at its next processing cycle.
-    Step 2 - Trigger (optional, -Immediate): connects to the server via WinRM and
-             forces rotation right away:
+    Step 2 - Trigger (optional, -Immediate): connects to the server and forces
+             rotation right away. Connection order:
+               * WinRM HTTP (5985) using FQDN, then short name, then IPv4
+               * WinRM HTTPS (5986), ignoring certificate errors
+               * WMI/DCOM (RPC) launching Reset-LapsPassword / gpupdate locally
+             Remote commands:
                * Windows LAPS : Reset-LapsPassword, then Invoke-LapsPolicyProcessing
                * Legacy LAPS  : gpupdate /target:computer /force (runs the AdmPwd CSE)
+             If every remote path fails, the AD expiration from Step 1 still stands
+             and the client rotates at its next processing cycle.
     Step 3 - Verify (with -Immediate): polls AD until a new, future expiration time
              is written by the client.
 
@@ -29,7 +35,8 @@
       * Write access to the expiration attribute on the computer object
         (Windows LAPS: Set-LapsADResetPasswordPermission,
          Legacy LAPS : Set-AdmPwdResetPasswordPermission)
-      * For -Immediate: local administrator on the target server and WinRM access.
+      * For -Immediate: local administrator on the target, plus WinRM (5985/5986)
+        or WMI/DCOM (RPC). Use an FQDN; short NetBIOS names often fail across subnets.
 
 .PARAMETER ComputerName
     One or more server names (short name, FQDN, or distinguished name).
@@ -114,6 +121,7 @@ begin {
     $script:HasLegacySchema      = $false
     $script:AdParams             = @{ }
     $script:UseCredential        = $false
+    $script:DomainDnsRoot        = $null
     # Nested functions have their own $PSBoundParameters / $PSCmdlet; keep the script's.
     $script:BoundParameters      = @{ }
     foreach ($key in @($PSBoundParameters.Keys)) { $script:BoundParameters[$key] = $PSBoundParameters[$key] }
@@ -611,6 +619,72 @@ begin {
         throw 'Could not discover a writable domain controller. Pass -DomainController or choose one in the wizard.'
     }
 
+    function Set-DomainContext {
+        $script:DomainDnsRoot = $null
+        try {
+            $domain = Get-ADDomain @script:AdParams -ErrorAction Stop
+            $script:DomainDnsRoot = [string]$domain.DNSRoot
+        }
+        catch { }
+        if ([string]::IsNullOrWhiteSpace($script:DomainDnsRoot) -and $script:DomainController -match '\.') {
+            $parts = $script:DomainController.Split('.', 2)
+            if ($parts.Count -eq 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
+                $script:DomainDnsRoot = $parts[1]
+            }
+        }
+        if ($script:DomainDnsRoot) {
+            Write-Verbose "Domain DNS root: $($script:DomainDnsRoot)"
+        }
+    }
+
+    function Add-UniqueTargetName {
+        param(
+            [System.Collections.Generic.List[string]]$List,
+            [System.Collections.Generic.Dictionary[string, bool]]$Seen,
+            [string]$Value
+        )
+        if ([string]::IsNullOrWhiteSpace($Value)) { return }
+        $normalized = $Value.Trim().TrimEnd('.')
+        if ([string]::IsNullOrWhiteSpace($normalized)) { return }
+        if ($Seen.ContainsKey($normalized)) { return }
+        $Seen[$normalized] = $true
+        $List.Add($normalized)
+    }
+
+    function Get-RemoteTriggerTargets {
+        param($Computer)
+
+        $targets = New-Object System.Collections.Generic.List[string]
+        $seen = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
+
+        $dns  = [string](Get-AdAttributeValue $Computer 'DNSHostName')
+        $name = [string]$Computer.Name
+        $ip   = [string](Get-AdAttributeValue $Computer 'IPv4Address')
+
+        Add-UniqueTargetName $targets $seen $dns
+        if ($name -and $name -notmatch '\.' -and -not [string]::IsNullOrWhiteSpace($script:DomainDnsRoot)) {
+            Add-UniqueTargetName $targets $seen "$name.$($script:DomainDnsRoot)"
+        }
+        Add-UniqueTargetName $targets $seen $name
+        Add-UniqueTargetName $targets $seen $ip
+
+        foreach ($hint in @($targets.ToArray())) {
+            try {
+                $entry = [System.Net.Dns]::GetHostEntry($hint)
+                Add-UniqueTargetName $targets $seen $entry.HostName
+                foreach ($alias in @($entry.Aliases)) { Add-UniqueTargetName $targets $seen $alias }
+                foreach ($addr in @($entry.AddressList)) {
+                    if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        Add-UniqueTargetName $targets $seen $addr.ToString()
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return $targets
+    }
+
     function Get-ADComputerForLaps {
         param(
             [string]$Identity,
@@ -655,41 +729,106 @@ begin {
         throw "Computer '$Identity' was not found in Active Directory."
     }
 
+    function Test-IsIpv4Address {
+        param([string]$Value)
+        return [bool]($Value -match '^\d{1,3}(\.\d{1,3}){3}$')
+    }
+
+    function Invoke-WmiDcomLapsTrigger {
+        param(
+            [string]$Target,
+            $CredentialObject
+        )
+        $command = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "if (Get-Command Reset-LapsPassword -ErrorAction SilentlyContinue) { Reset-LapsPassword } elseif (Get-Command Invoke-LapsPolicyProcessing -ErrorAction SilentlyContinue) { Invoke-LapsPolicyProcessing } else { & gpupdate.exe /target:computer /force }"'
+        $sessionOption = New-CimSessionOption -Protocol Dcom
+        $sessionParams = @{
+            ComputerName          = $Target
+            SessionOption         = $sessionOption
+            OperationTimeoutSec   = 20
+            ErrorAction           = 'Stop'
+        }
+        if (Test-HasUsableCredential $CredentialObject) {
+            $sessionParams.Credential = $CredentialObject
+        }
+        $session = New-CimSession @sessionParams
+        try {
+            $created = Invoke-CimMethod -CimSession $session -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command } -ErrorAction Stop
+            if ($created.ReturnValue -ne 0) {
+                throw "Win32_Process.Create returned $($created.ReturnValue) (0=success, 2=access denied, 3=privilege, 8=unknown, 9=path not found)."
+            }
+            return [pscustomobject]@{
+                Method = 'WMI-DCOM'
+                Detail = "Started PID $($created.ProcessId) on $Target"
+            }
+        }
+        finally {
+            Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue
+        }
+    }
+
     function Invoke-RemoteLapsTrigger {
         param(
             $Computer,
             $CredentialObject
         )
-        $targets = New-Object System.Collections.Generic.List[string]
-        $dns = Get-AdAttributeValue $Computer 'DNSHostName'
-        $name = [string]$Computer.Name
-        if (-not [string]::IsNullOrWhiteSpace($dns)) { $targets.Add($dns) }
-        if (-not [string]::IsNullOrWhiteSpace($name) -and -not ($targets | Where-Object { $_ -ieq $name })) {
-            $targets.Add($name)
-        }
-        if ($targets.Count -eq 0) { throw 'Computer object has no DNSHostName or Name for WinRM.' }
+        $targets = @(Get-RemoteTriggerTargets -Computer $Computer)
+        if ($targets.Count -eq 0) { throw 'Computer object has no DNSHostName, Name, or IPv4Address for a remote trigger.' }
 
-        $sessionOption = New-PSSessionOption -OpenTimeout 60000 -OperationTimeout 300000 -CancelTimeout 60000
+        Write-Info ("Remote trigger targets: {0}" -f ($targets -join ', '))
+
+        $httpOption = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000 -CancelTimeout 15000
+        $httpsOption = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000 -CancelTimeout 15000 -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+        $tried = New-Object System.Collections.Generic.List[string]
         $lastError = $null
+        $hasCred = Test-HasUsableCredential $CredentialObject
+
         foreach ($target in $targets) {
-            $invokeParams = @{
-                ComputerName   = $target
-                ScriptBlock    = $script:RemoteTrigger
-                ErrorAction    = 'Stop'
-                SessionOption  = $sessionOption
+            $modes = @(
+                @{ Label = "WinRM HTTP $target"; UseSSL = $false; Option = $httpOption },
+                @{ Label = "WinRM HTTPS $target"; UseSSL = $true; Option = $httpsOption }
+            )
+            foreach ($mode in $modes) {
+                $tried.Add($mode.Label)
+                Write-Host "  [>] $($mode.Label) ..." -ForegroundColor DarkGray
+                $invokeParams = @{
+                    ComputerName  = $target
+                    ScriptBlock   = $script:RemoteTrigger
+                    ErrorAction   = 'Stop'
+                    SessionOption = $mode.Option
+                }
+                if ($mode.UseSSL) { $invokeParams.UseSSL = $true }
+                if ($hasCred) { $invokeParams.Credential = $CredentialObject }
+                if (Test-IsIpv4Address $target) { $invokeParams.Authentication = 'Negotiate' }
+                try {
+                    $result = Invoke-Command @invokeParams
+                    $method = [string]$result.Method
+                    if ($mode.UseSSL) { $method = "$method/HTTPS" }
+                    return [pscustomobject]@{ Method = $method; Detail = $result.Detail }
+                }
+                catch {
+                    $lastError = $_
+                    $short = ($_.Exception.Message -replace '\s+', ' ').Trim()
+                    Write-Verbose "$($mode.Label) failed: $short"
+                }
             }
-            if (Test-HasUsableCredential $CredentialObject) {
-                $invokeParams.Credential = $CredentialObject
-            }
+        }
+
+        foreach ($target in $targets) {
+            if (Test-IsIpv4Address $target) { continue }
+            $label = "WMI/DCOM $target"
+            $tried.Add($label)
+            Write-Host "  [>] $label ..." -ForegroundColor DarkGray
             try {
-                return Invoke-Command @invokeParams
+                return Invoke-WmiDcomLapsTrigger -Target $target -CredentialObject $CredentialObject
             }
             catch {
                 $lastError = $_
-                Write-Verbose "WinRM trigger failed against $target : $($_.Exception.Message)"
+                Write-Verbose "$label failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())"
             }
         }
-        throw $lastError
+
+        $last = if ($lastError) { ($lastError.Exception.Message -replace '\s+', ' ').Trim() } else { 'unknown error' }
+        throw ("No WinRM (5985/5986) or WMI/DCOM path to this computer. Tried: {0}. Last error: {1}" -f ($tried -join '; '), $last)
     }
 
     function Test-ShouldRotateComputer {
@@ -765,7 +904,8 @@ begin {
 
         $script:AdParams = @{ Server = $script:DomainController }
         if ($script:UseCredential) { $script:AdParams.Credential = $script:Credential }
-        Write-Ok "Domain controller: $($script:DomainController)"
+        Set-DomainContext
+        Write-Ok "Domain controller: $($script:DomainController)$(if ($script:DomainDnsRoot) { "  (DNS: $($script:DomainDnsRoot))" })"
 
         $schemaNC = (Get-ADRootDSE @script:AdParams).schemaNamingContext
         $script:HasWindowsSchema = Test-SchemaAttribute -Name $script:WindowsLapsAttribute -SchemaNC $schemaNC -AdParams $script:AdParams
@@ -950,6 +1090,7 @@ begin {
             $expiredFileTime = [int64](Get-Date).AddMinutes(-5).ToFileTimeUtc()
             Set-ADComputer @script:AdParams -Identity $computer.DistinguishedName -Replace @{ $attribute = $expiredFileTime }
 
+            $result.CurrentExpiration = [datetime]::FromFileTimeUtc($expiredFileTime).ToLocalTime()
             $result.Status  = 'Scheduled'
             $result.Message = 'Password marked as expired in AD. It rotates at the next LAPS processing cycle.'
 
@@ -963,7 +1104,10 @@ begin {
             }
             catch {
                 $result.Status  = 'TriggerFailed'
-                $result.Message = "Password expired in AD, but remote trigger failed ($($_.Exception.Message)). It will rotate at the next cycle."
+                $detail = ($_.Exception.Message -replace '\s+', ' ').Trim()
+                $result.Message = "Password expired in AD; Windows LAPS will still rotate at the next cycle (typically within an hour). Immediate trigger failed: $detail"
+                Write-WarnHost "Could not reach $($computer.Name) over WinRM/WMI. AD expiration is already set."
+                Write-WarnHost 'If this host is on another subnet, allow WinRM 5985/5986 (Domain profile) or run Reset-LapsPassword locally on the server.'
                 return [pscustomobject]$result
             }
 
@@ -1042,6 +1186,7 @@ end {
         $script:DomainController = Resolve-WritableDomainController -Preferred $script:DomainController -AdParams $script:AdParams
         $script:AdParams = @{ Server = $script:DomainController }
         if ($script:UseCredential) { $script:AdParams.Credential = $script:Credential }
+        Set-DomainContext
         Write-Verbose "Using domain controller: $($script:DomainController)"
 
         $schemaNC = (Get-ADRootDSE @script:AdParams).schemaNamingContext
@@ -1063,7 +1208,7 @@ end {
         throw 'Legacy LAPS schema is not present in this forest.'
     }
 
-    $adProperties = @('DNSHostName', 'DistinguishedName')
+    $adProperties = @('DNSHostName', 'DistinguishedName', 'IPv4Address')
     if ($script:HasWindowsSchema) { $adProperties += $script:WindowsLapsAttribute }
     if ($script:HasLegacySchema)  { $adProperties += $script:LegacyLapsAttribute }
 
