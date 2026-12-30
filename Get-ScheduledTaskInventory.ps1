@@ -67,7 +67,7 @@
     ICMP timeout in milliseconds. Default 1000.
 
 .PARAMETER ThrottleLimit
-    WinRM fan-out. Default 16.
+    WinRM and COM fan-out. Default 32.
 
 .PARAMETER WinRMUseSSL
     Use WinRM over HTTPS (5986) first. Certificate errors are ignored either way.
@@ -149,7 +149,7 @@ param(
 
     [int]$PingTimeoutMs = 1000,
 
-    [int]$ThrottleLimit = 16,
+    [int]$ThrottleLimit = 32,
 
     [switch]$WinRMUseSSL,
 
@@ -390,6 +390,147 @@ end {
         } catch { return [string]$Value }
     }
 
+    $script:SidNameCache = New-Object 'System.Collections.Hashtable' ([StringComparer]::OrdinalIgnoreCase)
+
+    function Convert-AccountIdentity {
+        param(
+            [string]$Value,
+            [string]$Kind
+        )
+        $blank = @{ Name = ''; Sid = ''; Kind = $Kind }
+        if ([string]::IsNullOrWhiteSpace($Value)) { return $blank }
+        $raw = $Value.Trim()
+        $cacheKey = $Kind + '|' + $raw
+        if ($script:SidNameCache.ContainsKey($cacheKey)) {
+            return $script:SidNameCache[$cacheKey]
+        }
+
+        $wellKnownSid = @{
+            'S-1-5-18'     = @{ Name = 'NT AUTHORITY\SYSTEM'; Kind = 'User' }
+            'S-1-5-19'     = @{ Name = 'NT AUTHORITY\LOCAL SERVICE'; Kind = 'User' }
+            'S-1-5-20'     = @{ Name = 'NT AUTHORITY\NETWORK SERVICE'; Kind = 'User' }
+            'S-1-5-4'      = @{ Name = 'NT AUTHORITY\INTERACTIVE'; Kind = 'Group' }
+            'S-1-5-11'     = @{ Name = 'NT AUTHORITY\Authenticated Users'; Kind = 'Group' }
+            'S-1-5-13'     = @{ Name = 'NT AUTHORITY\TERMINAL SERVER USER'; Kind = 'Group' }
+            'S-1-5-32-544' = @{ Name = 'BUILTIN\Administrators'; Kind = 'Group' }
+            'S-1-5-32-545' = @{ Name = 'BUILTIN\Users'; Kind = 'Group' }
+            'S-1-5-32-546' = @{ Name = 'BUILTIN\Guests'; Kind = 'Group' }
+            'S-1-5-32-547' = @{ Name = 'BUILTIN\Power Users'; Kind = 'Group' }
+            'S-1-5-32-551' = @{ Name = 'BUILTIN\Backup Operators'; Kind = 'Group' }
+            'S-1-5-32-555' = @{ Name = 'BUILTIN\Remote Desktop Users'; Kind = 'Group' }
+            'S-1-5-32-568' = @{ Name = 'BUILTIN\IIS_IUSRS'; Kind = 'Group' }
+        }
+        $wellKnownName = @{
+            'SYSTEM'                            = @{ Name = 'NT AUTHORITY\SYSTEM'; Kind = 'User'; Sid = 'S-1-5-18' }
+            'NT AUTHORITY\SYSTEM'               = @{ Name = 'NT AUTHORITY\SYSTEM'; Kind = 'User'; Sid = 'S-1-5-18' }
+            'LOCAL SERVICE'                     = @{ Name = 'NT AUTHORITY\LOCAL SERVICE'; Kind = 'User'; Sid = 'S-1-5-19' }
+            'NT AUTHORITY\LOCAL SERVICE'        = @{ Name = 'NT AUTHORITY\LOCAL SERVICE'; Kind = 'User'; Sid = 'S-1-5-19' }
+            'LOCALSERVICE'                      = @{ Name = 'NT AUTHORITY\LOCAL SERVICE'; Kind = 'User'; Sid = 'S-1-5-19' }
+            'NETWORK SERVICE'                   = @{ Name = 'NT AUTHORITY\NETWORK SERVICE'; Kind = 'User'; Sid = 'S-1-5-20' }
+            'NT AUTHORITY\NETWORK SERVICE'      = @{ Name = 'NT AUTHORITY\NETWORK SERVICE'; Kind = 'User'; Sid = 'S-1-5-20' }
+            'NETWORKSERVICE'                    = @{ Name = 'NT AUTHORITY\NETWORK SERVICE'; Kind = 'User'; Sid = 'S-1-5-20' }
+            'INTERACTIVE'                       = @{ Name = 'NT AUTHORITY\INTERACTIVE'; Kind = 'Group'; Sid = 'S-1-5-4' }
+            'NT AUTHORITY\INTERACTIVE'          = @{ Name = 'NT AUTHORITY\INTERACTIVE'; Kind = 'Group'; Sid = 'S-1-5-4' }
+            'AUTHENTICATED USERS'               = @{ Name = 'NT AUTHORITY\Authenticated Users'; Kind = 'Group'; Sid = 'S-1-5-11' }
+            'NT AUTHORITY\AUTHENTICATED USERS'  = @{ Name = 'NT AUTHORITY\Authenticated Users'; Kind = 'Group'; Sid = 'S-1-5-11' }
+            'ADMINISTRATORS'                    = @{ Name = 'BUILTIN\Administrators'; Kind = 'Group'; Sid = 'S-1-5-32-544' }
+            'BUILTIN\ADMINISTRATORS'            = @{ Name = 'BUILTIN\Administrators'; Kind = 'Group'; Sid = 'S-1-5-32-544' }
+            'USERS'                             = @{ Name = 'BUILTIN\Users'; Kind = 'Group'; Sid = 'S-1-5-32-545' }
+            'BUILTIN\USERS'                     = @{ Name = 'BUILTIN\Users'; Kind = 'Group'; Sid = 'S-1-5-32-545' }
+            'GUESTS'                            = @{ Name = 'BUILTIN\Guests'; Kind = 'Group'; Sid = 'S-1-5-32-546' }
+        }
+
+        $result = @{ Name = $raw; Sid = ''; Kind = $Kind }
+
+        $sidObj = $null
+        try {
+            if ($raw -match '^S-\d-\d+(-\d+)+$') {
+                $sidObj = New-Object System.Security.Principal.SecurityIdentifier $raw
+            }
+        } catch { $sidObj = $null }
+
+        if ($sidObj) {
+            $result.Sid = $sidObj.Value
+            foreach ($sk in $wellKnownSid.Keys) {
+                if ([string]::Equals($sk, $sidObj.Value, [StringComparison]::OrdinalIgnoreCase)) {
+                    $result.Name = $wellKnownSid[$sk].Name
+                    $result.Kind = $wellKnownSid[$sk].Kind
+                    $script:SidNameCache[$cacheKey] = $result
+                    return $result
+                }
+            }
+            try {
+                $acct = $sidObj.Translate([System.Security.Principal.NTAccount])
+                if ($acct) { $result.Name = [string]$acct.Value }
+            } catch { }
+        } else {
+            $mapped = $null
+            foreach ($nk in $wellKnownName.Keys) {
+                if ([string]::Equals($nk, $raw, [StringComparison]::OrdinalIgnoreCase)) {
+                    $mapped = $wellKnownName[$nk]
+                    break
+                }
+            }
+            if ($mapped) {
+                $allow = $true
+                if ([string]::Equals($raw, 'Users', [StringComparison]::OrdinalIgnoreCase) -and $Kind -eq 'User') {
+                    $allow = $false
+                }
+                if ($allow) {
+                    $result.Name = $mapped.Name
+                    $result.Kind = $mapped.Kind
+                    $result.Sid = $mapped.Sid
+                    $script:SidNameCache[$cacheKey] = $result
+                    return $result
+                }
+            }
+            try {
+                $acct = New-Object System.Security.Principal.NTAccount $raw
+                $sidObj = $acct.Translate([System.Security.Principal.SecurityIdentifier])
+                $result.Sid = $sidObj.Value
+                try {
+                    $canon = $sidObj.Translate([System.Security.Principal.NTAccount])
+                    if ($canon) { $result.Name = [string]$canon.Value }
+                } catch { }
+            } catch { }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($result.Kind)) { $result.Kind = $Kind }
+        $script:SidNameCache[$cacheKey] = $result
+        return $result
+    }
+
+    function Resolve-RunAsPrincipal {
+        param(
+            [string]$UserId,
+            [string]$GroupId
+        )
+        $user = [string]$UserId
+        $group = [string]$GroupId
+        if ($user -and -not $group -and $user -match '^(?i:Users|Administrators|Guests|INTERACTIVE|Authenticated Users)$') {
+            $group = $user
+            $user = ''
+        }
+        if ($user -and $group) {
+            $u = Convert-AccountIdentity -Value $user -Kind 'User'
+            $g = Convert-AccountIdentity -Value $group -Kind 'Group'
+            $display = $u.Name
+            if ($g.Name -and $g.Name -ne $u.Name) { $display = $u.Name + '; group ' + $g.Name }
+            return @{ Display = $display; Sid = $(if ($u.Sid) { $u.Sid } else { $g.Sid }); Kind = $(if ($u.Kind) { $u.Kind } else { 'User' }) }
+        }
+        if ($user) {
+            $u = Convert-AccountIdentity -Value $user -Kind 'User'
+            return @{ Display = $u.Name; Sid = $u.Sid; Kind = $(if ($u.Kind) { $u.Kind } else { 'User' }) }
+        }
+        if ($group) {
+            $g = Convert-AccountIdentity -Value $group -Kind 'Group'
+            $display = $g.Name
+            if ($display -and $display -notmatch '\(group\)$') { $display = "$display (group)" }
+            return @{ Display = $display; Sid = $g.Sid; Kind = 'Group' }
+        }
+        return @{ Display = ''; Sid = ''; Kind = '' }
+    }
+
     function Split-TaskPathName {
         param([string]$FullPath, [string]$Name, [string]$Folder)
         $taskName = [string]$Name
@@ -450,6 +591,7 @@ end {
             [string]$Description,
             $Registered,
             [string]$RunAsUser,
+            [string]$RunAsGroup,
             [string]$LogonType,
             [string]$RunLevel,
             [string]$Actions,
@@ -468,6 +610,7 @@ end {
 
         $split = Split-TaskPathName -FullPath $FullPath -Name $TaskName -Folder $TaskPath
         $result = Convert-TaskResult $LastTaskResult
+        $runAs = Resolve-RunAsPrincipal -UserId $RunAsUser -GroupId $RunAsGroup
         $en = $Enabled
         if ($en -is [string]) {
             if ($en -match '^(1|true|yes|enabled)$') { $en = $true }
@@ -490,7 +633,9 @@ end {
             Author                     = $Author
             Description                = $Description
             Registered                 = Convert-ToDate $Registered
-            RunAsUser                  = $RunAsUser
+            RunAsUser                  = $runAs.Display
+            RunAsSid                   = $runAs.Sid
+            RunAsKind                  = $runAs.Kind
             LogonType                  = Convert-LogonType $LogonType
             RunLevel                   = Convert-RunLevel $RunLevel
             Actions                    = $Actions
@@ -582,6 +727,8 @@ end {
             Description              = ''
             Date                     = ''
             RunAsUser                = ''
+            UserId                   = ''
+            GroupId                  = ''
             LogonType                = ''
             RunLevel                 = ''
             Actions                  = ''
@@ -612,9 +759,9 @@ end {
         $out.Date = Get-XmlLocalText $reg 'Date'
 
         $prin = $xml.SelectSingleNode("//*[local-name()='Principal']")
-        $uid = Get-XmlLocalText $prin 'UserId'
-        if (-not $uid) { $uid = Get-XmlLocalText $prin 'GroupId' }
-        $out.RunAsUser = $uid
+        $out.UserId = Get-XmlLocalText $prin 'UserId'
+        $out.GroupId = Get-XmlLocalText $prin 'GroupId'
+        $out.RunAsUser = $out.UserId
         $out.LogonType = Get-XmlLocalText $prin 'LogonType'
         $out.RunLevel = Get-XmlLocalText $prin 'RunLevel'
 
@@ -696,6 +843,7 @@ end {
             -Description ([string](Get-PropValue $Item 'Description')) `
             -Registered (Get-PropValue $Item @('Registered', 'Date')) `
             -RunAsUser ([string](Get-PropValue $Item @('RunAsUser', 'UserId'))) `
+            -RunAsGroup ([string](Get-PropValue $Item 'GroupId')) `
             -LogonType ([string](Get-PropValue $Item 'LogonType')) `
             -RunLevel ([string](Get-PropValue $Item 'RunLevel')) `
             -Actions ([string](Get-PropValue $Item 'Actions')) `
@@ -1020,6 +1168,8 @@ end {
                 $row | Add-Member NoteProperty Description ([string](Get-RemoteProp $t 'Description'))
                 $row | Add-Member NoteProperty Registered (Get-RemoteProp $t 'Date')
                 $row | Add-Member NoteProperty RunAsUser ([string](Get-RemoteProp $principal 'UserId'))
+                $row | Add-Member NoteProperty UserId ([string](Get-RemoteProp $principal 'UserId'))
+                $row | Add-Member NoteProperty GroupId ([string](Get-RemoteProp $principal 'GroupId'))
                 $row | Add-Member NoteProperty LogonType ([string](Get-RemoteProp $principal 'LogonType'))
                 $row | Add-Member NoteProperty RunLevel ([string](Get-RemoteProp $principal 'RunLevel'))
                 $row | Add-Member NoteProperty Actions (Format-RemoteActions (Get-RemoteProp $t 'Actions'))
@@ -1044,269 +1194,119 @@ end {
         $marker
     }
 
-    function Get-ComActionSummary {
-        param($Definition)
-        $parts = New-Object System.Collections.ArrayList
-        $actions = $null
-        try { $actions = $Definition.Actions } catch { return '' }
+    $script:ComWalkScript = {
+        param($Computer, $IsLocal, $User, $Domain, $Password, $ExcludeMicrosoft)
+        $ErrorActionPreference = 'Stop'
+        function Rel-Com {
+            param($Object)
+            if ($null -eq $Object) { return }
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Object) } catch { }
+        }
+        $list = New-Object System.Collections.ArrayList
+        $svc = $null
         try {
-            $count = [int]$actions.Count
-            for ($i = 1; $i -le $count; $i++) {
-                $act = $null
-                try {
-                    $act = $actions.Item($i)
-                    $type = 0
-                    try { $type = [int]$act.Type } catch { }
-                    switch ($type) {
-                        0 {
-                            $p = ''
-                            $a = ''
-                            try { $p = [string]$act.Path } catch { }
-                            try { $a = [string]$act.Arguments } catch { }
-                            $line = ($p + ' ' + $a).Trim()
-                            if ($line) { [void]$parts.Add($line) }
-                        }
-                        5 {
-                            $cls = ''
-                            try { $cls = [string]$act.ClassId } catch { }
-                            [void]$parts.Add("COM $cls")
-                        }
-                        6 {
-                            $to = ''
-                            try { $to = [string]$act.To } catch { }
-                            [void]$parts.Add("Email $to")
-                        }
-                        7 {
-                            $title = ''
-                            try { $title = [string]$act.Title } catch { }
-                            [void]$parts.Add("Message $title")
-                        }
-                        default { [void]$parts.Add("ActionType $type") }
-                    }
-                } catch { }
-                finally { Release-ComObject $act }
+            $svc = New-Object -ComObject 'Schedule.Service'
+            if ($IsLocal) {
+                $svc.Connect()
+            } elseif ($User) {
+                $svc.Connect($Computer, $User, $Domain, $Password)
+            } else {
+                $svc.Connect($Computer)
             }
-        } finally { Release-ComObject $actions }
-        return (@($parts) -join '; ')
+            $stack = New-Object System.Collections.Stack
+            $stack.Push($svc.GetFolder('\'))
+            while ($stack.Count -gt 0) {
+                $folder = $stack.Pop()
+                try {
+                    $fp = ''
+                    try { $fp = [string]$folder.Path } catch { }
+                    if ($ExcludeMicrosoft -and $fp -match '(?i)^\\Microsoft(\\|$)') { continue }
+                    $tasks = $null
+                    try { $tasks = $folder.GetTasks(1) } catch { $tasks = $null }
+                    if ($tasks) {
+                        try {
+                            $count = [int]$tasks.Count
+                            for ($i = 1; $i -le $count; $i++) {
+                                $t = $null
+                                try {
+                                    $t = $tasks.Item($i)
+                                    $ht = New-Object PSObject
+                                    $ht | Add-Member NoteProperty ComputerName $Computer
+                                    $ht | Add-Member NoteProperty TaskName ([string]$t.Name)
+                                    $ht | Add-Member NoteProperty FullPath ([string]$t.Path)
+                                    $ht | Add-Member NoteProperty State $t.State
+                                    $ht | Add-Member NoteProperty Enabled $t.Enabled
+                                    $ht | Add-Member NoteProperty LastRunTime $t.LastRunTime
+                                    $ht | Add-Member NoteProperty NextRunTime $t.NextRunTime
+                                    $ht | Add-Member NoteProperty LastTaskResult $t.LastTaskResult
+                                    $ht | Add-Member NoteProperty MissedRuns $t.NumberOfMissedRuns
+                                    $ht | Add-Member NoteProperty Xml ([string]$t.Xml)
+                                    [void]$list.Add($ht)
+                                } catch { }
+                                finally { Rel-Com $t }
+                            }
+                        } finally { Rel-Com $tasks }
+                    }
+                    $subs = $null
+                    try { $subs = $folder.GetFolders(0) } catch { $subs = $null }
+                    if ($subs) {
+                        try {
+                            $fcount = [int]$subs.Count
+                            for ($i = 1; $i -le $fcount; $i++) {
+                                try { $stack.Push($subs.Item($i)) } catch { }
+                            }
+                        } finally { Rel-Com $subs }
+                    }
+                } finally { Rel-Com $folder }
+            }
+        } finally {
+            Rel-Com $svc
+        }
+        return $list
     }
 
-    function Get-ComTriggerSummary {
-        param($Definition)
-        $parts = New-Object System.Collections.ArrayList
-        $triggers = $null
-        try { $triggers = $Definition.Triggers } catch { return '' }
-        try {
-            $count = [int]$triggers.Count
-            for ($i = 1; $i -le $count; $i++) {
-                $tr = $null
-                try {
-                    $tr = $triggers.Item($i)
-                    $type = 0
-                    try { $type = [int]$tr.Type } catch { }
-                    $label = Convert-TriggerTypeName $type
-                    $startRaw = $null
-                    try { $startRaw = $tr.StartBoundary } catch { }
-                    $startDt = Convert-ToDate $startRaw
-                    if ($startDt) { $label = "$label ($($startDt.ToString('yyyy-MM-dd HH:mm')))" }
-                    $en = $true
-                    try { $en = [bool]$tr.Enabled } catch { }
-                    if (-not $en) { $label += ' [disabled]' }
-                    [void]$parts.Add($label)
-                } catch { }
-                finally { Release-ComObject $tr }
-            }
-        } finally { Release-ComObject $triggers }
-        return (@($parts) -join '; ')
-    }
-
-    function Convert-ComRegisteredTask {
-        param($Task, [string]$ComputerName)
-        $name = ''
-        $path = ''
-        $state = ''
-        $enabled = $null
-        $lastRun = $null
-        $nextRun = $null
-        $lastResult = $null
-        $missed = $null
-        $xmlText = ''
-        try { $name = [string]$Task.Name } catch { }
-        try { $path = [string]$Task.Path } catch { }
-        try { $state = $Task.State } catch { }
-        try { $enabled = [bool]$Task.Enabled } catch { }
-        try { $lastRun = $Task.LastRunTime } catch { }
-        try { $nextRun = $Task.NextRunTime } catch { }
-        try { $lastResult = $Task.LastTaskResult } catch { }
-        try { $missed = $Task.NumberOfMissedRuns } catch { }
-        try { $xmlText = [string]$Task.Xml } catch { }
-
-        $author = ''
-        $description = ''
-        $registered = $null
-        $runAs = ''
-        $logon = ''
-        $runLevel = ''
-        $actions = ''
-        $triggers = ''
-        $hidden = $null
-        $allowDemand = $null
-        $startWhen = $null
-        $wake = $null
-        $idle = $null
-        $disallowBat = $null
-        $stopBat = $null
-        $multi = ''
-        $limit = ''
-        $compat = ''
-
-        $definition = $null
-        try { $definition = $Task.Definition } catch { }
-        if ($definition) {
-            try {
-                $reg = $null
-                try { $reg = $definition.RegistrationInfo } catch { }
-                if ($reg) {
-                    try { $author = [string]$reg.Author } catch { }
-                    try { $description = [string]$reg.Description } catch { }
-                    try { $registered = $reg.Date } catch { }
-                    Release-ComObject $reg
-                }
-                $prin = $null
-                try { $prin = $definition.Principal } catch { }
-                if ($prin) {
-                    try { $runAs = [string]$prin.UserId } catch { }
-                    if ([string]::IsNullOrWhiteSpace($runAs)) {
-                        try { $runAs = [string]$prin.GroupId } catch { }
-                    }
-                    try { $logon = $prin.LogonType } catch { }
-                    try { $runLevel = $prin.RunLevel } catch { }
-                    Release-ComObject $prin
-                }
-                $settings = $null
-                try { $settings = $definition.Settings } catch { }
-                if ($settings) {
-                    try { $hidden = [bool]$settings.Hidden } catch { }
-                    try { $allowDemand = [bool]$settings.AllowDemandStart } catch { }
-                    try { $startWhen = [bool]$settings.StartWhenAvailable } catch { }
-                    try { $wake = [bool]$settings.WakeToRun } catch { }
-                    try { $idle = [bool]$settings.RunOnlyIfIdle } catch { }
-                    try { $disallowBat = [bool]$settings.DisallowStartIfOnBatteries } catch { }
-                    try { $stopBat = [bool]$settings.StopIfGoingOnBatteries } catch { }
-                    try { $multi = $settings.MultipleInstances } catch { }
-                    try { $limit = [string]$settings.ExecutionTimeLimit } catch { }
-                    try { $compat = $settings.Compatibility } catch { }
-                    if ($null -eq $enabled) {
-                        try { $enabled = [bool]$settings.Enabled } catch { }
-                    }
-                    Release-ComObject $settings
-                }
-                $actions = Get-ComActionSummary $definition
-                $triggers = Get-ComTriggerSummary $definition
-            } finally {
-                Release-ComObject $definition
-            }
-        }
-
-        if ((-not $actions -or -not $author) -and $xmlText) {
-            $x = Convert-TaskXmlDetails $xmlText
-            if (-not $author) { $author = $x.Author }
-            if (-not $description) { $description = $x.Description }
-            if (-not $registered) { $registered = $x.Date }
-            if (-not $runAs) { $runAs = $x.RunAsUser }
-            if (-not $logon) { $logon = $x.LogonType }
-            if (-not $runLevel) { $runLevel = $x.RunLevel }
-            if (-not $actions) { $actions = $x.Actions }
-            if (-not $triggers) { $triggers = $x.Triggers }
-            if ($null -eq $hidden) { $hidden = $x.Hidden }
-            if ($null -eq $allowDemand) { $allowDemand = $x.AllowDemandStart }
-            if ($null -eq $startWhen) { $startWhen = $x.StartWhenAvailable }
-            if ($null -eq $wake) { $wake = $x.WakeToRun }
-            if ($null -eq $idle) { $idle = $x.RunOnlyIfIdle }
-            if ($null -eq $disallowBat) { $disallowBat = $x.DisallowStartOnBatteries }
-            if ($null -eq $stopBat) { $stopBat = $x.StopIfGoingOnBatteries }
-            if (-not $multi) { $multi = $x.MultipleInstances }
-            if (-not $limit) { $limit = $x.ExecutionTimeLimit }
-            if (-not $compat) { $compat = $x.Compatibility }
-        }
-
+    function Convert-ComWalkItemToRecord {
+        param($Item, [string]$Computer)
+        if ($null -eq $Item) { return $null }
+        $xmlText = [string](Get-PropValue $Item 'Xml')
+        $x = Convert-TaskXmlDetails $xmlText
+        $full = [string](Get-PropValue $Item 'FullPath')
         $folder = ''
-        if ($path) {
-            $idx = $path.LastIndexOf('\')
-            if ($idx -le 0) { $folder = '\' } else { $folder = $path.Substring(0, $idx + 1) }
+        if ($full) {
+            $idx = $full.LastIndexOf('\')
+            if ($idx -le 0) { $folder = '\' } else { $folder = $full.Substring(0, $idx + 1) }
         }
-
         New-TaskRecord `
-            -ComputerName $ComputerName `
-            -TaskName $name `
+            -ComputerName $Computer `
+            -TaskName ([string](Get-PropValue $Item 'TaskName')) `
             -TaskPath $folder `
-            -FullPath $path `
-            -State $state `
-            -Enabled $enabled `
-            -Hidden $hidden `
-            -LastRunTime $lastRun `
-            -NextRunTime $nextRun `
-            -LastTaskResult $lastResult `
-            -MissedRuns $missed `
-            -Author $author `
-            -Description $description `
-            -Registered $registered `
-            -RunAsUser $runAs `
-            -LogonType $logon `
-            -RunLevel $runLevel `
-            -Actions $actions `
-            -Triggers $triggers `
-            -AllowDemandStart $allowDemand `
-            -StartWhenAvailable $startWhen `
-            -WakeToRun $wake `
-            -RunOnlyIfIdle $idle `
-            -DisallowStartOnBatteries $disallowBat `
-            -StopIfGoingOnBatteries $stopBat `
-            -MultipleInstances $multi `
-            -ExecutionTimeLimit $limit `
-            -Compatibility $compat `
+            -FullPath $full `
+            -State (Get-PropValue $Item 'State') `
+            -Enabled (Get-PropValue $Item 'Enabled') `
+            -Hidden $x.Hidden `
+            -LastRunTime (Get-PropValue $Item 'LastRunTime') `
+            -NextRunTime (Get-PropValue $Item 'NextRunTime') `
+            -LastTaskResult (Get-PropValue $Item 'LastTaskResult') `
+            -MissedRuns (Get-PropValue $Item 'MissedRuns') `
+            -Author $x.Author `
+            -Description $x.Description `
+            -Registered $x.Date `
+            -RunAsUser $x.UserId `
+            -RunAsGroup $x.GroupId `
+            -LogonType $x.LogonType `
+            -RunLevel $x.RunLevel `
+            -Actions $x.Actions `
+            -Triggers $x.Triggers `
+            -AllowDemandStart $x.AllowDemandStart `
+            -StartWhenAvailable $x.StartWhenAvailable `
+            -WakeToRun $x.WakeToRun `
+            -RunOnlyIfIdle $x.RunOnlyIfIdle `
+            -DisallowStartOnBatteries $x.DisallowStartOnBatteries `
+            -StopIfGoingOnBatteries $x.StopIfGoingOnBatteries `
+            -MultipleInstances $x.MultipleInstances `
+            -ExecutionTimeLimit $x.ExecutionTimeLimit `
+            -Compatibility $x.Compatibility `
             -CollectionMethod 'COM-Schedule.Service'
-    }
-
-    function Add-ComFolderTasks {
-        param($Folder, [string]$ComputerName, $List, [bool]$ExcludeMicrosoft)
-        $folderPath = ''
-        try { $folderPath = [string]$Folder.Path } catch { }
-        if ($ExcludeMicrosoft -and (Test-IsMicrosoftTask -Path $folderPath -FullPath $folderPath)) {
-            return
-        }
-
-        $registered = $null
-        try { $registered = $Folder.GetTasks(1) } catch { $registered = $null }
-        if ($registered) {
-            try {
-                $count = [int]$registered.Count
-                for ($i = 1; $i -le $count; $i++) {
-                    $task = $null
-                    try {
-                        $task = $registered.Item($i)
-                        $rec = Convert-ComRegisteredTask -Task $task -ComputerName $ComputerName
-                        if ($null -ne $rec) { [void]$List.Add($rec) }
-                    } catch { }
-                    finally { Release-ComObject $task }
-                }
-            } finally { Release-ComObject $registered }
-        }
-
-        $subs = $null
-        try { $subs = $Folder.GetFolders(0) } catch { $subs = $null }
-        if ($subs) {
-            try {
-                $fcount = [int]$subs.Count
-                for ($i = 1; $i -le $fcount; $i++) {
-                    $sub = $null
-                    try {
-                        $sub = $subs.Item($i)
-                        Add-ComFolderTasks -Folder $sub -ComputerName $ComputerName -List $List -ExcludeMicrosoft $ExcludeMicrosoft
-                    } catch { }
-                    finally { Release-ComObject $sub }
-                }
-            } finally { Release-ComObject $subs }
-        }
     }
 
     function Get-TasksViaCom {
@@ -1316,24 +1316,19 @@ end {
             [bool]$ExcludeMicrosoft
         )
         $list = New-Object System.Collections.ArrayList
-        $service = $null
-        $root = $null
-        try {
-            $service = New-Object -ComObject 'Schedule.Service'
-            $isLocal = Test-IsLocalComputer $Computer
-            if ($isLocal) {
-                $service.Connect()
-            } elseif ($Credential) {
-                $parts = Get-CredentialParts $Credential
-                $service.Connect($Computer, $parts.User, $parts.Domain, $parts.Password)
-            } else {
-                $service.Connect($Computer)
-            }
-            $root = $service.GetFolder('\')
-            Add-ComFolderTasks -Folder $root -ComputerName $Computer -List $list -ExcludeMicrosoft $ExcludeMicrosoft
-        } finally {
-            Release-ComObject $root
-            Release-ComObject $service
+        $user = $null
+        $domain = $null
+        $pass = $null
+        if ($Credential) {
+            $parts = Get-CredentialParts $Credential
+            $user = $parts.User
+            $domain = $parts.Domain
+            $pass = $parts.Password
+        }
+        $raw = & $script:ComWalkScript $Computer ([bool](Test-IsLocalComputer $Computer)) $user $domain $pass $ExcludeMicrosoft
+        foreach ($item in @($raw)) {
+            $rec = Convert-ComWalkItemToRecord -Item $item -Computer $Computer
+            if ($null -ne $rec) { [void]$list.Add($rec) }
         }
         return ,$list
     }
@@ -1425,6 +1420,7 @@ end {
                     -Description ([string](Get-PropValue $t 'Description')) `
                     -Registered (Get-PropValue $t 'Date') `
                     -RunAsUser ([string](Get-PropValue $principal 'UserId')) `
+                    -RunAsGroup ([string](Get-PropValue $principal 'GroupId')) `
                     -LogonType ([string](Get-PropValue $principal 'LogonType')) `
                     -RunLevel ([string](Get-PropValue $principal 'RunLevel')) `
                     -Actions (Get-CimActionSummary (Get-PropValue $t 'Actions')) `
@@ -1561,6 +1557,7 @@ end {
                 -Description $comment `
                 -Registered $null `
                 -RunAsUser $runAs `
+                -RunAsGroup '' `
                 -LogonType $logon `
                 -RunLevel '' `
                 -Actions $actions `
@@ -1644,7 +1641,8 @@ end {
                     -Author $x.Author `
                     -Description $x.Description `
                     -Registered $x.Date `
-                    -RunAsUser $x.RunAsUser `
+                    -RunAsUser $x.UserId `
+                    -RunAsGroup $x.GroupId `
                     -LogonType $x.LogonType `
                     -RunLevel $x.RunLevel `
                     -Actions $x.Actions `
@@ -1812,6 +1810,7 @@ public class StiTrustAllCerts : ICertificatePolicy {
             'Cim' { $attempts = @('Cim') }
             'SchTasks' { $attempts = @('SchTasks') }
             'Xml' { $attempts = @('Xml') }
+            'PostCom' { $attempts = @('Cim', 'SchTasks', 'Xml') }
             default { $attempts = @('Com', 'Cim', 'SchTasks', 'Xml') }
         }
 
@@ -1845,6 +1844,117 @@ public class StiTrustAllCerts : ICertificatePolicy {
             }
         }
         return @{ Tasks = @(); Method = 'Failed'; Error = ($errors -join ' | ') }
+    }
+
+    function Invoke-ParallelComHosts {
+        param(
+            $HostRecords,
+            $TaskList,
+            [int]$Throttle,
+            [System.Management.Automation.PSCredential]$Credential,
+            [bool]$ExcludeMicrosoft
+        )
+        $pending = New-Object System.Collections.Generic.List[object]
+        foreach ($hr in $HostRecords) {
+            if ($hr.Method -and $hr.Method -ne '' -and $hr.Method -ne 'Failed' -and $hr.Method -ne 'Skipped') { continue }
+            $pending.Add($hr)
+        }
+        if ($pending.Count -eq 0) { return }
+
+        $user = $null
+        $domain = $null
+        $pass = $null
+        if ($Credential) {
+            $parts = Get-CredentialParts $Credential
+            $user = $parts.User
+            $domain = $parts.Domain
+            $pass = $parts.Password
+        }
+
+        Write-Step ("COM Schedule.Service on {0} host(s), throttle {1}" -f $pending.Count, $Throttle)
+
+        if ($pending.Count -eq 1) {
+            $hr = $pending[0]
+            try {
+                $got = Get-TasksViaCom -Computer $hr.Target -Credential $Credential -ExcludeMicrosoft $ExcludeMicrosoft
+                $arr = @($got)
+                foreach ($r in $arr) { [void]$TaskList.Add($r) }
+                $hr.Method = 'COM-Schedule.Service'
+                $hr.TaskCount = $arr.Count
+                $hr.Error = ''
+                Write-Ok "$($hr.ComputerName): COM $($hr.TaskCount) task(s)"
+            } catch {
+                $hr.Error = $_.Exception.Message -replace '\s+', ' '
+            }
+            return
+        }
+
+        $max = [Math]::Max(1, [Math]::Min($Throttle, $pending.Count))
+        $pool = [runspacefactory]::CreateRunspacePool(1, $max)
+        $pool.Open()
+        $work = New-Object System.Collections.ArrayList
+        try {
+            foreach ($hr in $pending) {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $pool
+                [void]$ps.AddScript($script:ComWalkScript.ToString())
+                [void]$ps.AddArgument($hr.Target)
+                [void]$ps.AddArgument([bool]$hr.Local)
+                [void]$ps.AddArgument($user)
+                [void]$ps.AddArgument($domain)
+                [void]$ps.AddArgument($pass)
+                [void]$ps.AddArgument([bool]$ExcludeMicrosoft)
+                [void]$work.Add([PSCustomObject]@{
+                    PS     = $ps
+                    Handle = $ps.BeginInvoke()
+                    Host   = $hr
+                })
+            }
+
+            $done = 0
+            $total = $work.Count
+            foreach ($w in $work) {
+                try {
+                    $out = $w.PS.EndInvoke($w.Handle)
+                    if ($w.PS.HadErrors) {
+                        $err = ''
+                        foreach ($e in @($w.PS.Streams.Error)) {
+                            $err = [string]$e
+                            break
+                        }
+                        if (-not $err) { $err = 'COM collection failed' }
+                        throw $err
+                    }
+                    $items = @($out)
+                    if ($items.Count -eq 1 -and $null -ne $items[0] -and $items[0] -is [System.Collections.IEnumerable] -and -not ($items[0] -is [string]) -and -not ($items[0].PSObject.Properties['TaskName'])) {
+                        $items = @($items[0])
+                    }
+                    $count = 0
+                    foreach ($item in $items) {
+                        $rec = Convert-ComWalkItemToRecord -Item $item -Computer $w.Host.Target
+                        if ($null -eq $rec) { continue }
+                        [void]$TaskList.Add($rec)
+                        $count++
+                    }
+                    $w.Host.Method = 'COM-Schedule.Service'
+                    $w.Host.TaskCount = $count
+                    $w.Host.Error = ''
+                    Write-Ok "$($w.Host.ComputerName): COM $count task(s)"
+                } catch {
+                    $w.Host.Error = $_.Exception.Message -replace '\s+', ' '
+                    Write-WarnLine "$($w.Host.ComputerName) COM: $($w.Host.Error)"
+                } finally {
+                    $done++
+                    if ($done % 5 -eq 0 -or $done -eq $total) {
+                        Write-InfoLine ("COM progress {0}/{1}" -f $done, $total)
+                    }
+                    try { $w.PS.Dispose() } catch { }
+                }
+            }
+        } finally {
+            try { $pool.Close() } catch { }
+            try { $pool.Dispose() } catch { }
+        }
     }
 
     #endregion Collectors
@@ -1884,6 +1994,8 @@ public class StiTrustAllCerts : ICertificatePolicy {
                 resultHex    = [string]$t.LastTaskResultHex
                 author       = [string]$t.Author
                 runAs        = [string]$t.RunAsUser
+                runAsSid     = [string](Get-PropValue $t 'RunAsSid')
+                runAsKind    = [string](Get-PropValue $t 'RunAsKind')
                 logon        = [string]$t.LogonType
                 runLevel     = [string]$t.RunLevel
                 actions      = [string]$t.Actions
@@ -2023,12 +2135,13 @@ function render(){
     if (en && String(t.enabled).toLowerCase() !== en) return false;
     if (h && t.computer !== h) return false;
     if (!q) return true;
-    return [t.computer,t.name,t.path,t.full,t.runAs,t.actions,t.author,t.triggers,t.description,t.method].join(' ').toLowerCase().indexOf(q) >= 0;
+    return [t.computer,t.name,t.path,t.full,t.runAs,t.runAsSid,t.runAsKind,t.logon,t.actions,t.author,t.triggers,t.description,t.method].join(' ').toLowerCase().indexOf(q) >= 0;
   });
   document.getElementById('count').textContent = rows.length + ' shown / ' + TASKS.length;
   document.getElementById('tb').innerHTML = rows.map(t => {
     const pill = '<span class="pill st-' + esc(t.state) + '">' + esc(t.state||'') + '</span>';
-    return '<tr title="' + esc(t.description) + '"><td>' + esc(t.computer) + '</td><td>' + esc(t.name) + '</td><td class="muted">' + esc(t.path) + '</td><td>' + pill + '</td><td>' + esc(t.lastRun) + '</td><td>' + esc(t.nextRun) + '</td><td>' + esc(t.result) + '</td><td>' + esc(t.runAs) + '</td><td>' + esc(t.actions) + '</td><td class="muted">' + esc(t.method) + '</td></tr>';
+    const runTip = [t.runAsKind, t.runAsSid, t.logon, t.runLevel].filter(Boolean).join(' · ');
+    return '<tr title="' + esc(t.description) + '"><td>' + esc(t.computer) + '</td><td>' + esc(t.name) + '</td><td class="muted">' + esc(t.path) + '</td><td>' + pill + '</td><td>' + esc(t.lastRun) + '</td><td>' + esc(t.nextRun) + '</td><td>' + esc(t.result) + '</td><td title="' + esc(runTip) + '">' + esc(t.runAs) + '</td><td>' + esc(t.actions) + '</td><td class="muted">' + esc(t.method) + '</td></tr>';
   }).join('');
 }
 document.getElementById('hb').innerHTML = STATUS.map(s => {
@@ -2176,19 +2289,53 @@ render();
 
     if (-not $SkipPing) {
         Write-Step "Pinging $($hostRecords.Count) host(s) (timeout ${PingTimeoutMs}ms)"
+        $pingJobs = New-Object System.Collections.ArrayList
         foreach ($hr in $hostRecords) {
             if ($hr.Local) {
                 $hr.Ping = 'Local'
                 continue
             }
-            $ok = $false
+            $p = New-Object System.Net.NetworkInformation.Ping
             try {
-                $ping = New-Object System.Net.NetworkInformation.Ping
-                $reply = $ping.Send($hr.Target, $PingTimeoutMs)
-                $ok = ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success)
-                $ping.Dispose()
-            } catch { $ok = $false }
-            $hr.Ping = $(if ($ok) { 'Success' } else { 'Failed' })
+                $task = $p.SendPingAsync($hr.Target, $PingTimeoutMs)
+                [void]$pingJobs.Add([PSCustomObject]@{ Record = $hr; Task = $task; Ping = $p })
+            } catch {
+                $hr.Ping = 'Failed'
+                try { $p.Dispose() } catch { }
+            }
+        }
+        $deadline = (Get-Date).AddMilliseconds($PingTimeoutMs + 8000)
+        $pendingPing = New-Object System.Collections.ArrayList
+        foreach ($j in $pingJobs) { [void]$pendingPing.Add($j) }
+        while ($pendingPing.Count -gt 0) {
+            $still = New-Object System.Collections.ArrayList
+            foreach ($j in @($pendingPing)) {
+                $finished = $false
+                try { $finished = [bool]$j.Task.IsCompleted } catch { $finished = $true }
+                if (-not $finished) {
+                    if ((Get-Date) -gt $deadline) {
+                        $j.Record.Ping = 'Failed'
+                        try { $j.Ping.Dispose() } catch { }
+                        continue
+                    }
+                    [void]$still.Add($j)
+                    continue
+                }
+                try {
+                    $r = $j.Task.Result
+                    if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                        $j.Record.Ping = 'Success'
+                    } else {
+                        $j.Record.Ping = 'Failed'
+                    }
+                } catch {
+                    $j.Record.Ping = 'Failed'
+                } finally {
+                    try { $j.Ping.Dispose() } catch { }
+                }
+            }
+            $pendingPing = $still
+            if ($pendingPing.Count -gt 0) { Start-Sleep -Milliseconds 25 }
         }
         $up = @($hostRecords | Where-Object { $_.Ping -eq 'Success' -or $_.Ping -eq 'Local' }).Count
         Write-Ok "$up / $($hostRecords.Count) reachable (or local)"
@@ -2286,6 +2433,8 @@ render();
                 $okSsl = $false
                 if ($entry -and $entry.Method) { $okSsl = $true }
                 if ($entry -and @($entry.Tasks).Count -gt 0) { $okSsl = $true }
+                # WinRM already reached the host (cmdlet missing, access denied, etc.) — HTTPS will not help.
+                if ($entry -and $entry.Error) { $okSsl = $true }
                 if (-not $okSsl) { $sslRetry.Add($hr.Target) }
             }
             if ($sslRetry.Count -gt 0) {
@@ -2320,7 +2469,7 @@ render();
         }
     }
 
-    $fbIndex = 0
+    $fbWork = New-Object System.Collections.Generic.List[object]
     foreach ($hr in $needFallback) {
         if ($hr.Method -and $hr.Method -ne '' -and $hr.Method -ne 'Failed' -and $hr.Method -ne 'Skipped') { continue }
         if ($Method -eq 'WinRM') {
@@ -2329,19 +2478,34 @@ render();
             Write-WarnLine "$($hr.ComputerName) WinRM failed: $($hr.Error)"
             continue
         }
-        $fbIndex++
-        Write-Step ("Fallback {0}/{1}: {2}" -f $fbIndex, $needFallback.Count, $hr.ComputerName)
+        $fbWork.Add($hr)
+    }
+    if ($fbWork.Count -gt 0) {
         $force = $Method
-        if ($force -eq 'Auto') { $force = 'Auto' }
-        $fb = Invoke-FallbackCollector -Computer $hr.Target -ForcedMethod $force -Credential $Credential -ExcludeMicrosoft ([bool]$ExcludeMicrosoftTasks)
-        foreach ($r in @($fb.Tasks)) { [void]$allTasks.Add($r) }
-        $hr.Method = $fb.Method
-        $hr.TaskCount = @($fb.Tasks).Count
-        $hr.Error = $fb.Error
-        if ($fb.Method -eq 'Failed') {
-            Write-WarnLine "$($hr.ComputerName) failed: $($fb.Error)"
-        } else {
-            Write-Ok "$($hr.ComputerName): $($fb.Method) $($hr.TaskCount) task(s)"
+        if ($force -eq 'Auto' -or $force -eq 'Com') {
+            Invoke-ParallelComHosts -HostRecords $fbWork -TaskList $allTasks -Throttle $ThrottleLimit -Credential $Credential -ExcludeMicrosoft ([bool]$ExcludeMicrosoftTasks)
+        }
+        foreach ($hr in $fbWork) {
+            if ($hr.Method -eq 'COM-Schedule.Service') { continue }
+            if ($force -eq 'Com') {
+                if (-not $hr.Method -or $hr.Method -eq '') { $hr.Method = 'Failed' }
+                if (-not $hr.Error) { $hr.Error = 'COM Schedule.Service failed' }
+                Write-WarnLine "$($hr.ComputerName) failed: $($hr.Error)"
+                continue
+            }
+            $post = $force
+            if ($post -eq 'Auto') { $post = 'PostCom' }
+            Write-Step ("Fallback {0}: {1}" -f $post, $hr.ComputerName)
+            $fb = Invoke-FallbackCollector -Computer $hr.Target -ForcedMethod $post -Credential $Credential -ExcludeMicrosoft ([bool]$ExcludeMicrosoftTasks)
+            foreach ($r in @($fb.Tasks)) { [void]$allTasks.Add($r) }
+            $hr.Method = $fb.Method
+            $hr.TaskCount = @($fb.Tasks).Count
+            $hr.Error = $fb.Error
+            if ($fb.Method -eq 'Failed') {
+                Write-WarnLine "$($hr.ComputerName) failed: $($fb.Error)"
+            } else {
+                Write-Ok "$($hr.ComputerName): $($fb.Method) $($hr.TaskCount) task(s)"
+            }
         }
     }
 

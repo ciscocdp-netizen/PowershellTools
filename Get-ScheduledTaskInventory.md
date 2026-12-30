@@ -18,6 +18,8 @@ Each task row includes `CollectionMethod` so you can see which path succeeded. P
 
 Local hosts skip the WinRM hop and try `Get-ScheduledTask` in-process, then COM → CIM → schtasks → XML.
 
+Hosts are pinged in parallel. WinRM fans out (`-ThrottleLimit`, default 32). If WinRM is missing the cmdlet (typical on 2008), the script skips a useless HTTPS retry and runs **COM in parallel** across servers. COM reads each task’s XML in one call instead of walking Definition/Actions/Triggers over DCOM, so last-run and principal data stay accurate without the extra round-trips.
+
 ## What you get
 
 Timestamped files in `-OutputFolder` (defaults to the script directory):
@@ -29,7 +31,9 @@ Timestamped files in `-OutputFolder` (defaults to the script directory):
 | `ScheduledTasks_<stamp>.html` | Filterable dashboard (opened unless `-NoLaunch`) |
 | `ScheduledTasks_<stamp>.xlsx` | Excel workbook if the **ImportExcel** module is installed |
 
-Task columns include name/path, state, enabled, last/next run, last result (HRESULT + friendly name), author, run-as / logon type / run level, actions, triggers, and common settings.
+Task columns include name/path, state, enabled, last/next run, last result (HRESULT + friendly name), author, **run-as** (SID resolved to `NT AUTHORITY\SYSTEM`, `BUILTIN\Users (group)`, `DOMAIN\user`, … plus `RunAsSid` / `RunAsKind`), logon type / run level, actions, triggers, and common settings.
+
+Many Microsoft tasks do not run as a named user. They use a **group principal** (often `S-1-5-32-545` / `BUILTIN\Users`). The report shows that group in full rather than the bare word `Users`. Hover the Run as cell for SID and logon type.
 
 ## Requirements
 
@@ -82,6 +86,7 @@ Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -Sk
 | `-ComputerCsv` | Path to a computer CSV (skips the picker) |
 | `-CsvKeyField` | CSV column to use as the host name (prompted if omitted) |
 | `-Method` | `Auto`, `WinRM`, `Com`, `Cim`, `SchTasks`, `Xml` |
+| `-ThrottleLimit` | Parallel WinRM / COM fan-out (default 32) |
 | `-ExcludeMicrosoftTasks` | Drop `\Microsoft\...` OS maintenance tasks |
 | `-TaskName` / `-TaskPath` | Wildcard filters after collection |
 | `-Credential` | Used for WinRM, COM `Connect()`, CIM, schtasks, and the admin share |
