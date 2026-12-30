@@ -2,6 +2,19 @@
 
 Collection of Windows administration scripts.
 
+## LAPS password rotation
+
+**[Invoke-LapsPasswordRotation.ps1](Invoke-LapsPasswordRotation.ps1)** expires the LAPS-managed local administrator password in Active Directory (Windows LAPS or legacy Microsoft LAPS) and can optionally trigger an immediate rotation over WinRM.
+
+- Run with no parameters for a full interactive wizard (computers, LAPS type, immediate vs scheduled, credentials, DC, verify timeout, CSV report)
+- Or pass `-ComputerName` / pipeline input for non-interactive use
+- The password itself is never read or displayed
+
+```powershell
+.\Invoke-LapsPasswordRotation.ps1
+.\Invoke-LapsPasswordRotation.ps1 -ComputerName SRV-APP01 -Immediate
+```
+
 ## Server inventory report
 
 **[Get-ServerInventoryReport.ps1](Get-ServerInventoryReport.ps1)** combines AD computer reporting (UAC / last logon / password metadata, formatted Excel) with live ping, hardware, installed-software, and Windows-role inventory.
