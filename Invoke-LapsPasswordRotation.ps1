@@ -24,8 +24,9 @@
              Remote commands:
                * Windows LAPS : Reset-LapsPassword, then Invoke-LapsPolicyProcessing
                * Legacy LAPS  : gpupdate /target:computer /force (runs the AdmPwd CSE)
-             If every remote path fails, the AD expiration from Step 1 still stands
-             and the client rotates at its next processing cycle.
+             Immediate first probes TCP 5985/5986/135 (~2.5s) and skips remoting when
+             those ports are closed. If every remote path fails, the AD expiration
+             from Step 1 still stands and the client rotates at its next cycle.
     Step 3 - Verify (with -Immediate): polls AD until a new, future expiration time
              is written by the client.
 
@@ -59,7 +60,7 @@
 
 .PARAMETER VerifyTimeoutSeconds
     How long to poll AD for the new expiration time after -Immediate. 0 disables
-    verification. Default: 60.
+    verification. Default: 30.
 
 .PARAMETER ReportPath
     Optional path to a CSV file for the results.
@@ -102,7 +103,7 @@ param(
     [string]$DomainController,
 
     [ValidateRange(0, 900)]
-    [int]$VerifyTimeoutSeconds = 60,
+    [int]$VerifyTimeoutSeconds = 30,
 
     [string]$ReportPath,
 
@@ -667,21 +668,6 @@ begin {
         }
         Add-UniqueTargetName $targets $seen $name
         Add-UniqueTargetName $targets $seen $ip
-
-        foreach ($hint in @($targets.ToArray())) {
-            try {
-                $entry = [System.Net.Dns]::GetHostEntry($hint)
-                Add-UniqueTargetName $targets $seen $entry.HostName
-                foreach ($alias in @($entry.Aliases)) { Add-UniqueTargetName $targets $seen $alias }
-                foreach ($addr in @($entry.AddressList)) {
-                    if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                        Add-UniqueTargetName $targets $seen $addr.ToString()
-                    }
-                }
-            }
-            catch { }
-        }
-
         return $targets
     }
 
@@ -734,6 +720,56 @@ begin {
         return [bool]($Value -match '^\d{1,3}(\.\d{1,3}){3}$')
     }
 
+    function Test-TcpPorts {
+        param(
+            [string]$HostName,
+            [int[]]$Ports,
+            [int]$TimeoutMs = 2500
+        )
+        $open = @{}
+        foreach ($port in $Ports) { $open[$port] = $false }
+        if ([string]::IsNullOrWhiteSpace($HostName) -or $null -eq $Ports -or $Ports.Count -eq 0) {
+            return $open
+        }
+
+        $clients = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpClient]
+        $asyncs  = New-Object System.Collections.Generic.List[object]
+        foreach ($port in $Ports) {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $clients.Add($client)
+            try {
+                $asyncs.Add([object]$client.BeginConnect($HostName, $port, $null, $null))
+            }
+            catch {
+                $asyncs.Add($null)
+            }
+        }
+
+        $deadline = [datetime]::UtcNow.AddMilliseconds($TimeoutMs)
+        foreach ($ar in $asyncs) {
+            if ($null -eq $ar) { continue }
+            $remain = [int]($deadline - [datetime]::UtcNow).TotalMilliseconds
+            if ($remain -lt 0) { $remain = 0 }
+            try { [void]$ar.AsyncWaitHandle.WaitOne($remain, $false) } catch { }
+        }
+
+        for ($i = 0; $i -lt $Ports.Count; $i++) {
+            $client = $clients[$i]
+            $ar = $asyncs[$i]
+            try {
+                if ($null -ne $ar -and $ar.IsCompleted) {
+                    $client.EndConnect($ar)
+                    $open[$Ports[$i]] = [bool]$client.Connected
+                }
+            }
+            catch { }
+            finally {
+                try { $client.Close() } catch { }
+            }
+        }
+        return $open
+    }
+
     function Invoke-WmiDcomLapsTrigger {
         param(
             [string]$Target,
@@ -744,7 +780,7 @@ begin {
         $sessionParams = @{
             ComputerName          = $Target
             SessionOption         = $sessionOption
-            OperationTimeoutSec   = 20
+            OperationTimeoutSec   = 8
             ErrorAction           = 'Stop'
         }
         if (Test-HasUsableCredential $CredentialObject) {
@@ -774,52 +810,102 @@ begin {
         $targets = @(Get-RemoteTriggerTargets -Computer $Computer)
         if ($targets.Count -eq 0) { throw 'Computer object has no DNSHostName, Name, or IPv4Address for a remote trigger.' }
 
-        Write-Info ("Remote trigger targets: {0}" -f ($targets -join ', '))
+        $probeHosts = New-Object System.Collections.Generic.List[string]
+        $probeSeen  = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($t in $targets) {
+            if (Test-IsIpv4Address $t) { Add-UniqueTargetName $probeHosts $probeSeen $t }
+        }
+        if ($probeHosts.Count -eq 0) { Add-UniqueTargetName $probeHosts $probeSeen $targets[0] }
 
-        $httpOption = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000 -CancelTimeout 15000
-        $httpsOption = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 180000 -CancelTimeout 15000 -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+        $kerberosName = $null
+        foreach ($t in $targets) {
+            if (-not (Test-IsIpv4Address $t)) { $kerberosName = $t; break }
+        }
+        if (-not $kerberosName) { $kerberosName = $targets[0] }
+
+        Write-Info ("Remote names: {0}" -f ($targets -join ', '))
+        Write-Host ("  [>] Probing TCP 5985/5986/135 on {0} (2.5s) ..." -f ($probeHosts -join ', ')) -ForegroundColor DarkGray
+
+        $httpOpen = $false
+        $httpsOpen = $false
+        $rpcOpen = $false
+        $portSummary = New-Object System.Collections.Generic.List[string]
+        foreach ($hostName in $probeHosts) {
+            $ports = Test-TcpPorts -HostName $hostName -Ports @(5985, 5986, 135) -TimeoutMs 2500
+            $httpOpen  = $httpOpen  -or [bool]($ports[5985])
+            $httpsOpen = $httpsOpen -or [bool]($ports[5986])
+            $rpcOpen   = $rpcOpen   -or [bool]($ports[135])
+            $portSummary.Add(('{0}:5985={1} 5986={2} 135={3}' -f $hostName, $ports[5985], $ports[5986], $ports[135]))
+            if ($httpOpen -or $httpsOpen -or $rpcOpen) { break }
+        }
+        Write-Host ('        ' + ($portSummary -join ' | ')) -ForegroundColor DarkGray
+
+        if (-not $httpOpen -and -not $httpsOpen -and -not $rpcOpen) {
+            throw ("Host not reachable for remoting. TCP 5985 (WinRM), 5986 (WinRM HTTPS), and 135 (WMI/RPC) closed or filtered on {0} (2.5s probe). AD expiration is already set; LAPS will rotate on the computer itself. Enable WinRM or run Reset-LapsPassword locally." -f ($probeHosts -join ', '))
+        }
+
+        $httpOption = New-PSSessionOption -OpenTimeout 8000 -OperationTimeout 120000 -CancelTimeout 8000
+        $httpsOption = New-PSSessionOption -OpenTimeout 8000 -OperationTimeout 120000 -CancelTimeout 8000 -SkipCACheck -SkipCNCheck -SkipRevocationCheck
         $tried = New-Object System.Collections.Generic.List[string]
         $lastError = $null
         $hasCred = Test-HasUsableCredential $CredentialObject
+        $winrmTargets = @($kerberosName)
 
-        foreach ($target in $targets) {
-            $modes = @(
-                @{ Label = "WinRM HTTP $target"; UseSSL = $false; Option = $httpOption },
-                @{ Label = "WinRM HTTPS $target"; UseSSL = $true; Option = $httpsOption }
-            )
-            foreach ($mode in $modes) {
-                $tried.Add($mode.Label)
-                Write-Host "  [>] $($mode.Label) ..." -ForegroundColor DarkGray
+        if ($httpOpen) {
+            foreach ($target in $winrmTargets) {
+                $label = "WinRM HTTP $target"
+                $tried.Add($label)
+                Write-Host "  [>] $label ..." -ForegroundColor DarkGray
                 $invokeParams = @{
                     ComputerName  = $target
                     ScriptBlock   = $script:RemoteTrigger
                     ErrorAction   = 'Stop'
-                    SessionOption = $mode.Option
+                    SessionOption = $httpOption
                 }
-                if ($mode.UseSSL) { $invokeParams.UseSSL = $true }
                 if ($hasCred) { $invokeParams.Credential = $CredentialObject }
                 if (Test-IsIpv4Address $target) { $invokeParams.Authentication = 'Negotiate' }
                 try {
                     $result = Invoke-Command @invokeParams
-                    $method = [string]$result.Method
-                    if ($mode.UseSSL) { $method = "$method/HTTPS" }
-                    return [pscustomobject]@{ Method = $method; Detail = $result.Detail }
+                    return [pscustomobject]@{ Method = [string]$result.Method; Detail = $result.Detail }
                 }
                 catch {
                     $lastError = $_
-                    $short = ($_.Exception.Message -replace '\s+', ' ').Trim()
-                    Write-Verbose "$($mode.Label) failed: $short"
+                    Write-Verbose "$label failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())"
                 }
             }
         }
 
-        foreach ($target in $targets) {
-            if (Test-IsIpv4Address $target) { continue }
-            $label = "WMI/DCOM $target"
+        if ($httpsOpen) {
+            foreach ($target in $winrmTargets) {
+                $label = "WinRM HTTPS $target"
+                $tried.Add($label)
+                Write-Host "  [>] $label ..." -ForegroundColor DarkGray
+                $invokeParams = @{
+                    ComputerName  = $target
+                    ScriptBlock   = $script:RemoteTrigger
+                    ErrorAction   = 'Stop'
+                    SessionOption = $httpsOption
+                    UseSSL        = $true
+                }
+                if ($hasCred) { $invokeParams.Credential = $CredentialObject }
+                if (Test-IsIpv4Address $target) { $invokeParams.Authentication = 'Negotiate' }
+                try {
+                    $result = Invoke-Command @invokeParams
+                    return [pscustomobject]@{ Method = "$($result.Method)/HTTPS"; Detail = $result.Detail }
+                }
+                catch {
+                    $lastError = $_
+                    Write-Verbose "$label failed: $(($_.Exception.Message -replace '\s+', ' ').Trim())"
+                }
+            }
+        }
+
+        if ($rpcOpen) {
+            $label = "WMI/DCOM $kerberosName"
             $tried.Add($label)
             Write-Host "  [>] $label ..." -ForegroundColor DarkGray
             try {
-                return Invoke-WmiDcomLapsTrigger -Target $target -CredentialObject $CredentialObject
+                return Invoke-WmiDcomLapsTrigger -Target $kerberosName -CredentialObject $CredentialObject
             }
             catch {
                 $lastError = $_
@@ -828,7 +914,7 @@ begin {
         }
 
         $last = if ($lastError) { ($lastError.Exception.Message -replace '\s+', ' ').Trim() } else { 'unknown error' }
-        throw ("No WinRM (5985/5986) or WMI/DCOM path to this computer. Tried: {0}. Last error: {1}" -f ($tried -join '; '), $last)
+        throw ("Remoting ports were open but the trigger failed. Tried: {0}. Last error: {1}" -f ($tried -join '; '), $last)
     }
 
     function Test-ShouldRotateComputer {
@@ -971,9 +1057,9 @@ begin {
 
         if ($script:Immediate -and -not $script:BoundParameters.ContainsKey('VerifyTimeoutSeconds')) {
             Write-Host ''
-            $rawTimeout = Read-Host "Seconds to wait for AD to show the new expiration [60] (0 = skip verify)"
+            $rawTimeout = Read-Host "Seconds to wait for AD to show the new expiration [30] (0 = skip verify)"
             if ([string]::IsNullOrWhiteSpace($rawTimeout)) {
-                $script:VerifyTimeoutSeconds = 60
+                $script:VerifyTimeoutSeconds = 30
             }
             else {
                 $parsed = 0
@@ -1120,7 +1206,7 @@ begin {
             if ($script:VerifyTimeoutSeconds -gt 0) {
                 $deadline = $triggerStart.AddSeconds($script:VerifyTimeoutSeconds)
                 while ((Get-Date) -lt $deadline) {
-                    Start-Sleep -Seconds 5
+                    Start-Sleep -Seconds 3
                     $current = Get-ADComputer @script:AdParams -Identity $computer.DistinguishedName -Properties $attribute
                     $currentExpiration = ConvertFrom-LapsFileTime (Get-AdAttributeValue $current $attribute)
                     if ($currentExpiration -and $currentExpiration -gt $triggerStart) {
