@@ -18,7 +18,7 @@ Each task row includes `CollectionMethod` so you can see which path succeeded. P
 
 Local hosts skip the WinRM hop and try `Get-ScheduledTask` in-process, then COM → CIM → schtasks → XML.
 
-Hosts are pinged in parallel. WinRM fans out (`-ThrottleLimit`, default 32). If WinRM is missing the cmdlet (typical on 2008), the script skips a useless HTTPS retry and runs **COM in parallel** across servers. COM reads each task’s XML in one call instead of walking Definition/Actions/Triggers over DCOM, so last-run and principal data stay accurate without the extra round-trips.
+Hosts are pinged in parallel the same way **Command Prompt** does: IPv4 first, then `ping.exe -4` (DNS suffix, LLMNR, NetBIOS). A ping miss does **not** skip collection — ICMP is optional for WinRM/COM. Use `-SkipUnreachable` if you want the old skip-on-fail behavior. WinRM fans out (`-ThrottleLimit`, default 32). If WinRM is missing the cmdlet (typical on 2008), the script skips a useless HTTPS retry and runs **COM in parallel** across servers. COM reads each task’s XML in one call instead of walking Definition/Actions/Triggers over DCOM, so last-run and principal data stay accurate without the extra round-trips. CSV names like `SERVER$` or `\\SERVER` are normalized before connect.
 
 ## What you get
 
@@ -74,8 +74,11 @@ If the file dialog cannot run (no UI / WinForms missing) or you cancel it, the s
 # Force the 2008-capable COM API
 .\Get-ScheduledTaskInventory.ps1 -ComputerName old08.contoso.com -Method Com
 
-# Names from a file; do not skip hosts that fail ping
-Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -SkipPing
+# Names from a file; skip ICMP and collect over WinRM/COM
+Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -SkipPing
+
+# Optional: skip hosts that do not answer ping
+.\Get-ScheduledTaskInventory.ps1 -PickCsv -SkipUnreachable
 ```
 
 ## Parameters worth knowing
@@ -91,11 +94,14 @@ Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -Sk
 | `-TaskName` / `-TaskPath` | Wildcard filters after collection |
 | `-Credential` | Used for WinRM, COM `Connect()`, CIM, schtasks, and the admin share |
 | `-WinRMUseSSL` | HTTPS first (certificate errors are ignored either way) |
-| `-TryUnreachable` | Collect even when ping fails |
+| `-SkipUnreachable` | Skip hosts that do not answer ping (default is still collect) |
+| `-TryUnreachable` | Kept for compatibility; collection already continues after a ping miss |
+| `-PingTimeoutMs` | ICMP timeout (default 4000, same as `ping.exe`) |
 | `-PassThru` | Also emit task objects to the pipeline |
 
 ## Notes
 
+- **Ping vs Command Prompt:** the script pings IPv4 first, then falls back to `ping.exe` (same resolver as `cmd`). A ping miss no longer skips the host; WinRM/COM still run. Pass `-SkipUnreachable` to skip ICMP-down hosts. Host status CSV includes `PingIP`.
 - **schtasks** verbose CSV headers are localized. English Windows is the reliable case for that fallback; COM / WinRM / CIM / XML do not depend on UI language.
 - **schtasks `/U` `/P`** puts the password on the process command line. Prefer COM or WinRM when you pass `-Credential`.
 - Last run / next run are **not** stored in task XML, so the XML fallback has definition data only (actions, triggers, principal), not runtime status.

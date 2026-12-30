@@ -60,11 +60,16 @@
 .PARAMETER SkipPing
     Do not ICMP-ping targets before collecting.
 
+.PARAMETER SkipUnreachable
+    Skip collection for hosts that do not reply to ping. Default is to
+    still attempt WinRM/COM even if ping fails (ICMP is not required).
+
 .PARAMETER TryUnreachable
-    Still collect from hosts that fail ping (or when ping is skipped).
+    Deprecated alias: collection is attempted after a ping miss unless
+    you pass -SkipUnreachable.
 
 .PARAMETER PingTimeoutMs
-    ICMP timeout in milliseconds. Default 1000.
+    ICMP timeout in milliseconds. Default 4000 (same as ping.exe).
 
 .PARAMETER ThrottleLimit
     WinRM and COM fan-out. Default 32.
@@ -105,8 +110,12 @@
     Force the Task Scheduler 2.0 COM API (the method that works on Server 2008).
 
 .EXAMPLE
-    Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -TryUnreachable -SkipPing
-    Names from a text file; skip ping and always attempt collection.
+    Get-Content .\servers.txt | .\Get-ScheduledTaskInventory.ps1 -SkipPing
+    Names from a text file; skip ICMP and collect over WinRM/COM.
+
+.EXAMPLE
+    .\Get-ScheduledTaskInventory.ps1 -PickCsv -SkipUnreachable
+    Skip hosts that do not answer ping (ICMP miss is otherwise not a skip).
 
 .NOTES
     PowerShell  : 5.1 on the caller (WMF 5.1 is supported on Server 2008 R2 SP1+)
@@ -145,9 +154,11 @@ param(
 
     [switch]$SkipPing,
 
+    [switch]$SkipUnreachable,
+
     [switch]$TryUnreachable,
 
-    [int]$PingTimeoutMs = 1000,
+    [int]$PingTimeoutMs = 4000,
 
     [int]$ThrottleLimit = 32,
 
@@ -651,6 +662,110 @@ end {
             Compatibility              = Convert-CompatibilityName $Compatibility
             CollectionMethod           = $CollectionMethod
         }
+    }
+
+    function ConvertTo-InventoryHostName {
+        param([string]$Name)
+        if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+        $n = $Name.Trim()
+        $n = $n.Trim([char]0x00A0)
+        $n = $n.Trim('"').Trim("'")
+        $n = $n.Trim()
+        $n = $n -replace '^\\\\+', ''
+        if ($n.Contains('\')) { $n = ($n -split '\\')[0] }
+        $n = $n.TrimEnd('.')
+        if ($n -match '^[A-Za-z0-9][A-Za-z0-9_-]{0,14}\$$') {
+            $n = $n.Substring(0, $n.Length - 1)
+        }
+        return $n
+    }
+
+    $script:PingHostScript = {
+        param([string]$Name, [int]$TimeoutMs)
+        $ErrorActionPreference = 'Continue'
+        $result = New-Object PSObject
+        $result | Add-Member NoteProperty Ok $false
+        $result | Add-Member NoteProperty IP ''
+        $result | Add-Member NoteProperty Detail ''
+
+        function Invoke-DotNetPing {
+            param([string]$Dest, [int]$Wait)
+            $ping = New-Object System.Net.NetworkInformation.Ping
+            try {
+                $r = $ping.Send($Dest, $Wait)
+                if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    $ip = $Dest
+                    try { $ip = $r.Address.ToString() } catch { }
+                    return @{ Ok = $true; IP = $ip }
+                }
+                return @{ Ok = $false; Detail = [string]$r.Status }
+            } catch {
+                return @{ Ok = $false; Detail = $_.Exception.Message }
+            } finally {
+                try { $ping.Dispose() } catch { }
+            }
+        }
+
+        $v4 = New-Object System.Collections.ArrayList
+        $parsed = [System.Net.IPAddress]::Loopback
+        if ([System.Net.IPAddress]::TryParse($Name, [ref]$parsed)) {
+            if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                [void]$v4.Add($parsed.ToString())
+            }
+        } else {
+            try {
+                $entry = [System.Net.Dns]::GetHostEntry($Name)
+                foreach ($a in @($entry.AddressList)) {
+                    if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        [void]$v4.Add($a.ToString())
+                    }
+                }
+            } catch { }
+            if ($v4.Count -eq 0) {
+                try {
+                    foreach ($a in @([System.Net.Dns]::GetHostAddresses($Name))) {
+                        if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                            [void]$v4.Add($a.ToString())
+                        }
+                    }
+                } catch { }
+            }
+        }
+
+        foreach ($ip in $v4) {
+            $r = Invoke-DotNetPing -Dest $ip -Wait $TimeoutMs
+            if ($r.Ok) {
+                $result.Ok = $true
+                $result.IP = $r.IP
+                $result.Detail = 'ICMP IPv4'
+                return $result
+            }
+        }
+
+        # Same path as Command Prompt: ping.exe uses DNS suffix, LLMNR, NetBIOS.
+        $w = [Math]::Max(1000, [int]$TimeoutMs)
+        $argSets = New-Object System.Collections.ArrayList
+        [void]$argSets.Add(@('-n', '1', '-w', [string]$w, '-4', $Name))
+        [void]$argSets.Add(@('-n', '1', '-w', [string]$w, $Name))
+        foreach ($pingArgs in $argSets) {
+            try {
+                $pout = & ping.exe @pingArgs 2>&1 | Out-String
+                if ($LASTEXITCODE -eq 0 -and $pout -match 'TTL=') {
+                    $result.Ok = $true
+                    $m = [regex]::Match($pout, 'Reply from ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
+                    if (-not $m.Success) {
+                        $m = [regex]::Match($pout, 'from ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
+                    }
+                    if ($m.Success) { $result.IP = $m.Groups[1].Value }
+                    elseif ($v4.Count -gt 0) { $result.IP = [string]$v4[0] }
+                    $result.Detail = 'ping.exe'
+                    return $result
+                }
+            } catch { }
+        }
+
+        $result.Detail = 'No ICMP reply (IPv4 .NET ping, then ping.exe)'
+        return $result
     }
 
     function Test-IsLocalComputer {
@@ -1312,9 +1427,11 @@ end {
     function Get-TasksViaCom {
         param(
             [string]$Computer,
+            [string]$DisplayName,
             [System.Management.Automation.PSCredential]$Credential,
             [bool]$ExcludeMicrosoft
         )
+        if ([string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName = $Computer }
         $list = New-Object System.Collections.ArrayList
         $user = $null
         $domain = $null
@@ -1327,7 +1444,7 @@ end {
         }
         $raw = & $script:ComWalkScript $Computer ([bool](Test-IsLocalComputer $Computer)) $user $domain $pass $ExcludeMicrosoft
         foreach ($item in @($raw)) {
-            $rec = Convert-ComWalkItemToRecord -Item $item -Computer $Computer
+            $rec = Convert-ComWalkItemToRecord -Item $item -Computer $DisplayName
             if ($null -ne $rec) { [void]$list.Add($rec) }
         }
         return ,$list
@@ -1876,7 +1993,7 @@ public class StiTrustAllCerts : ICertificatePolicy {
         if ($pending.Count -eq 1) {
             $hr = $pending[0]
             try {
-                $got = Get-TasksViaCom -Computer $hr.Target -Credential $Credential -ExcludeMicrosoft $ExcludeMicrosoft
+                $got = Get-TasksViaCom -Computer $hr.Target -DisplayName $hr.ComputerName -Credential $Credential -ExcludeMicrosoft $ExcludeMicrosoft
                 $arr = @($got)
                 foreach ($r in $arr) { [void]$TaskList.Add($r) }
                 $hr.Method = 'COM-Schedule.Service'
@@ -1885,6 +2002,21 @@ public class StiTrustAllCerts : ICertificatePolicy {
                 Write-Ok "$($hr.ComputerName): COM $($hr.TaskCount) task(s)"
             } catch {
                 $hr.Error = $_.Exception.Message -replace '\s+', ' '
+                if ($hr.PingIP -and -not [string]::Equals($hr.PingIP, $hr.Target, [StringComparison]::OrdinalIgnoreCase)) {
+                    try {
+                        Write-Step ("Retry COM via ping IP {0}: {1}" -f $hr.PingIP, $hr.ComputerName)
+                        $got = Get-TasksViaCom -Computer $hr.PingIP -DisplayName $hr.ComputerName -Credential $Credential -ExcludeMicrosoft $ExcludeMicrosoft
+                        $arr = @($got)
+                        foreach ($r in $arr) { [void]$TaskList.Add($r) }
+                        $hr.Method = 'COM-Schedule.Service'
+                        $hr.TaskCount = $arr.Count
+                        $hr.Error = ''
+                        $hr.Target = $hr.PingIP
+                        Write-Ok "$($hr.ComputerName): COM $($hr.TaskCount) task(s) via $($hr.PingIP)"
+                    } catch {
+                        $hr.Error = $_.Exception.Message -replace '\s+', ' '
+                    }
+                }
             }
             return
         }
@@ -1931,7 +2063,7 @@ public class StiTrustAllCerts : ICertificatePolicy {
                     }
                     $count = 0
                     foreach ($item in $items) {
-                        $rec = Convert-ComWalkItemToRecord -Item $item -Computer $w.Host.Target
+                        $rec = Convert-ComWalkItemToRecord -Item $item -Computer $w.Host.ComputerName
                         if ($null -eq $rec) { continue }
                         [void]$TaskList.Add($rec)
                         $count++
@@ -1954,6 +2086,25 @@ public class StiTrustAllCerts : ICertificatePolicy {
         } finally {
             try { $pool.Close() } catch { }
             try { $pool.Dispose() } catch { }
+        }
+
+        foreach ($hr in $pending) {
+            if ($hr.Method -eq 'COM-Schedule.Service') { continue }
+            if (-not $hr.PingIP) { continue }
+            if ([string]::Equals($hr.PingIP, $hr.Target, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            try {
+                Write-Step ("Retry COM via ping IP {0}: {1}" -f $hr.PingIP, $hr.ComputerName)
+                $got = Get-TasksViaCom -Computer $hr.PingIP -DisplayName $hr.ComputerName -Credential $Credential -ExcludeMicrosoft $ExcludeMicrosoft
+                $arr = @($got)
+                foreach ($r in $arr) { [void]$TaskList.Add($r) }
+                $hr.Method = 'COM-Schedule.Service'
+                $hr.TaskCount = $arr.Count
+                $hr.Error = ''
+                $hr.Target = $hr.PingIP
+                Write-Ok "$($hr.ComputerName): COM $($hr.TaskCount) task(s) via $($hr.PingIP)"
+            } catch {
+                $hr.Error = $_.Exception.Message -replace '\s+', ' '
+            }
         }
     }
 
@@ -2009,6 +2160,7 @@ public class StiTrustAllCerts : ICertificatePolicy {
             [void]$statusDto.Add([ordered]@{
                 computer = [string]$s.ComputerName
                 ping     = [string]$s.Ping
+                pingIp   = [string](Get-PropValue $s 'PingIP')
                 method   = [string]$s.Method
                 tasks    = $s.TaskCount
                 error    = [string]$s.Error
@@ -2114,7 +2266,7 @@ public class StiTrustAllCerts : ICertificatePolicy {
 </table>
 <h2>Host status</h2>
 <table>
-  <thead><tr><th>Computer</th><th>Ping</th><th>Method</th><th>Tasks</th><th>Error</th></tr></thead>
+  <thead><tr><th>Computer</th><th>Ping</th><th>IP</th><th>Method</th><th>Tasks</th><th>Error</th></tr></thead>
   <tbody id="hb"></tbody>
 </table>
 <script>
@@ -2146,7 +2298,7 @@ function render(){
 }
 document.getElementById('hb').innerHTML = STATUS.map(s => {
   const cls = s.method === 'Failed' ? 'err' : '';
-  return '<tr><td>' + esc(s.computer) + '</td><td>' + esc(s.ping) + '</td><td>' + esc(s.method) + '</td><td>' + esc(s.tasks) + '</td><td class="' + cls + '">' + esc(s.error) + '</td></tr>';
+  return '<tr><td>' + esc(s.computer) + '</td><td>' + esc(s.ping) + '</td><td>' + esc(s.pingIp) + '</td><td>' + esc(s.method) + '</td><td>' + esc(s.tasks) + '</td><td class="' + cls + '">' + esc(s.error) + '</td></tr>';
 }).join('');
 render();
 </script>
@@ -2171,10 +2323,69 @@ render();
     function Add-TargetName {
         param([string]$Value)
         if ([string]::IsNullOrWhiteSpace($Value)) { return }
-        $v = $Value.Trim()
+        $v = ConvertTo-InventoryHostName $Value
+        if ([string]::IsNullOrWhiteSpace($v)) { return }
         if ($seen.ContainsKey($v)) { return }
         $seen[$v] = $true
         [void]$targets.Add($v)
+    }
+
+    function Invoke-InventoryPing {
+        param($HostRecords, [int]$TimeoutMs, [int]$Throttle)
+        $pending = New-Object System.Collections.Generic.List[object]
+        foreach ($hr in $HostRecords) {
+            if ($hr.Local) {
+                $hr.Ping = 'Local'
+                continue
+            }
+            $pending.Add($hr)
+        }
+        if ($pending.Count -eq 0) { return }
+
+        $max = [Math]::Max(1, [Math]::Min($Throttle, $pending.Count))
+        $pool = [runspacefactory]::CreateRunspacePool(1, $max)
+        $pool.Open()
+        $work = New-Object System.Collections.ArrayList
+        try {
+            foreach ($hr in $pending) {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $pool
+                [void]$ps.AddScript($script:PingHostScript.ToString())
+                [void]$ps.AddArgument($hr.Target)
+                [void]$ps.AddArgument($TimeoutMs)
+                [void]$work.Add([PSCustomObject]@{
+                    PS     = $ps
+                    Handle = $ps.BeginInvoke()
+                    Host   = $hr
+                })
+            }
+            foreach ($w in $work) {
+                try {
+                    $out = $w.PS.EndInvoke($w.Handle)
+                    $r = $null
+                    foreach ($o in @($out)) { $r = $o }
+                    $ok = $false
+                    $ip = ''
+                    if ($null -ne $r) {
+                        try { $ok = [bool]$r.Ok } catch { }
+                        try { $ip = [string]$r.IP } catch { }
+                    }
+                    if ($ok) {
+                        $w.Host.Ping = 'Success'
+                        if ($ip) { $w.Host.PingIP = $ip }
+                    } else {
+                        $w.Host.Ping = 'Failed'
+                    }
+                } catch {
+                    $w.Host.Ping = 'Failed'
+                } finally {
+                    try { $w.PS.Dispose() } catch { }
+                }
+            }
+        } finally {
+            try { $pool.Close() } catch { }
+            try { $pool.Dispose() } catch { }
+        }
     }
 
     $interactive = Test-IsInteractiveHost
@@ -2280,6 +2491,7 @@ render();
             ComputerName = $t
             Target       = $t
             Ping         = $(if ($SkipPing) { 'Skipped' } else { '' })
+            PingIP       = ''
             Method       = ''
             TaskCount    = 0
             Error        = ''
@@ -2288,57 +2500,10 @@ render();
     }
 
     if (-not $SkipPing) {
-        Write-Step "Pinging $($hostRecords.Count) host(s) (timeout ${PingTimeoutMs}ms)"
-        $pingJobs = New-Object System.Collections.ArrayList
-        foreach ($hr in $hostRecords) {
-            if ($hr.Local) {
-                $hr.Ping = 'Local'
-                continue
-            }
-            $p = New-Object System.Net.NetworkInformation.Ping
-            try {
-                $task = $p.SendPingAsync($hr.Target, $PingTimeoutMs)
-                [void]$pingJobs.Add([PSCustomObject]@{ Record = $hr; Task = $task; Ping = $p })
-            } catch {
-                $hr.Ping = 'Failed'
-                try { $p.Dispose() } catch { }
-            }
-        }
-        $deadline = (Get-Date).AddMilliseconds($PingTimeoutMs + 8000)
-        $pendingPing = New-Object System.Collections.ArrayList
-        foreach ($j in $pingJobs) { [void]$pendingPing.Add($j) }
-        while ($pendingPing.Count -gt 0) {
-            $still = New-Object System.Collections.ArrayList
-            foreach ($j in @($pendingPing)) {
-                $finished = $false
-                try { $finished = [bool]$j.Task.IsCompleted } catch { $finished = $true }
-                if (-not $finished) {
-                    if ((Get-Date) -gt $deadline) {
-                        $j.Record.Ping = 'Failed'
-                        try { $j.Ping.Dispose() } catch { }
-                        continue
-                    }
-                    [void]$still.Add($j)
-                    continue
-                }
-                try {
-                    $r = $j.Task.Result
-                    if ($r.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
-                        $j.Record.Ping = 'Success'
-                    } else {
-                        $j.Record.Ping = 'Failed'
-                    }
-                } catch {
-                    $j.Record.Ping = 'Failed'
-                } finally {
-                    try { $j.Ping.Dispose() } catch { }
-                }
-            }
-            $pendingPing = $still
-            if ($pendingPing.Count -gt 0) { Start-Sleep -Milliseconds 25 }
-        }
+        Write-Step "Pinging $($hostRecords.Count) host(s) (IPv4 then ping.exe, timeout ${PingTimeoutMs}ms)"
+        Invoke-InventoryPing -HostRecords $hostRecords -TimeoutMs $PingTimeoutMs -Throttle $ThrottleLimit
         $up = @($hostRecords | Where-Object { $_.Ping -eq 'Success' -or $_.Ping -eq 'Local' }).Count
-        Write-Ok "$up / $($hostRecords.Count) reachable (or local)"
+        Write-Ok "$up / $($hostRecords.Count) answered ICMP (or local)"
     }
 
     $allTasks = New-Object System.Collections.ArrayList
@@ -2347,10 +2512,13 @@ render();
 
     foreach ($hr in $hostRecords) {
         $reachable = ($hr.Ping -eq 'Success' -or $hr.Ping -eq 'Local' -or $hr.Ping -eq 'Skipped')
-        if (-not $reachable -and -not $TryUnreachable) {
-            $hr.Method = 'Skipped'
-            $hr.Error = 'Ping failed; pass -TryUnreachable to attempt collection anyway'
-            continue
+        if (-not $reachable) {
+            if ($SkipUnreachable -and -not $TryUnreachable) {
+                $hr.Method = 'Skipped'
+                $hr.Error = 'Ping failed; omit -SkipUnreachable to attempt collection anyway'
+                continue
+            }
+            Write-WarnLine "$($hr.ComputerName): ping failed; still attempting collection (ICMP is not required)"
         }
         if ($Method -eq 'WinRM' -or ($Method -eq 'Auto' -and -not $hr.Local)) {
             $needWinRM.Add($hr)
@@ -2490,7 +2658,9 @@ render();
             if ($force -eq 'Com') {
                 if (-not $hr.Method -or $hr.Method -eq '') { $hr.Method = 'Failed' }
                 if (-not $hr.Error) { $hr.Error = 'COM Schedule.Service failed' }
-                Write-WarnLine "$($hr.ComputerName) failed: $($hr.Error)"
+                if ($hr.Method -ne 'COM-Schedule.Service') {
+                    Write-WarnLine "$($hr.ComputerName) failed: $($hr.Error)"
+                }
                 continue
             }
             $post = $force
@@ -2501,10 +2671,24 @@ render();
             $hr.Method = $fb.Method
             $hr.TaskCount = @($fb.Tasks).Count
             $hr.Error = $fb.Error
-            if ($fb.Method -eq 'Failed') {
-                Write-WarnLine "$($hr.ComputerName) failed: $($fb.Error)"
+            if ($fb.Method -eq 'Failed' -and $hr.PingIP -and -not [string]::Equals($hr.PingIP, $hr.Target, [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Step ("Retry via ping IP {0}: {1}" -f $hr.PingIP, $hr.ComputerName)
+                $fb2 = Invoke-FallbackCollector -Computer $hr.PingIP -ForcedMethod $force -Credential $Credential -ExcludeMicrosoft ([bool]$ExcludeMicrosoftTasks)
+                if ($fb2.Method -ne 'Failed') {
+                    foreach ($r in @($fb2.Tasks)) {
+                        $r.ComputerName = $hr.ComputerName
+                        [void]$allTasks.Add($r)
+                    }
+                    $hr.Method = $fb2.Method
+                    $hr.TaskCount = @($fb2.Tasks).Count
+                    $hr.Error = ''
+                    $hr.Target = $hr.PingIP
+                }
+            }
+            if ($hr.Method -eq 'Failed') {
+                Write-WarnLine "$($hr.ComputerName) failed: $($hr.Error)"
             } else {
-                Write-Ok "$($hr.ComputerName): $($fb.Method) $($hr.TaskCount) task(s)"
+                Write-Ok "$($hr.ComputerName): $($hr.Method) $($hr.TaskCount) task(s)"
             }
         }
     }
@@ -2544,6 +2728,7 @@ render();
             [PSCustomObject]@{
                 ComputerName = $_.ComputerName
                 Ping         = $_.Ping
+                PingIP       = $_.PingIP
                 Method       = $_.Method
                 TaskCount    = $_.TaskCount
                 Error        = $_.Error
