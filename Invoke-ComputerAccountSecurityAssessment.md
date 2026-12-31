@@ -1,0 +1,76 @@
+# Computer account security assessment
+
+Read-only Active Directory **computer identity** assessment for incident response. The script inventories configuration, group membership, candidate writable directory ACLs, delegation / gMSA relationships, domain context, and optional Security events. It does **not** retrieve passwords, hashes, tickets or certificates, change AD, or test access as the machine account.
+
+Run it in **Windows PowerShell 5.1** with the RSAT **ActiveDirectory** module. `-SelfTest` needs no directory and is safe anywhere the parser runs.
+
+## Requirements
+
+- Windows PowerShell 5.1 (live AD/event queries). Helper `-SelfTest` also runs on PowerShell 7.
+- RSAT AD DS tools (`ActiveDirectory` module) for a live assessment
+- An account that can **read** the target domain (and, if requested, Security logs / local Administrators via CIM/WMI)
+
+## Usage
+
+```powershell
+# Interactive prompts
+.\Invoke-ComputerAccountSecurityAssessment.ps1
+
+# Offline parser/helper smoke test (no AD)
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -SelfTest -OpenReport
+
+# Single account (SAM, DNS name, SID, GUID, DN, DOMAIN\SAM, or UPN)
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com'
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'app01.dev.example.com' -Domain 'dev.example.com'
+
+# Events on named hosts (authorized DCs / destination servers only)
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' `
+    -IncludeEvents -EventHours 48 -EventComputer 'dc01.dev.example.com','server01.dev.example.com'
+
+# Bulk CSV (Account, or Name / SamAccountName / ComputerName / DNSHostName)
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -CsvPath .\samples\ComputerAccountAssessment.sample.csv `
+    -OutputDirectory C:\Temp\MachineAssessment
+```
+
+Optional switches: `-IncludeCertificateTemplates`, `-AclSearchBase <DN>`, `-LocalAdminComputer <host>`, `-ExpectedSourceIP <ip>`, `-OpenReport`.
+
+## Output
+
+Each run writes a timestamped folder under `MachineAccountAssessment` (or `-OutputDirectory`):
+
+| File | Contents |
+|------|----------|
+| `Assessment.html` | Prioritized findings, coverage, configuration, memberships, ACL evidence, relationships, domain context, events |
+| `Findings.csv` / `Coverage.csv` / … | The same tables, formula-injection escaped |
+| `Assessment-Summary.csv` | One row per account in a bulk run |
+
+Open `Assessment.html`. **No findings is not proof the account is safe.** Partial / Error / Not run rows in Coverage are assessment gaps.
+
+## Interpretation
+
+- ACL rows are **candidate assignments**, not Windows effective-access. Deny ACEs, inheritance, object type, SID history, SELF, and resource-domain groups can change actual access.
+- Privileged group hits (Domain Admins, Domain Controllers, Enterprise Admins, Administrators, …) are review priorities. Domain Controllers membership on a non-DC is treated as Critical.
+- `msDS-KeyCredentialLink` populated is flagged as shadow-credential evidence to validate (WHFB / WHfB keys can be legitimate).
+- Event 4769 success is not proof a resource was accessed. IP “outside baseline” requires an analyst-supplied `-ExpectedSourceIP` list.
+
+## Precautions
+
+- Treat reports as sensitive incident evidence.
+- Query only **authorized** DCs and destination hosts (`-EventComputer`, `-LocalAdminComputer`, `-AclSearchBase`).
+- Do not use this script to attempt authentication as the machine account or to dump secrets.
+- Correlate with EDR, directory replication, and a separate IR workflow before making changes.
+
+## Bugs fixed in this revision
+
+- **DC hostname indexing.** `'DC01.contoso.com'[0]` is `D`. Discovery now reads `HostName`/`Name` as whole strings.
+- **DNS / GUID / UPN identities.** FQDNs no longer get `$` appended; GUIDs (with braces) and DNs are not treated as SAM names. `CN=APP01` without a comma is not a DN.
+- **Invalid AD property names** abort the whole `Get-ADComputer` call. Unknown names are dropped and retried (same class of bug as `badPwdTime` vs `badPasswordTime`).
+- **`nTSecurityDescriptor` as byte[] / SDDL** is converted instead of scoring every object as unread.
+- **`-ResultSetSize` throws** when a query exceeds the cap. Scans now use `Select-Object -First` and record **Partial**.
+- **`IPAddress.TryParse([ref]$null)`** is typed so `-ExpectedSourceIP` and event IP baselines do not fail to bind.
+- **Output path on a non-filesystem provider** (for example `AD:`) no longer becomes `AD:\MachineAccountAssessment`.
+- **Event XPath** is built as an `XmlDocument` so `<=` is escaped correctly; ticket encryption types accept `0x17`, `0x00000017`, and `23`.
+- **Host lists** are unique case-insensitively. **CSV** accepts `Name` / `SamAccountName` / `ComputerName` as Account.
+- **Well-known low-privilege SIDs** (Everyone, Authenticated Users, Users, Pre-Windows 2000 Compatible Access, Domain Computers) stay in ACL evidence but do not flood findings.
+- **Domain Controllers (RID 516)** membership is Critical for non-DCs. **RODC** UAC and **KeyCredentialLink** are collected. Forest-root groups use `Get-ADForest`.
+- **UAC bits** back `TrustedForDelegation` / `Enabled` when those calculated properties are missing.

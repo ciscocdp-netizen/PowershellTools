@@ -1,0 +1,4 @@
+Account,Domain,Server
+APP01$,contoso.com,
+FILE01.contoso.com,contoso.com,
+contoso\DC01$,,
