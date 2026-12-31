@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.5'
+$script:GuiVersion = '1.6'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -348,6 +348,7 @@ if ($SelfTest) {
     $src = Get-Content -LiteralPath $PSCommandPath -Raw -ErrorAction SilentlyContinue
     if (-not $src) { $src = Get-Content -LiteralPath $MyInvocation.MyCommand.Path -Raw }
     Assert-GuiTest 'STA relaunch does not exit the host' ($src -notmatch 'exit \$p\.ExitCode')
+    Assert-GuiTest 'Splitter mins not set at construct' ($src -notmatch '\$splitTop\.Panel2MinSize = 220')
     $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
     Assert-GuiTest 'Engine log path is passed through' (($planLog.ArgumentList -contains '-EngineLogPath') -and ($planLog.ArgumentList -contains 'C:\Temp\engine.log'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
@@ -433,6 +434,34 @@ function New-Button {
     $b.UseVisualStyleBackColor = $false
     return $b
 }
+function Set-SplitContainerLayout {
+    param($Split, [int]$Panel1Min = 280, [int]$Panel2Min = 220, [double]$Ratio = 0.62)
+    if ($null -eq $Split -or $script:SplitLayoutBusy) { return }
+    $script:SplitLayoutBusy = $true
+    try {
+        $w = $Split.ClientSize.Width
+        if ($w -le 0) { $w = $Split.Width }
+        $bar = [Math]::Max(1, $Split.SplitterWidth)
+        if ($w -lt ($Panel1Min + $Panel2Min + $bar)) {
+            $Panel1Min = [Math]::Max(25, [int](($w - $bar) / 2))
+            $Panel2Min = [Math]::Max(25, $w - $bar - $Panel1Min)
+        }
+        $Split.Panel1MinSize = 25
+        $Split.Panel2MinSize = 25
+        $maxDist = $w - $bar - 25
+        if ($maxDist -lt 25) { return }
+        $dist = [int]($w * $Ratio)
+        if ($dist -lt 25) { $dist = 25 }
+        if ($dist -gt $maxDist) { $dist = $maxDist }
+        $Split.SplitterDistance = $dist
+        $left = [Math]::Min($Panel1Min, $Split.SplitterDistance)
+        $rightRoom = $w - $bar - $Split.SplitterDistance
+        $right = [Math]::Min($Panel2Min, [Math]::Max(25, $rightRoom))
+        $Split.Panel1MinSize = [Math]::Max(25, $left)
+        $Split.Panel2MinSize = [Math]::Max(25, $right)
+    } catch { }
+    finally { $script:SplitLayoutBusy = $false }
+}
 
 function Show-AssessmentGui {
     $script:colBg       = [System.Drawing.Color]::FromArgb(241,245,249)
@@ -502,8 +531,6 @@ function Show-AssessmentGui {
 
     $splitTop = New-Object System.Windows.Forms.SplitContainer
     $splitTop.Dock = 'Fill'
-    $splitTop.Panel1MinSize = 280
-    $splitTop.Panel2MinSize = 220
     $splitTop.SplitterWidth = 8
     $splitTop.BackColor = $script:colLine
     $splitTop.Panel1.BackColor = $script:colBg
@@ -1131,17 +1158,8 @@ function Show-AssessmentGui {
         if ($_.Control -and $_.KeyCode -eq 'Enter') { $btnRun.PerformClick() }
         if ($_.KeyCode -eq 'Delete' -and $dgv.Focused) { $btnDel.PerformClick() }
     })
-    $form.Add_Shown({
-        try {
-            $max = $splitTop.Width - $splitTop.SplitterWidth - $splitTop.Panel2MinSize
-            if ($max -gt $splitTop.Panel1MinSize) {
-                $want = [int]($splitTop.Width * 0.62)
-                if ($want -lt $splitTop.Panel1MinSize) { $want = $splitTop.Panel1MinSize }
-                if ($want -gt $max) { $want = $max }
-                $splitTop.SplitterDistance = $want
-            }
-        } catch { }
-    })
+    $form.Add_Shown({ Set-SplitContainerLayout $splitTop })
+    $splitTop.Add_SizeChanged({ Set-SplitContainerLayout $splitTop })
     $form.Add_FormClosing({
         $timer.Stop()
         if (Test-IsRunning) {
