@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.3'
+$script:GuiVersion = '1.4'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -343,6 +343,9 @@ if ($SelfTest) {
     Apply-SummaryToQueue $sumQ @([pscustomobject]@{ Account='APP01$'; Critical=1; High=2; Review=3; CoverageGaps=4; Report='C:\r.html' })
     Assert-GuiTest 'Summary applied' ($sumQ[0].Status -eq 'Done' -and $sumQ[0].Critical -eq 1 -and $sumQ[0].Report -eq 'C:\r.html')
     Assert-GuiTest 'STA helper returns boolean' ((Test-IsStaApartment) -is [bool])
+    $src = Get-Content -LiteralPath $PSCommandPath -Raw -ErrorAction SilentlyContinue
+    if (-not $src) { $src = Get-Content -LiteralPath $MyInvocation.MyCommand.Path -Raw }
+    Assert-GuiTest 'STA relaunch does not exit the host' ($src -notmatch 'exit \$p\.ExitCode')
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
     Write-Host 'GUI self-test passed' -ForegroundColor Green
     return
@@ -368,8 +371,13 @@ if (-not $SkipStaRelaunch -and -not (Test-IsStaApartment)) {
     if ($Domain) { $parts += @('-Domain', $Domain) }
     if ($Server) { $parts += @('-Server', $Server) }
     if ($OutputDirectory) { $parts += @('-OutputDirectory', $OutputDirectory) }
-    $p = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $parts) -PassThru -Wait
-    exit $p.ExitCode
+    # Do not `exit`: that closes the caller's PowerShell window. Keep the
+    # child on this console so startup errors stay visible.
+    $p = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $parts) -PassThru -Wait -NoNewWindow
+    if ($null -ne $p -and $p.ExitCode -ne 0) {
+        Write-Host ("GUI process exited with code {0}." -f $p.ExitCode) -ForegroundColor Red
+    }
+    return
 }
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -489,7 +497,8 @@ function Show-AssessmentGui {
 
     $splitTop = New-Object System.Windows.Forms.SplitContainer
     $splitTop.Dock = 'Fill'
-    $splitTop.SplitterDistance = 760
+    $splitTop.Panel1MinSize = 280
+    $splitTop.Panel2MinSize = 220
     $splitTop.SplitterWidth = 8
     $splitTop.BackColor = $script:colLine
     $splitTop.Panel1.BackColor = $script:colBg
@@ -1129,6 +1138,17 @@ function Show-AssessmentGui {
         if ($_.Control -and $_.KeyCode -eq 'Enter') { $btnRun.PerformClick() }
         if ($_.KeyCode -eq 'Delete' -and $dgv.Focused) { $btnDel.PerformClick() }
     })
+    $form.Add_Shown({
+        try {
+            $max = $splitTop.Width - $splitTop.SplitterWidth - $splitTop.Panel2MinSize
+            if ($max -gt $splitTop.Panel1MinSize) {
+                $want = [int]($splitTop.Width * 0.62)
+                if ($want -lt $splitTop.Panel1MinSize) { $want = $splitTop.Panel1MinSize }
+                if ($want -gt $max) { $want = $max }
+                $splitTop.SplitterDistance = $want
+            }
+        } catch { }
+    })
     $form.Add_FormClosing({
         $timer.Stop()
         if (Test-IsRunning) {
@@ -1160,4 +1180,15 @@ function Show-AssessmentGui {
     [void]$form.ShowDialog()
 }
 
-Show-AssessmentGui
+try {
+    Show-AssessmentGui
+} catch {
+    $msg = $_.Exception.Message
+    Write-Host $msg -ForegroundColor Red
+    if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed }
+    try {
+        $detail = $msg
+        if ($_.ScriptStackTrace) { $detail = $msg + "`r`n`r`n" + $_.ScriptStackTrace }
+        [void][System.Windows.Forms.MessageBox]::Show($detail, 'Machine identity assessment', 'OK', 'Error')
+    } catch { }
+}
