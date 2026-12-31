@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.0'
+$script:GuiVersion = '2.1'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -66,13 +66,53 @@ function Test-IsStaApartment {
 function ConvertTo-QuotedArgument {
     param([string]$Value)
     if ($null -eq $Value) { return '""' }
-    return '"' + ($Value -replace '\\','\\' -replace '"','\"') + '"'
+    # Win32 command line: do not JSON-escape backslashes. Quote only when needed.
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append('"')
+    $bs = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]92) { $bs++; continue }
+        if ($ch -eq [char]34) {
+            [void]$out.Append(('\' * (2 * $bs + 1)))
+            [void]$out.Append([char]34)
+            $bs = 0
+            continue
+        }
+        if ($bs -gt 0) { [void]$out.Append(('\' * $bs)); $bs = 0 }
+        [void]$out.Append($ch)
+    }
+    if ($bs -gt 0) { [void]$out.Append(('\' * (2 * $bs))) }
+    [void]$out.Append('"')
+    return $out.ToString()
 }
 function ConvertTo-ProcessArgumentString {
     param($Part)
     $bits = New-GuiList
     foreach ($p in (Get-ObjectList $Part)) { $bits.Add((ConvertTo-QuotedArgument ([string]$p))) }
     return ($bits -join ' ')
+}
+function ConvertTo-SingleQuotedPowerShell {
+    param([string]$Value)
+    if ($null -eq $Value) { return "''" }
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+function ConvertTo-CallOperatorCommand {
+    param([string]$EnginePath, $ScriptArgument)
+    $parts = New-GuiList
+    $parts.Add('&')
+    $parts.Add((ConvertTo-SingleQuotedPowerShell $EnginePath))
+    foreach ($raw in (Get-ObjectList $ScriptArgument)) {
+        $tok = [string]$raw
+        if ($tok -match '^-[A-Za-z][A-Za-z0-9]*$') { $parts.Add($tok) }
+        else { $parts.Add((ConvertTo-SingleQuotedPowerShell $tok)) }
+    }
+    return ($parts -join ' ')
+}
+function ConvertTo-EncodedCommand {
+    param([string]$Command)
+    $bytes = [System.Text.Encoding]::Unicode.GetBytes($Command)
+    return [Convert]::ToBase64String($bytes)
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -200,14 +240,11 @@ function New-AssessmentRunPlan {
     if ([string]::IsNullOrWhiteSpace($TempDirectory)) { $TempDirectory = [System.IO.Path]::GetTempPath() }
 
     $arg = New-GuiList
-    $arg.Add('-NoProfile')
-    $arg.Add('-NonInteractive')
-    $arg.Add('-ExecutionPolicy'); $arg.Add('Bypass')
-    $arg.Add('-File'); $arg.Add($EnginePath)
-
     $csvPath = ''
-    if ($accounts.Count -eq 1 -and [string]::IsNullOrWhiteSpace([string]$accounts[0].Domain) -and [string]::IsNullOrWhiteSpace([string]$accounts[0].Server)) {
+    if ($accounts.Count -eq 1) {
         $arg.Add('-Account'); $arg.Add([string]$accounts[0].Account)
+        if (-not $Domain -and [string]$accounts[0].Domain) { $Domain = [string]$accounts[0].Domain }
+        if (-not $Server -and [string]$accounts[0].Server) { $Server = [string]$accounts[0].Server }
     } else {
         $csvName = 'casa-queue-' + [guid]::NewGuid().ToString('N') + '.csv'
         $slash = if ($TempDirectory -match '\\' -and $TempDirectory -notmatch '/') { '\' } else { [IO.Path]::DirectorySeparatorChar }
@@ -235,6 +272,8 @@ function New-AssessmentRunPlan {
     if ($OpenReport -and $accounts.Count -eq 1) { $arg.Add('-OpenReport') }
     # Log path is passed in CASA_ENGINE_LOG so an older engine without
     # -EngineLogPath still starts; unknown named parameters abort before any log.
+    # powershell.exe -File is not used: quoting -File / doubling backslashes makes
+    # 5.1 treat the script as -Command, which rejects [CmdletBinding()]/param().
 
     $csvRows = New-GuiList
     foreach ($a in $accounts) {
@@ -243,10 +282,21 @@ function New-AssessmentRunPlan {
         $csvRows.Add([pscustomobject]@{ Account = [string]$a.Account; Domain = $dom; Server = $srv })
     }
 
+    $call = ConvertTo-CallOperatorCommand -EnginePath $EnginePath -ScriptArgument $arg
+    $encoded = ConvertTo-EncodedCommand $call
+    $hostArgs = New-GuiList
+    $hostArgs.Add('-NoProfile')
+    $hostArgs.Add('-NonInteractive')
+    $hostArgs.Add('-ExecutionPolicy')
+    $hostArgs.Add('Bypass')
+    $hostArgs.Add('-EncodedCommand')
+    $hostArgs.Add($encoded)
+
     return [pscustomobject]@{
         Exe = $PowerShellExe
         ArgumentList = $arg
-        ArgumentString = (ConvertTo-ProcessArgumentString $arg)
+        CallCommand = $call
+        ArgumentString = (ConvertTo-ProcessArgumentString $hostArgs)
         CsvPath = $csvPath
         CsvRows = $csvRows
         OutputDirectory = $OutputDirectory
@@ -312,13 +362,20 @@ if ($SelfTest) {
     $q = New-GuiList
     $r1 = Add-QueueItems $q @((New-QueueItem 'APP01$' 'contoso.com' ''), (New-QueueItem 'APP01$' 'contoso.com' ''))
     Assert-GuiTest 'Queue dedupe' ($r1.Added -eq 1 -and $r1.Skipped -eq 1 -and $q.Count -eq 1)
-    Assert-GuiTest 'Quoted arg with space' ((ConvertTo-QuotedArgument 'C:\Temp\My Dir') -match '^".+"$')
-    Assert-GuiTest 'Switch is quoted for -File child' ((ConvertTo-QuotedArgument '-File') -eq '"-File"')
+    Assert-GuiTest 'Quoted arg with space' ((ConvertTo-QuotedArgument 'C:\Temp\My Dir') -eq '"C:\Temp\My Dir"')
+    Assert-GuiTest 'Switch is not quoted' ((ConvertTo-QuotedArgument '-File') -eq '-File')
+    Assert-GuiTest 'Apostrophe is doubled in PS quotes' ((ConvertTo-SingleQuotedPowerShell "O'Brien") -eq "'O''Brien'")
     $engine = Get-AssessmentEnginePath
     Assert-GuiTest 'Engine path is sibling ps1' ([System.IO.Path]::GetFileName($engine) -eq 'Invoke-ComputerAccountSecurityAssessment.ps1')
     $plan = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp'
     Assert-GuiTest 'Single account uses -Account' (($plan.ArgumentList -contains '-Account') -and ($plan.ArgumentList -contains 'APP01$') -and -not $plan.CsvPath)
-    Assert-GuiTest 'Child command line uses -File' ($plan.ArgumentString -match '"-File"')
+    Assert-GuiTest 'Child uses EncodedCommand' ($plan.ArgumentString -match '-EncodedCommand' -and $plan.ArgumentString -notmatch '-File')
+    Assert-GuiTest 'Call operator invokes the engine' ($plan.CallCommand.StartsWith('& ') -and $plan.CallCommand.Contains($engine) -and $plan.CallCommand.Contains("-Account 'APP01$'"))
+    $encTok = ($plan.ArgumentString -split ' ')[-1]
+    $decoded = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encTok))
+    Assert-GuiTest 'EncodedCommand round-trip' ($decoded -eq $plan.CallCommand)
+    $planPrefill = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$' 'contoso.com' 'dc01')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -Domain 'contoso.com' -Server 'dc01'
+    Assert-GuiTest 'Prefill domain still uses -Account' (($planPrefill.ArgumentList -contains '-Account') -and ($planPrefill.ArgumentList -contains '-Domain') -and -not $planPrefill.CsvPath)
     $plan2 = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$'), (New-QueueItem 'FILE01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -IncludeEvents $true -EventComputer @('dc01.contoso.com')
     Assert-GuiTest 'Many accounts use -CsvPath' (($plan2.ArgumentList -contains '-CsvPath') -and $plan2.CsvPath -like '*.csv' -and $plan2.AccountCount -eq 2)
     Assert-GuiTest 'Events flag present' ($plan2.ArgumentList -contains '-IncludeEvents')
@@ -1125,7 +1182,7 @@ function Show-AssessmentGui {
                 $script:PlanCsvPath = $plan.CsvPath
             } else { $script:PlanCsvPath = '' }
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
-            Write-UiLog $plan.ArgumentString
+            Write-UiLog $plan.CallCommand
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $plan.Exe
             $psi.Arguments = $plan.ArgumentString
