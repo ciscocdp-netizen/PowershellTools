@@ -1,39 +1,4 @@
 ﻿#Requires -Version 5.1
-<#
-.SYNOPSIS
-Read-only Active Directory computer identity assessment for incident response.
-.DESCRIPTION
-Collects configuration, direct and transitive memberships, candidate writable
-ACL entries, delegation and gMSA policy relationships, domain context, and
-optional targeted Security events. Does NOT retrieve passwords or tickets,
-change AD, perform remote execution, or test access as the machine account.
-See Invoke-ComputerAccountSecurityAssessment.md for coverage, interpretation
-and operational precautions.
-
-Windows PowerShell 5.1 + RSAT ActiveDirectory. -SelfTest runs locally with no
-directory, RPC or event-log queries and is safe on any host that can run the
-parser (including PowerShell 7 for helper checks).
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -SelfTest -OpenReport
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com'
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'app01.dev.example.com' -Domain 'dev.example.com'
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' -IncludeEvents -EventHours 48 -EventComputer 'dc01.dev.example.com','server01.dev.example.com'
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -CsvPath .\samples\ComputerAccountAssessment.sample.csv -OutputDirectory C:\Temp\MachineAssessment
-.EXAMPLE
-.\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
-.NOTES
-Version 1.4. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
-host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
-Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
-DistinguishedName. -Gui opens the WinForms queue for one or many accounts
-(requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
-#>
 [CmdletBinding(DefaultParameterSetName='Single')]
 param(
     [Parameter(ParameterSetName='Single')]
@@ -1235,6 +1200,8 @@ if ($SelfTest) {
     $guiCompanion = Join-Path $PSScriptRoot 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1'
     if (-not $PSScriptRoot) { $guiCompanion = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1' }
     Assert-Test 'GUI companion is beside this script' (Test-Path -LiteralPath $guiCompanion)
+    $headLines = Get-Content -LiteralPath $PSCommandPath -TotalCount 4
+    Assert-Test 'param() is the first statement' ($headLines[1] -match 'CmdletBinding' -and $headLines[2] -match '^param\(')
 
     if ($failures.Count -gt 0) {
         throw ("Self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - "))
@@ -1303,3 +1270,42 @@ try {
 } finally {
     Stop-EngineLog
 }
+
+<#
+.SYNOPSIS
+Read-only Active Directory computer identity assessment for incident response.
+.DESCRIPTION
+Collects configuration, direct and transitive memberships, candidate writable
+ACL entries, delegation and gMSA policy relationships, domain context, and
+optional targeted Security events. Does NOT retrieve passwords or tickets,
+change AD, perform remote execution, or test access as the machine account.
+See Invoke-ComputerAccountSecurityAssessment.md for coverage, interpretation
+and operational precautions.
+
+Windows PowerShell 5.1 + RSAT ActiveDirectory. -SelfTest runs locally with no
+directory, RPC or event-log queries and is safe on any host that can run the
+parser (including PowerShell 7 for helper checks).
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -SelfTest -OpenReport
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com'
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'app01.dev.example.com' -Domain 'dev.example.com'
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' -IncludeEvents -EventHours 48 -EventComputer 'dc01.dev.example.com','server01.dev.example.com'
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -CsvPath .\samples\ComputerAccountAssessment.sample.csv -OutputDirectory C:\Temp\MachineAssessment
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
+.NOTES
+Version 1.5. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
+Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
+DistinguishedName. -Gui opens the WinForms queue for one or many accounts
+(requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
+param() is immediately after #Requires so Windows PowerShell 5.1 always
+treats this file as a parameterized script.
+#>
+

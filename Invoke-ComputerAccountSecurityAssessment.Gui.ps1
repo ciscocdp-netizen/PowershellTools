@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.2'
+$script:GuiVersion = '2.3'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -66,8 +66,10 @@ function Test-IsStaApartment {
 function ConvertTo-QuotedArgument {
     param([string]$Value)
     if ($null -eq $Value) { return '""' }
-    # Win32 command line: do not JSON-escape backslashes. Quote only when needed.
-    if ($Value -notmatch '[\s"]') { return $Value }
+    # Win32 command line: never quote powershell.exe switches. Quote paths, $, and spaces.
+    # Do not JSON-escape backslashes; that made 5.1 ignore -File.
+    if ($Value -match '^-[A-Za-z][A-Za-z0-9]*$') { return $Value }
+    if ($Value -notmatch '[\s"\\$]') { return $Value }
     $out = New-Object System.Text.StringBuilder
     [void]$out.Append('"')
     $bs = 0
@@ -140,27 +142,6 @@ function ConvertFrom-CliXmlErrorText {
     }
     if ($out.Count -eq 0 -and $plain.Trim()) { $out.Add($plain.Trim()) }
     return ,$out
-}
-function Write-EngineLauncherFile {
-    param([string]$CallCommand, [string]$Path)
-    $dir = Split-Path -Parent $Path
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void](New-Item -Path $dir -ItemType Directory -Force) }
-    $lines = @(
-        'Set-StrictMode -Off'
-        '$ErrorActionPreference = ''Stop'''
-        'try {'
-        ('    ' + $CallCommand)
-        '    if ($null -ne $LASTEXITCODE) { exit [int]$LASTEXITCODE }'
-        '    exit 0'
-        '} catch {'
-        '    $m = ($_ | Out-String).Trim()'
-        '    if ($env:CASA_ENGINE_LOG) {'
-        '        Add-Content -LiteralPath $env:CASA_ENGINE_LOG -Value (''ERROR: '' + $m) -Encoding UTF8'
-        '    }'
-        '    exit 1'
-        '}'
-    )
-    [System.IO.File]::WriteAllLines($Path, [string[]]$lines, (New-Object System.Text.UTF8Encoding $false))
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -320,9 +301,6 @@ function New-AssessmentRunPlan {
     if ($OpenReport -and $accounts.Count -eq 1) { $arg.Add('-OpenReport') }
     # Log path is passed in CASA_ENGINE_LOG so an older engine without
     # -EngineLogPath still starts; unknown named parameters abort before any log.
-    # powershell.exe -File is not used: quoting -File / doubling backslashes makes
-    # 5.1 treat the script as -Command, which rejects [CmdletBinding()]/param().
-
     $csvRows = New-GuiList
     foreach ($a in $accounts) {
         $dom = if ($a.Domain) { [string]$a.Domain } else { $Domain }
@@ -331,16 +309,39 @@ function New-AssessmentRunPlan {
     }
 
     $call = ConvertTo-CallOperatorCommand -EnginePath $EnginePath -ScriptArgument $arg
+    $hostArgs = New-GuiList
+    $hostArgs.Add('-NoProfile')
+    $hostArgs.Add('-NonInteractive')
+    $hostArgs.Add('-ExecutionPolicy')
+    $hostArgs.Add('Bypass')
+    $hostArgs.Add('-File')
+    $hostArgs.Add($EnginePath)
+    foreach ($a in $arg) { $hostArgs.Add($a) }
 
     return [pscustomobject]@{
         Exe = $PowerShellExe
         ArgumentList = $arg
         CallCommand = $call
+        ArgumentString = (ConvertTo-ProcessArgumentString $hostArgs)
         CsvPath = $csvPath
         CsvRows = $csvRows
         OutputDirectory = $OutputDirectory
         AccountCount = $accounts.Count
     }
+}
+function Get-EngineParseErrors {
+    param([string]$Path)
+    $out = New-GuiList
+    $tokens = $null
+    $errs = $null
+    try {
+        [void][System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
+    } catch {
+        $out.Add($_.Exception.Message)
+        return ,$out
+    }
+    foreach ($e in $errs) { $out.Add([string]$e) }
+    return ,$out
 }
 function Write-QueueCsv {
     param($Rows, [string]$Path)
@@ -403,23 +404,16 @@ if ($SelfTest) {
     Assert-GuiTest 'Queue dedupe' ($r1.Added -eq 1 -and $r1.Skipped -eq 1 -and $q.Count -eq 1)
     Assert-GuiTest 'Quoted arg with space' ((ConvertTo-QuotedArgument 'C:\Temp\My Dir') -eq '"C:\Temp\My Dir"')
     Assert-GuiTest 'Switch is not quoted' ((ConvertTo-QuotedArgument '-File') -eq '-File')
+    Assert-GuiTest 'SAM $ is quoted' ((ConvertTo-QuotedArgument 'APP01$') -eq '"APP01$"')
     Assert-GuiTest 'Apostrophe is doubled in PS quotes' ((ConvertTo-SingleQuotedPowerShell "O'Brien") -eq "'O''Brien'")
     $engine = Get-AssessmentEnginePath
     Assert-GuiTest 'Engine path is sibling ps1' ([System.IO.Path]::GetFileName($engine) -eq 'Invoke-ComputerAccountSecurityAssessment.ps1')
     $plan = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp'
     Assert-GuiTest 'Single account uses -Account' (($plan.ArgumentList -contains '-Account') -and ($plan.ArgumentList -contains 'APP01$') -and -not $plan.CsvPath)
-    Assert-GuiTest 'Call operator invokes the engine' ($plan.CallCommand.StartsWith('& ') -and $plan.CallCommand.Contains($engine) -and $plan.CallCommand.Contains("-Account 'APP01$'"))
-    $launchTmp = Join-Path ([IO.Path]::GetTempPath()) ('casa-selftest-launch-' + [guid]::NewGuid().ToString('N') + '.ps1')
-    try {
-        Write-EngineLauncherFile -CallCommand $plan.CallCommand -Path $launchTmp
-        $launchSrc = [IO.File]::ReadAllText($launchTmp)
-        Assert-GuiTest 'Launcher has no param block' ($launchSrc -notmatch 'CmdletBinding' -and $launchSrc -notmatch '(?m)^param\(')
-        Assert-GuiTest 'Launcher calls the engine' ($launchSrc.Contains($plan.CallCommand))
-        $hostLine = ConvertTo-ProcessArgumentString @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', $launchTmp)
-        Assert-GuiTest 'Host -File switch is unquoted' ($hostLine -match '(^|\s)-File\s' -and $hostLine -notmatch '"-File"')
-    } finally {
-        if (Test-Path -LiteralPath $launchTmp) { Remove-Item -LiteralPath $launchTmp -Force -ErrorAction SilentlyContinue }
-    }
+    Assert-GuiTest 'Child -File switch is unquoted' ($plan.ArgumentString -match '(^|\s)-File\s' -and $plan.ArgumentString -notmatch '"-File"')
+    Assert-GuiTest 'Child -File targets the engine' ($plan.ArgumentString.Contains($engine) -or $plan.ArgumentString.Contains((ConvertTo-QuotedArgument $engine)))
+    $parseErrs = Get-EngineParseErrors $engine
+    Assert-GuiTest 'Engine file parses' ($parseErrs.Count -eq 0)
     $cli = @'
 #< CLIXML
 <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Unexpected attribute 'CmdletBinding'._x000D__x000A_</S></Objs>
@@ -465,7 +459,6 @@ if ($SelfTest) {
     Assert-GuiTest 'UI errors do not Stop the host' ($src -match "ErrorActionPreference = 'Continue'")
     Assert-GuiTest 'Never kill own PID' ($src -match '\$script:Proc\.Id -ne \$PID')
     Assert-GuiTest 'Engine stdout is not redirected' ($src -match 'RedirectStandardOutput = \$false')
-    Assert-GuiTest 'Engine stderr is not redirected' ($src -match 'RedirectStandardError = \$false')
     $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
     Assert-GuiTest 'Engine log is not a bind-breaking switch' (-not ($planLog.ArgumentList -contains '-EngineLogPath'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
@@ -1042,6 +1035,14 @@ function Show-AssessmentGui {
         param([int]$ExitCode)
         if ($script:CompletingRun) { return }
         $script:CompletingRun = $true
+        try {
+            if ($script:Proc -and $script:Proc.StandardError) {
+                $errTail = $script:Proc.StandardError.ReadToEnd()
+                if (-not [string]::IsNullOrWhiteSpace($errTail) -and $script:StdErrPath) {
+                    [System.IO.File]::AppendAllText($script:StdErrPath, $errTail)
+                }
+            }
+        } catch { }
         $script:Proc = $null
         try { $timer.Stop() } catch { }
         try {
@@ -1212,25 +1213,26 @@ function Show-AssessmentGui {
                 Write-QueueCsv $plan.CsvRows $plan.CsvPath
                 $script:PlanCsvPath = $plan.CsvPath
             } else { $script:PlanCsvPath = '' }
-            Write-EngineLauncherFile -CallCommand $plan.CallCommand -Path $script:CmdPath
-            $hostArgs = New-GuiList
-            $hostArgs.Add('-NoProfile')
-            $hostArgs.Add('-NonInteractive')
-            $hostArgs.Add('-ExecutionPolicy')
-            $hostArgs.Add('Bypass')
-            $hostArgs.Add('-File')
-            $hostArgs.Add($script:CmdPath)
-            $argLine = ConvertTo-ProcessArgumentString $hostArgs
+            $parseErrs = Get-EngineParseErrors $engine
+            if ($parseErrs.Count -gt 0) {
+                $msg = "Engine file does not parse:`r`n" + (($parseErrs | Select-Object -First 8) -join "`r`n")
+                Write-UiLog $msg 'ERROR'
+                [System.Windows.Forms.MessageBox]::Show($form, $msg, ("Cannot start — GUI {0}" -f $script:GuiVersion), 'OK', 'Error') | Out-Null
+                $btnRun.Enabled = $true
+                $btnCancel.Enabled = $false
+                return
+            }
+            Write-UiLog 'Engine file parsed OK.'
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
-            Write-UiLog $argLine
-            Write-UiLog $plan.CallCommand
+            Write-UiLog $plan.ArgumentString
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $plan.Exe
-            $psi.Arguments = $argLine
+            $psi.Arguments = $plan.ArgumentString
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $false
-            $psi.RedirectStandardError = $false
+            $psi.RedirectStandardError = $true
+            try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch { }
             try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($engine) } catch { }
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
             $proc = New-Object System.Diagnostics.Process
