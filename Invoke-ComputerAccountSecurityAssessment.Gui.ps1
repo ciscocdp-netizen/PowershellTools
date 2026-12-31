@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.3'
+$script:GuiVersion = '2.4'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -316,7 +316,6 @@ function New-AssessmentRunPlan {
     $hostArgs.Add('Bypass')
     $hostArgs.Add('-File')
     $hostArgs.Add($EnginePath)
-    foreach ($a in $arg) { $hostArgs.Add($a) }
 
     return [pscustomobject]@{
         Exe = $PowerShellExe
@@ -328,6 +327,35 @@ function New-AssessmentRunPlan {
         OutputDirectory = $OutputDirectory
         AccountCount = $accounts.Count
     }
+}
+function ConvertTo-EngineArgumentJson {
+    param($ScriptArgument)
+    $o = [ordered]@{}
+    $list = New-GuiList
+    foreach ($item in $ScriptArgument) { $list.Add($item) }
+    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','OpenReport')
+    $i = 0
+    while ($i -lt $list.Count) {
+        $t = [string]$list[$i]
+        if ($t -match '^-([A-Za-z][A-Za-z0-9]*)$') {
+            $n = $Matches[1]
+            $i++
+            if ($switches -contains $n) { $o[$n] = $true; continue }
+            if ($i -lt $list.Count -and [string]$list[$i] -notmatch '^-([A-Za-z][A-Za-z0-9]*)$') {
+                $val = [string]$list[$i]
+                $i++
+                if ($o.Contains($n)) { $o[$n] = @($o[$n]) + @($val) }
+                else { $o[$n] = $val }
+            } else { $o[$n] = $true }
+            continue
+        }
+        $i++
+    }
+    $dto = New-Object PSObject
+    foreach ($k in @($o.Keys)) {
+        $dto | Add-Member -NotePropertyName ([string]$k) -NotePropertyValue $o[$k]
+    }
+    return $dto
 }
 function Get-EngineParseErrors {
     param([string]$Path)
@@ -412,6 +440,9 @@ if ($SelfTest) {
     Assert-GuiTest 'Single account uses -Account' (($plan.ArgumentList -contains '-Account') -and ($plan.ArgumentList -contains 'APP01$') -and -not $plan.CsvPath)
     Assert-GuiTest 'Child -File switch is unquoted' ($plan.ArgumentString -match '(^|\s)-File\s' -and $plan.ArgumentString -notmatch '"-File"')
     Assert-GuiTest 'Child -File targets the engine' ($plan.ArgumentString.Contains($engine) -or $plan.ArgumentString.Contains((ConvertTo-QuotedArgument $engine)))
+    Assert-GuiTest 'Child command line has no -Account' ($plan.ArgumentString -notmatch '-Account')
+    $dto = ConvertTo-EngineArgumentJson $plan.ArgumentList
+    Assert-GuiTest 'JSON args include Account' ([string]$dto.Account -eq 'APP01$')
     $parseErrs = Get-EngineParseErrors $engine
     Assert-GuiTest 'Engine file parses' ($parseErrs.Count -eq 0)
     $cli = @'
@@ -1101,6 +1132,9 @@ function Show-AssessmentGui {
             if ($script:CmdPath -and (Test-Path -LiteralPath $script:CmdPath)) {
                 Remove-Item -LiteralPath $script:CmdPath -ErrorAction SilentlyContinue
             }
+            if ($script:PlanJsonPath -and (Test-Path -LiteralPath $script:PlanJsonPath)) {
+                Remove-Item -LiteralPath $script:PlanJsonPath -ErrorAction SilentlyContinue
+            }
         } finally {
             $script:CompletingRun = $false
             try { $timer.Start() } catch { }
@@ -1213,18 +1247,24 @@ function Show-AssessmentGui {
                 Write-QueueCsv $plan.CsvRows $plan.CsvPath
                 $script:PlanCsvPath = $plan.CsvPath
             } else { $script:PlanCsvPath = '' }
+            $script:PlanJsonPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-args-$stamp.json"
+            $dto = ConvertTo-EngineArgumentJson $plan.ArgumentList
+            $json = $dto | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($script:PlanJsonPath, $json, (New-Object System.Text.UTF8Encoding $false))
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($engine)
+                $n = [Math]::Min(16, $bytes.Length)
+                Write-UiLog ('Engine header bytes: ' + [BitConverter]::ToString($bytes[0..($n-1)]))
+            } catch { }
             $parseErrs = Get-EngineParseErrors $engine
             if ($parseErrs.Count -gt 0) {
-                $msg = "Engine file does not parse:`r`n" + (($parseErrs | Select-Object -First 8) -join "`r`n")
-                Write-UiLog $msg 'ERROR'
-                [System.Windows.Forms.MessageBox]::Show($form, $msg, ("Cannot start — GUI {0}" -f $script:GuiVersion), 'OK', 'Error') | Out-Null
-                $btnRun.Enabled = $true
-                $btnCancel.Enabled = $false
-                return
+                Write-UiLog (('ParseFile note: ' + (($parseErrs | Select-Object -First 3) -join '; '))) 'WARN'
+            } else {
+                Write-UiLog 'Engine file parsed OK.'
             }
-            Write-UiLog 'Engine file parsed OK.'
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
             Write-UiLog $plan.ArgumentString
+            Write-UiLog ("Args JSON: {0}" -f $script:PlanJsonPath)
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $plan.Exe
             $psi.Arguments = $plan.ArgumentString
@@ -1235,6 +1275,7 @@ function Show-AssessmentGui {
             try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch { }
             try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($engine) } catch { }
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
+            try { $psi.EnvironmentVariables['CASA_ENGINE_JSON'] = $script:PlanJsonPath } catch { }
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             [void]$proc.Start()

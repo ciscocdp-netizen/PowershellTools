@@ -1,36 +1,174 @@
 ﻿#Requires -Version 5.1
-[CmdletBinding(DefaultParameterSetName='Single')]
-param(
-    [Parameter(ParameterSetName='Single')]
-    [Parameter(ParameterSetName='Gui')]
-    [string]$Account,
-    [Parameter(ParameterSetName='SelfTest',Mandatory=$true)][switch]$SelfTest,
-    [Parameter(ParameterSetName='Gui')][switch]$Gui,
-    [Parameter(ParameterSetName='Bulk',Mandatory=$true)][ValidateScript({Test-Path -LiteralPath $_ -PathType Leaf})][string]$CsvPath,
-    [string]$Domain,
-    [string]$Server,
-    [string]$OutputDirectory,
-    [string[]]$AclSearchBase,
-    [ValidateRange(1,50000)][int]$MaxAclObjects = 3000,
-    [ValidateRange(1,10000)][int]$MaxRelationshipObjects = 2000,
-    [ValidateRange(1,10000)][int]$MaxCriticalObjects = 1000,
-    [ValidateRange(1,3650)][int]$PasswordAgeWarningDays = 60,
-    [switch]$IncludeCertificateTemplates,
-    [string[]]$LocalAdminComputer,
-    [switch]$IncludeEvents,
-    [string[]]$EventComputer,
-    [ValidateRange(1,720)][int]$EventHours = 24,
-    [ValidateRange(1,10000)][int]$MaxEventsPerHost = 500,
-    [string[]]$ExpectedSourceIP,
-    [switch]$OpenReport,
-    [string]$EngineLogPath
-)
 $ErrorActionPreference = 'Stop'
-# This script targets Windows PowerShell; live assessment uses RSAT and Windows event-log APIs.
+# Do not use [CmdletBinding()]/param() in this file. On the IR host, Windows
+# PowerShell 5.1 rejects those tokens here (ParseFile and -File) even though
+# the GUI companion's param() is accepted. Bind -Account / JSON instead.
+$script:CasaArgv = @($args)
 $script:EngineLogPath = ''
 $script:EngineLogWriter = $null
 
 function New-List { return ,(New-Object 'System.Collections.Generic.List[object]') }
+function Get-CasaJsonProperty {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $Default
+}
+function ConvertTo-CasaStringArray {
+    param($Value)
+    $out = New-List
+    if ($null -eq $Value -or $Value -eq $true -or $Value -eq $false) { return [string[]]@() }
+    foreach ($v in @($Value)) {
+        if ($null -ne $v -and $v -ne $true -and $v -ne $false -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
+            $out.Add([string]$v)
+        }
+    }
+    return [string[]]$out.ToArray()
+}
+function ConvertTo-CasaInt {
+    param($Value, [int]$Default)
+    if ($Value -is [System.Collections.IList] -and $Value -isnot [string] -and $Value.Count -gt 0) { $Value = $Value[0] }
+    if ($null -eq $Value -or $Value -eq '') { return $Default }
+    try { return [int]$Value } catch { return $Default }
+}
+function ConvertTo-CasaSwitch {
+    param($Value)
+    if ($Value -is [bool]) { return [bool]$Value }
+    $s = [string]$Value
+    return ($s -eq '1' -or $s -eq 'true' -or $s -eq 'True' -or $s -eq '$true')
+}
+function Get-CasaArgvMap {
+    param($Argv)
+    $map = @{}
+    $list = @($Argv)
+    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','OpenReport')
+    $i = 0
+    while ($i -lt $list.Count) {
+        $t = [string]$list[$i]
+        if ($t -match '^-([A-Za-z][A-Za-z0-9]*)$') {
+            $n = $Matches[1]
+            $i++
+            $nextIsName = ($i -ge $list.Count) -or ([string]$list[$i] -match '^-([A-Za-z][A-Za-z0-9]*)$')
+            if (($switches -contains $n) -or $nextIsName) {
+                if (-not $map.ContainsKey($n)) { $map[$n] = New-List }
+                $map[$n].Add($true)
+                continue
+            }
+            if (-not $map.ContainsKey($n)) { $map[$n] = New-List }
+            $map[$n].Add($list[$i])
+            $i++
+            continue
+        }
+        $i++
+    }
+    return $map
+}
+function Get-CasaMapValue {
+    param($Map, [string]$Name, $Default = $null)
+    if ($null -eq $Map) { return $Default }
+    foreach ($k in $Map.Keys) {
+        if ($k -ieq $Name) {
+            $vals = $Map[$k]
+            if ($vals -and $vals.Count -gt 0) { return $vals }
+            return $Default
+        }
+    }
+    return $Default
+}
+function Get-CasaEngineBindResult {
+    $jsonObj = $null
+    $jsonPath = $env:CASA_ENGINE_JSON
+    if (-not [string]::IsNullOrWhiteSpace($jsonPath) -and (Test-Path -LiteralPath $jsonPath)) {
+        $jsonObj = (Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8) | ConvertFrom-Json
+    }
+    $argvMap = Get-CasaArgvMap $script:CasaArgv
+    $h = @{}
+    $h['Account'] = [string](Get-CasaJsonProperty $jsonObj 'Account' '')
+    if (-not $h['Account']) {
+        $av = Get-CasaMapValue $argvMap 'Account' $null
+        if ($av) { $h['Account'] = [string]$av[0] }
+    }
+    $h['CsvPath'] = [string](Get-CasaJsonProperty $jsonObj 'CsvPath' '')
+    if (-not $h['CsvPath']) {
+        $cv = Get-CasaMapValue $argvMap 'CsvPath' $null
+        if ($cv) { $h['CsvPath'] = [string]$cv[0] }
+    }
+    $h['Domain'] = [string](Get-CasaJsonProperty $jsonObj 'Domain' '')
+    if (-not $h['Domain']) {
+        $dv = Get-CasaMapValue $argvMap 'Domain' $null
+        if ($dv) { $h['Domain'] = [string]$dv[0] }
+    }
+    $h['Server'] = [string](Get-CasaJsonProperty $jsonObj 'Server' '')
+    if (-not $h['Server']) {
+        $sv = Get-CasaMapValue $argvMap 'Server' $null
+        if ($sv) { $h['Server'] = [string]$sv[0] }
+    }
+    $h['OutputDirectory'] = [string](Get-CasaJsonProperty $jsonObj 'OutputDirectory' '')
+    if (-not $h['OutputDirectory']) {
+        $ov = Get-CasaMapValue $argvMap 'OutputDirectory' $null
+        if ($ov) { $h['OutputDirectory'] = [string]$ov[0] }
+    }
+    $h['EngineLogPath'] = [string](Get-CasaJsonProperty $jsonObj 'EngineLogPath' '')
+    if (-not $h['EngineLogPath']) {
+        $lv = Get-CasaMapValue $argvMap 'EngineLogPath' $null
+        if ($lv) { $h['EngineLogPath'] = [string]$lv[0] }
+    }
+    $h['SelfTest'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'SelfTest' $false))
+    if (-not $h['SelfTest'] -and (Get-CasaMapValue $argvMap 'SelfTest' $null)) { $h['SelfTest'] = $true }
+    $h['Gui'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'Gui' $false))
+    if (-not $h['Gui'] -and (Get-CasaMapValue $argvMap 'Gui' $null)) { $h['Gui'] = $true }
+    $h['IncludeEvents'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'IncludeEvents' $false))
+    if (-not $h['IncludeEvents'] -and (Get-CasaMapValue $argvMap 'IncludeEvents' $null)) { $h['IncludeEvents'] = $true }
+    $h['IncludeCertificateTemplates'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'IncludeCertificateTemplates' $false))
+    if (-not $h['IncludeCertificateTemplates'] -and (Get-CasaMapValue $argvMap 'IncludeCertificateTemplates' $null)) { $h['IncludeCertificateTemplates'] = $true }
+    $h['OpenReport'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'OpenReport' $false))
+    if (-not $h['OpenReport'] -and (Get-CasaMapValue $argvMap 'OpenReport' $null)) { $h['OpenReport'] = $true }
+    $acl = Get-CasaJsonProperty $jsonObj 'AclSearchBase' $null
+    if ($null -eq $acl) { $acl = Get-CasaMapValue $argvMap 'AclSearchBase' $null }
+    $h['AclSearchBase'] = @(ConvertTo-CasaStringArray $acl)
+    $loc = Get-CasaJsonProperty $jsonObj 'LocalAdminComputer' $null
+    if ($null -eq $loc) { $loc = Get-CasaMapValue $argvMap 'LocalAdminComputer' $null }
+    $h['LocalAdminComputer'] = @(ConvertTo-CasaStringArray $loc)
+    $ev = Get-CasaJsonProperty $jsonObj 'EventComputer' $null
+    if ($null -eq $ev) { $ev = Get-CasaMapValue $argvMap 'EventComputer' $null }
+    $h['EventComputer'] = @(ConvertTo-CasaStringArray $ev)
+    $ip = Get-CasaJsonProperty $jsonObj 'ExpectedSourceIP' $null
+    if ($null -eq $ip) { $ip = Get-CasaMapValue $argvMap 'ExpectedSourceIP' $null }
+    $h['ExpectedSourceIP'] = @(ConvertTo-CasaStringArray $ip)
+    $h['MaxAclObjects'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'MaxAclObjects' (Get-CasaMapValue $argvMap 'MaxAclObjects' $null)) 3000
+    $h['MaxRelationshipObjects'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'MaxRelationshipObjects' (Get-CasaMapValue $argvMap 'MaxRelationshipObjects' $null)) 2000
+    $h['MaxCriticalObjects'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'MaxCriticalObjects' (Get-CasaMapValue $argvMap 'MaxCriticalObjects' $null)) 1000
+    $h['PasswordAgeWarningDays'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'PasswordAgeWarningDays' (Get-CasaMapValue $argvMap 'PasswordAgeWarningDays' $null)) 60
+    $h['EventHours'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'EventHours' (Get-CasaMapValue $argvMap 'EventHours' $null)) 24
+    $h['MaxEventsPerHost'] = ConvertTo-CasaInt (Get-CasaJsonProperty $jsonObj 'MaxEventsPerHost' (Get-CasaMapValue $argvMap 'MaxEventsPerHost' $null)) 500
+    if ($h['MaxAclObjects'] -lt 1) { $h['MaxAclObjects'] = 3000 }
+    if ($h['PasswordAgeWarningDays'] -lt 1) { $h['PasswordAgeWarningDays'] = 60 }
+    return $h
+}
+$script:CasaBind = Get-CasaEngineBindResult
+$Account = [string]$script:CasaBind['Account']
+$CsvPath = [string]$script:CasaBind['CsvPath']
+$Domain = [string]$script:CasaBind['Domain']
+$Server = [string]$script:CasaBind['Server']
+$OutputDirectory = [string]$script:CasaBind['OutputDirectory']
+$EngineLogPath = [string]$script:CasaBind['EngineLogPath']
+$SelfTest = [bool]$script:CasaBind['SelfTest']
+$Gui = [bool]$script:CasaBind['Gui']
+$IncludeEvents = [bool]$script:CasaBind['IncludeEvents']
+$IncludeCertificateTemplates = [bool]$script:CasaBind['IncludeCertificateTemplates']
+$OpenReport = [bool]$script:CasaBind['OpenReport']
+$AclSearchBase = @($script:CasaBind['AclSearchBase'])
+$LocalAdminComputer = @($script:CasaBind['LocalAdminComputer'])
+$EventComputer = @($script:CasaBind['EventComputer'])
+$ExpectedSourceIP = @($script:CasaBind['ExpectedSourceIP'])
+$MaxAclObjects = [int]$script:CasaBind['MaxAclObjects']
+$MaxRelationshipObjects = [int]$script:CasaBind['MaxRelationshipObjects']
+$MaxCriticalObjects = [int]$script:CasaBind['MaxCriticalObjects']
+$PasswordAgeWarningDays = [int]$script:CasaBind['PasswordAgeWarningDays']
+$EventHours = [int]$script:CasaBind['EventHours']
+$MaxEventsPerHost = [int]$script:CasaBind['MaxEventsPerHost']
+# This script targets Windows PowerShell; live assessment uses RSAT and Windows event-log APIs.
 function Start-EngineLog {
     param([string]$Path)
     $script:EngineLogPath = $Path
@@ -1200,8 +1338,12 @@ if ($SelfTest) {
     $guiCompanion = Join-Path $PSScriptRoot 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1'
     if (-not $PSScriptRoot) { $guiCompanion = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1' }
     Assert-Test 'GUI companion is beside this script' (Test-Path -LiteralPath $guiCompanion)
-    $headLines = Get-Content -LiteralPath $PSCommandPath -TotalCount 4
-    Assert-Test 'param() is the first statement' ($headLines[1] -match 'CmdletBinding' -and $headLines[2] -match '^param\(')
+    $argvMap = Get-CasaArgvMap @('-Account','APP01$','-Domain','contoso.com','-OpenReport','-EventComputer','dc1','-EventComputer','dc2')
+    Assert-Test 'Argv binder account' ([string]$argvMap['Account'][0] -eq 'APP01$')
+    Assert-Test 'Argv binder switch' ($argvMap.ContainsKey('OpenReport'))
+    Assert-Test 'Argv binder repeated' ($argvMap['EventComputer'].Count -eq 2)
+    $headLines = Get-Content -LiteralPath $PSCommandPath -TotalCount 3
+    Assert-Test 'Engine header has no param()' ($headLines[1] -match 'ErrorActionPreference' -and $headLines[1] -notmatch 'CmdletBinding' -and $headLines[1] -notmatch '^param\(')
 
     if ($failures.Count -gt 0) {
         throw ("Self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - "))
@@ -1219,7 +1361,7 @@ try {
     if ($ExpectedSourceIP) {
         foreach ($address in $ExpectedSourceIP) { if (-not (Normalize-IP $address)) { throw "Invalid -ExpectedSourceIP value: $address" } }
     }
-    if ($PSCmdlet.ParameterSetName -eq 'Bulk') {
+    if (-not [string]::IsNullOrWhiteSpace($CsvPath)) {
         $rawItems=@(Import-Csv -LiteralPath $CsvPath)
         if ($rawItems.Count -eq 0) { throw 'CSV must have at least one row. Optional Domain and Server headers override defaults per row.' }
         $items=ConvertTo-AssessmentCsvRows $rawItems
@@ -1305,7 +1447,8 @@ host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
 DistinguishedName. -Gui opens the WinForms queue for one or many accounts
 (requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
-param() is immediately after #Requires so Windows PowerShell 5.1 always
-treats this file as a parameterized script.
+This file does not use param()/CmdletBinding so Windows PowerShell 5.1
+on the IR host can parse it. The GUI passes JSON via CASA_ENGINE_JSON;
+CLI still accepts -Account / -CsvPath on the command line via $args.
 #>
 
