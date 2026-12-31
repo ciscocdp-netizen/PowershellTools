@@ -7,12 +7,17 @@ Run it in **Windows PowerShell 5.1** with the RSAT **ActiveDirectory** module. `
 ## Requirements
 
 - Windows PowerShell 5.1 (live AD/event queries). Helper `-SelfTest` also runs on PowerShell 7.
+- GUI: Windows + WinForms. Run `powershell.exe -STA` if the window does not appear. Keep `Invoke-ComputerAccountSecurityAssessment.Gui.ps1` beside the engine script.
 - RSAT AD DS tools (`ActiveDirectory` module) for a live assessment
 - An account that can **read** the target domain (and, if requested, Security logs / local Administrators via CIM/WMI)
 
 ## Usage
 
 ```powershell
+# Windows GUI — queue one or many accounts (CSV, paste, or AD search)
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
+.\Invoke-ComputerAccountSecurityAssessment.Gui.ps1
+
 # Interactive prompts
 .\Invoke-ComputerAccountSecurityAssessment.ps1
 
@@ -33,6 +38,22 @@ Run it in **Windows PowerShell 5.1** with the RSAT **ActiveDirectory** module. `
 ```
 
 Optional switches: `-IncludeCertificateTemplates`, `-AclSearchBase <DN>`, `-LocalAdminComputer <host>`, `-ExpectedSourceIP <ip>`, `-OpenReport`.
+
+## GUI
+
+`Invoke-ComputerAccountSecurityAssessment.Gui.ps1` is a WinForms queue for **one or many** computer accounts.
+
+- Add a single name, paste a list, import CSV (`Account` / `Name` / `SamAccountName` / `ComputerName` / `DNSHostName`), or **Find AD**
+- Domain, DC, output folder, Security events, certificate-template ACLs, local Administrators hosts, and ACL search bases
+- **Run queued assessment** starts Windows PowerShell 5.1 as a child process so the window does not freeze
+- Progress follows `[n/N] Assessing` lines from the engine; **Cancel** kills the child process
+- Double-click a finished row (or the context menu) to open `Assessment.html`. Ctrl+Enter runs the queue
+- Distinguished names in ACL search bases and CSV are kept intact (not split on commas)
+- `-SelfTest` on the GUI script checks queue/CSV/argument helpers and does not open a window
+
+```powershell
+.\Invoke-ComputerAccountSecurityAssessment.Gui.ps1 -SelfTest
+```
 
 ## Output
 

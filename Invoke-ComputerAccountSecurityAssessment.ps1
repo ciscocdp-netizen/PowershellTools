@@ -25,16 +25,22 @@ parser (including PowerShell 7 for helper checks).
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' -IncludeEvents -EventHours 48 -EventComputer 'dc01.dev.example.com','server01.dev.example.com'
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -CsvPath .\samples\ComputerAccountAssessment.sample.csv -OutputDirectory C:\Temp\MachineAssessment
+.EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .NOTES
-Version 1.1. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+Version 1.2. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
 host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
-DistinguishedName.
+DistinguishedName. -Gui opens the WinForms queue for one or many accounts
+(requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
 #>
 [CmdletBinding(DefaultParameterSetName='Single')]
 param(
-    [Parameter(ParameterSetName='Single')][string]$Account,
+    [Parameter(ParameterSetName='Single')]
+    [Parameter(ParameterSetName='Gui')]
+    [string]$Account,
     [Parameter(ParameterSetName='SelfTest',Mandatory=$true)][switch]$SelfTest,
+    [Parameter(ParameterSetName='Gui')][switch]$Gui,
     [Parameter(ParameterSetName='Bulk',Mandatory=$true)][ValidateScript({Test-Path -LiteralPath $_ -PathType Leaf})][string]$CsvPath,
     [string]$Domain,
     [string]$Server,
@@ -1025,6 +1031,20 @@ function Invoke-Assessment {
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Get-FileSystemPath }
 
+if ($Gui) {
+    $guiHere = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($guiHere)) { $guiHere = Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $guiPath = Join-Path $guiHere 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1'
+    if (-not (Test-Path -LiteralPath $guiPath)) { throw "GUI companion not found: $guiPath" }
+    $guiParams = @{}
+    if ($Account) { $guiParams['Account'] = $Account }
+    if ($Domain) { $guiParams['Domain'] = $Domain }
+    if ($Server) { $guiParams['Server'] = $Server }
+    if ($OutputDirectory) { $guiParams['OutputDirectory'] = $OutputDirectory }
+    & $guiPath @guiParams
+    return
+}
+
 if ($SelfTest) {
     # Local helper + report smoke tests; makes no directory, network or event log requests.
     $failures = New-List
@@ -1150,6 +1170,9 @@ if ($SelfTest) {
     Assert-Test 'CSV formula escape' ($csv.Note -eq "'=1+1")
     Assert-Test 'Review count' ($result.Review -eq 1)
     Assert-Test 'Report file exists' (Test-Path -LiteralPath $result.Report)
+    $guiCompanion = Join-Path $PSScriptRoot 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1'
+    if (-not $PSScriptRoot) { $guiCompanion = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1' }
+    Assert-Test 'GUI companion is beside this script' (Test-Path -LiteralPath $guiCompanion)
 
     if ($failures.Count -gt 0) {
         throw ("Self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - "))

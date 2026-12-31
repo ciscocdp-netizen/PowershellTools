@@ -8,8 +8,11 @@ Collection of Windows administration scripts.
 
 ```powershell
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -SelfTest
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'APP01$' -Domain 'contoso.com'
 ```
+
+The **GUI** (`Invoke-ComputerAccountSecurityAssessment.Gui.ps1`, or `-Gui`) queues one or many computer accounts from a typed list, CSV, or AD search and runs the engine in the background so the window stays responsive.
 
 See **[Invoke-ComputerAccountSecurityAssessment.md](Invoke-ComputerAccountSecurityAssessment.md)** for coverage, interpretation, and operational precautions. Sample bulk input: `samples/ComputerAccountAssessment.sample.csv`.
 
