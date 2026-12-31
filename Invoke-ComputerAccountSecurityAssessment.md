@@ -47,6 +47,7 @@ Optional switches: `-IncludeCertificateTemplates`, `-AclSearchBase <DN>`, `-Loca
 - Domain, DC, output folder, Security events, certificate-template ACLs, local Administrators hosts, and ACL search bases
 - **Run queued assessment** starts Windows PowerShell 5.1 as a child process so the window does not freeze
 - Progress follows `[n/N] Assessing` lines from the engine; **Cancel** kills the child process
+- Engine stdout is not redirected (avoids a PowerShell 5.1 host crash). Activity comes from `%TEMP%\casa-out-*.txt`. Parser/host errors go to `%TEMP%\casa-err-*.txt`. If the GUI process itself dies, `%TEMP%\casa-gui-crash.log` has the exception
 - Double-click a finished row (or the context menu) to open `Assessment.html`. Ctrl+Enter runs the queue
 - Distinguished names in ACL search bases and CSV are kept intact (not split on commas)
 - `-SelfTest` on the GUI script checks queue/CSV/argument helpers and does not open a window
@@ -95,3 +96,4 @@ Open `Assessment.html`. **No findings is not proof the account is safe.** Partia
 - **Well-known low-privilege SIDs** (Everyone, Authenticated Users, Users, Pre-Windows 2000 Compatible Access, Domain Computers) stay in ACL evidence but do not flood findings.
 - **Domain Controllers (RID 516)** membership is Critical for non-DCs. **RODC** UAC and **KeyCredentialLink** are collected. Forest-root groups use `Get-ADForest`.
 - **UAC bits** back `TrustedForDelegation` / `Enabled` when those calculated properties are missing.
+- **GUI host crash on Run.** Copying the engine's stdout/stderr on a PowerShell `.NET` thread with `$ErrorActionPreference = 'Stop'` terminated the window with no error. Stdout is no longer redirected; stderr is copied in C#; unhandled exceptions go to `%TEMP%\casa-gui-crash.log`.

@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.9'
+$script:GuiVersion = '2.0'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -73,19 +73,6 @@ function ConvertTo-ProcessArgumentString {
     $bits = New-GuiList
     foreach ($p in (Get-ObjectList $Part)) { $bits.Add((ConvertTo-QuotedArgument ([string]$p))) }
     return ($bits -join ' ')
-}
-function Start-StreamCopyToFile {
-    param($Reader, [string]$Path)
-    $t = New-Object System.Threading.Thread ([System.Threading.ParameterizedThreadStart]{
-        param($st)
-        try {
-            $text = $st.Reader.ReadToEnd()
-            if ($null -eq $text) { $text = '' }
-            [System.IO.File]::WriteAllText($st.Path, $text)
-        } catch { }
-    })
-    $t.IsBackground = $true
-    $t.Start(@{ Reader = $Reader; Path = $Path })
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -364,6 +351,11 @@ if ($SelfTest) {
     if (-not $src) { $src = Get-Content -LiteralPath $MyInvocation.MyCommand.Path -Raw }
     Assert-GuiTest 'STA relaunch does not exit the host' ($src -notmatch 'exit \$p\.ExitCode')
     Assert-GuiTest 'Splitter mins not set at construct' ($src -notmatch '\$splitTop\.Panel2MinSize = 220')
+    Assert-GuiTest 'No PowerShell stream-copy thread' ($src -notmatch ('Start-Stream' + 'CopyToFile') -and $src -match 'class CasaStreamCopy')
+    Assert-GuiTest 'Unhandled exceptions are logged' ($src -match 'casa-gui-crash.log')
+    Assert-GuiTest 'UI errors do not Stop the host' ($src -match "ErrorActionPreference = 'Continue'")
+    Assert-GuiTest 'Never kill own PID' ($src -match '\$script:Proc\.Id -ne \$PID')
+    Assert-GuiTest 'Engine stdout is not redirected' ($src -match 'RedirectStandardOutput = \$false')
     $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
     Assert-GuiTest 'Engine log is not a bind-breaking switch' (-not ($planLog.ArgumentList -contains '-EngineLogPath'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
@@ -391,19 +383,73 @@ if (-not $SkipStaRelaunch -and -not (Test-IsStaApartment)) {
     if ($Domain) { $parts += @('-Domain', $Domain) }
     if ($Server) { $parts += @('-Server', $Server) }
     if ($OutputDirectory) { $parts += @('-OutputDirectory', $OutputDirectory) }
-    # Do not `exit`: that closes the caller's PowerShell window. Keep the
-    # child on this console so startup errors stay visible.
-    $p = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $parts) -PassThru -Wait -NoNewWindow
+    # Do not `exit`: that closes the caller's PowerShell window. Give the
+    # STA child its own console so a crash there does not take this session.
+    $p = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $parts) -PassThru -Wait
     if ($null -ne $p -and $p.ExitCode -ne 0) {
         Write-Host ("GUI process exited with code {0}." -f $p.ExitCode) -ForegroundColor Red
     }
     return
 }
 
+# Stop is unsafe on WinForms / .NET threads: an unhandled error there
+# terminates powershell.exe with no dialog.
+$ErrorActionPreference = 'Continue'
+$script:GuiCrashLog = Join-Path ([System.IO.Path]::GetTempPath()) 'casa-gui-crash.log'
+function Write-GuiCrashLog {
+    param($ExceptionObject)
+    try {
+        $msg = '{0:o} {1}' -f (Get-Date), $ExceptionObject
+        [System.IO.File]::AppendAllText($script:GuiCrashLog, $msg + [Environment]::NewLine)
+    } catch { }
+}
+try {
+    [AppDomain]::CurrentDomain.add_UnhandledException({
+        param($sender, $e)
+        Write-GuiCrashLog $e.ExceptionObject
+    })
+} catch { }
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch { }
 try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
+try {
+    [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
+    [System.Windows.Forms.Application]::add_ThreadException({
+        param($sender, $e)
+        Write-GuiCrashLog $e.Exception
+        try { [void][System.Windows.Forms.MessageBox]::Show($e.Exception.Message, 'GUI error', 'OK', 'Error') } catch { }
+    })
+} catch { }
+$script:HaveStreamCopy = $false
+try {
+    if (-not ('CasaStreamCopy' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+public static class CasaStreamCopy {
+    public static void Start(StreamReader reader, string path) {
+        Thread t = new Thread(delegate() {
+            try {
+                if (reader == null || string.IsNullOrEmpty(path)) return;
+                using (StreamWriter w = new StreamWriter(path, false, Encoding.UTF8)) {
+                    w.AutoFlush = true;
+                    string line;
+                    while ((line = reader.ReadLine()) != null) w.WriteLine(line);
+                }
+            } catch { }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+}
+'@
+    }
+    $script:HaveStreamCopy = [bool]('CasaStreamCopy' -as [type])
+} catch { $script:HaveStreamCopy = $false }
 
 function Set-DoubleBuffered {
     param([System.Windows.Forms.Control]$Control)
@@ -1085,16 +1131,20 @@ function Show-AssessmentGui {
             $psi.Arguments = $plan.ArgumentString
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
-            $psi.RedirectStandardError = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            # Do not redirect stdout: Write-Progress / host UI in the child
+            # plus a PowerShell scriptblock on a .NET thread can kill this session.
+            $psi.RedirectStandardOutput = $false
+            $psi.RedirectStandardError = [bool]$script:HaveStreamCopy
+            if ($psi.RedirectStandardError) {
+                $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            }
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             [void]$proc.Start()
-            Start-StreamCopyToFile -Reader $proc.StandardError -Path $script:StdErrPath
-            Start-StreamCopyToFile -Reader $proc.StandardOutput -Path ($script:StdErrPath + '.host.txt')
+            if ($script:HaveStreamCopy -and $psi.RedirectStandardError) {
+                try { [CasaStreamCopy]::Start($proc.StandardError, $script:StdErrPath) } catch { }
+            }
             $script:Proc = $proc
             $btnRun.Enabled = $false
             $btnCancel.Enabled = $true
@@ -1113,7 +1163,7 @@ function Show-AssessmentGui {
         if (-not (Test-IsRunning)) { return }
         try {
             Write-UiLog 'Cancelling assessment process…' 'WARN'
-            $script:Proc.Kill()
+            if ($script:Proc.Id -ne $PID) { $script:Proc.Kill() }
             [void]$script:Proc.WaitForExit(8000)
         } catch {
             Write-UiLog $_.Exception.Message 'ERROR'
@@ -1155,7 +1205,6 @@ function Show-AssessmentGui {
             if ($script:Proc -and $script:Proc.HasExited -and -not $script:CompletingRun) {
                 $code = 1
                 try { $code = $script:Proc.ExitCode } catch { }
-                Start-Sleep -Milliseconds 200
                 Complete-AssessmentRun -ExitCode $code
             }
         } catch { }
@@ -1223,7 +1272,7 @@ function Show-AssessmentGui {
     $splitTop.Add_SizeChanged({ Set-SplitContainerLayout $splitTop })
     $form.Add_FormClosing({
         $timer.Stop()
-        if (Test-IsRunning) {
+        if (Test-IsRunning -and $script:Proc.Id -ne $PID) {
             try { $script:Proc.Kill() } catch { }
         }
         try { if ($script:StdOutWriter) { $script:StdOutWriter.Dispose() } } catch { }
@@ -1248,6 +1297,7 @@ function Show-AssessmentGui {
 
     Update-QueueGrid
     Write-UiLog 'GUI ready. Assessments are read-only. No findings is not proof of no compromise.'
+    Write-UiLog ("If the window ever closes, the crash log is {0}" -f $script:GuiCrashLog)
     Set-Status 'Ready. Add computer accounts, then Run queued assessment.'
     [void]$form.ShowDialog()
 }
@@ -1258,9 +1308,11 @@ try {
     $msg = $_.Exception.Message
     Write-Host $msg -ForegroundColor Red
     if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed }
+    try { Write-GuiCrashLog ("$msg`r`n$($_.ScriptStackTrace)`r`n$($_.Exception)") } catch { }
     try {
         $detail = $msg
         if ($_.ScriptStackTrace) { $detail = $msg + "`r`n`r`n" + $_.ScriptStackTrace }
+        if ($script:GuiCrashLog) { $detail = $detail + "`r`n`r`nCrash log: " + $script:GuiCrashLog }
         [void][System.Windows.Forms.MessageBox]::Show($detail, 'Machine identity assessment', 'OK', 'Error')
     } catch { }
 }
