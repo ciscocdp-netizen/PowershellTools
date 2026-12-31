@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.1'
+$script:GuiVersion = '2.2'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -109,10 +109,58 @@ function ConvertTo-CallOperatorCommand {
     }
     return ($parts -join ' ')
 }
-function ConvertTo-EncodedCommand {
-    param([string]$Command)
-    $bytes = [System.Text.Encoding]::Unicode.GetBytes($Command)
-    return [Convert]::ToBase64String($bytes)
+function ConvertFrom-CliXmlEncodedChar {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    return [regex]::Replace($Text, '_x([0-9A-Fa-f]{4})_', {
+        [char][Convert]::ToInt32($args[0].Groups[1].Value, 16)
+    })
+}
+function ConvertFrom-CliXmlErrorText {
+    param([string]$Text)
+    $out = New-GuiList
+    if ([string]::IsNullOrWhiteSpace($Text)) { return ,$out }
+    $raw = $Text.Trim()
+    if ($raw -notmatch '<Objs\b' -and $raw -notmatch '#<\s*CLIXML') {
+        foreach ($line in ($raw -split "`r`n|`n")) {
+            $t = $line.Trim()
+            if ($t) { $out.Add($t) }
+        }
+        return ,$out
+    }
+    $xml = [regex]::Replace($raw, '^#<\s*CLIXML\s*', '')
+    $buf = New-Object System.Text.StringBuilder
+    foreach ($h in [regex]::Matches($xml, '<S S="Error">([^<]*)</S>')) {
+        [void]$buf.Append((ConvertFrom-CliXmlEncodedChar $h.Groups[1].Value))
+    }
+    $plain = $buf.ToString()
+    foreach ($line in ($plain -split "`r`n|`n")) {
+        $t = $line.Trim()
+        if ($t -and $t -ne '+') { $out.Add($t) }
+    }
+    if ($out.Count -eq 0 -and $plain.Trim()) { $out.Add($plain.Trim()) }
+    return ,$out
+}
+function Write-EngineLauncherFile {
+    param([string]$CallCommand, [string]$Path)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void](New-Item -Path $dir -ItemType Directory -Force) }
+    $lines = @(
+        'Set-StrictMode -Off'
+        '$ErrorActionPreference = ''Stop'''
+        'try {'
+        ('    ' + $CallCommand)
+        '    if ($null -ne $LASTEXITCODE) { exit [int]$LASTEXITCODE }'
+        '    exit 0'
+        '} catch {'
+        '    $m = ($_ | Out-String).Trim()'
+        '    if ($env:CASA_ENGINE_LOG) {'
+        '        Add-Content -LiteralPath $env:CASA_ENGINE_LOG -Value (''ERROR: '' + $m) -Encoding UTF8'
+        '    }'
+        '    exit 1'
+        '}'
+    )
+    [System.IO.File]::WriteAllLines($Path, [string[]]$lines, (New-Object System.Text.UTF8Encoding $false))
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -283,20 +331,11 @@ function New-AssessmentRunPlan {
     }
 
     $call = ConvertTo-CallOperatorCommand -EnginePath $EnginePath -ScriptArgument $arg
-    $encoded = ConvertTo-EncodedCommand $call
-    $hostArgs = New-GuiList
-    $hostArgs.Add('-NoProfile')
-    $hostArgs.Add('-NonInteractive')
-    $hostArgs.Add('-ExecutionPolicy')
-    $hostArgs.Add('Bypass')
-    $hostArgs.Add('-EncodedCommand')
-    $hostArgs.Add($encoded)
 
     return [pscustomobject]@{
         Exe = $PowerShellExe
         ArgumentList = $arg
         CallCommand = $call
-        ArgumentString = (ConvertTo-ProcessArgumentString $hostArgs)
         CsvPath = $csvPath
         CsvRows = $csvRows
         OutputDirectory = $OutputDirectory
@@ -369,11 +408,24 @@ if ($SelfTest) {
     Assert-GuiTest 'Engine path is sibling ps1' ([System.IO.Path]::GetFileName($engine) -eq 'Invoke-ComputerAccountSecurityAssessment.ps1')
     $plan = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp'
     Assert-GuiTest 'Single account uses -Account' (($plan.ArgumentList -contains '-Account') -and ($plan.ArgumentList -contains 'APP01$') -and -not $plan.CsvPath)
-    Assert-GuiTest 'Child uses EncodedCommand' ($plan.ArgumentString -match '-EncodedCommand' -and $plan.ArgumentString -notmatch '-File')
     Assert-GuiTest 'Call operator invokes the engine' ($plan.CallCommand.StartsWith('& ') -and $plan.CallCommand.Contains($engine) -and $plan.CallCommand.Contains("-Account 'APP01$'"))
-    $encTok = ($plan.ArgumentString -split ' ')[-1]
-    $decoded = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encTok))
-    Assert-GuiTest 'EncodedCommand round-trip' ($decoded -eq $plan.CallCommand)
+    $launchTmp = Join-Path ([IO.Path]::GetTempPath()) ('casa-selftest-launch-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    try {
+        Write-EngineLauncherFile -CallCommand $plan.CallCommand -Path $launchTmp
+        $launchSrc = [IO.File]::ReadAllText($launchTmp)
+        Assert-GuiTest 'Launcher has no param block' ($launchSrc -notmatch 'CmdletBinding' -and $launchSrc -notmatch '(?m)^param\(')
+        Assert-GuiTest 'Launcher calls the engine' ($launchSrc.Contains($plan.CallCommand))
+        $hostLine = ConvertTo-ProcessArgumentString @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', $launchTmp)
+        Assert-GuiTest 'Host -File switch is unquoted' ($hostLine -match '(^|\s)-File\s' -and $hostLine -notmatch '"-File"')
+    } finally {
+        if (Test-Path -LiteralPath $launchTmp) { Remove-Item -LiteralPath $launchTmp -Force -ErrorAction SilentlyContinue }
+    }
+    $cli = @'
+#< CLIXML
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Unexpected attribute 'CmdletBinding'._x000D__x000A_</S></Objs>
+'@
+    $cliLines = ConvertFrom-CliXmlErrorText $cli
+    Assert-GuiTest 'CLIXML errors are decoded' ($cliLines.Count -ge 1 -and $cliLines[0] -match 'CmdletBinding' -and $cliLines[0] -notmatch '<Objs')
     $planPrefill = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$' 'contoso.com' 'dc01')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -Domain 'contoso.com' -Server 'dc01'
     Assert-GuiTest 'Prefill domain still uses -Account' (($planPrefill.ArgumentList -contains '-Account') -and ($planPrefill.ArgumentList -contains '-Domain') -and -not $planPrefill.CsvPath)
     $plan2 = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$'), (New-QueueItem 'FILE01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -IncludeEvents $true -EventComputer @('dc01.contoso.com')
@@ -408,11 +460,12 @@ if ($SelfTest) {
     if (-not $src) { $src = Get-Content -LiteralPath $MyInvocation.MyCommand.Path -Raw }
     Assert-GuiTest 'STA relaunch does not exit the host' ($src -notmatch 'exit \$p\.ExitCode')
     Assert-GuiTest 'Splitter mins not set at construct' ($src -notmatch '\$splitTop\.Panel2MinSize = 220')
-    Assert-GuiTest 'No PowerShell stream-copy thread' ($src -notmatch ('Start-Stream' + 'CopyToFile') -and $src -match 'class CasaStreamCopy')
+    Assert-GuiTest 'No PowerShell stream-copy thread' ($src -notmatch ('Start-Stream' + 'CopyToFile'))
     Assert-GuiTest 'Unhandled exceptions are logged' ($src -match 'casa-gui-crash.log')
     Assert-GuiTest 'UI errors do not Stop the host' ($src -match "ErrorActionPreference = 'Continue'")
     Assert-GuiTest 'Never kill own PID' ($src -match '\$script:Proc\.Id -ne \$PID')
     Assert-GuiTest 'Engine stdout is not redirected' ($src -match 'RedirectStandardOutput = \$false')
+    Assert-GuiTest 'Engine stderr is not redirected' ($src -match 'RedirectStandardError = \$false')
     $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
     Assert-GuiTest 'Engine log is not a bind-breaking switch' (-not ($planLog.ArgumentList -contains '-EngineLogPath'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
@@ -479,34 +532,6 @@ try {
         try { [void][System.Windows.Forms.MessageBox]::Show($e.Exception.Message, 'GUI error', 'OK', 'Error') } catch { }
     })
 } catch { }
-$script:HaveStreamCopy = $false
-try {
-    if (-not ('CasaStreamCopy' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Text;
-using System.Threading;
-public static class CasaStreamCopy {
-    public static void Start(StreamReader reader, string path) {
-        Thread t = new Thread(delegate() {
-            try {
-                if (reader == null || string.IsNullOrEmpty(path)) return;
-                using (StreamWriter w = new StreamWriter(path, false, Encoding.UTF8)) {
-                    w.AutoFlush = true;
-                    string line;
-                    while ((line = reader.ReadLine()) != null) w.WriteLine(line);
-                }
-            } catch { }
-        });
-        t.IsBackground = true;
-        t.Start();
-    }
-}
-'@
-    }
-    $script:HaveStreamCopy = [bool]('CasaStreamCopy' -as [type])
-} catch { $script:HaveStreamCopy = $false }
 
 function Set-DoubleBuffered {
     param([System.Windows.Forms.Control]$Control)
@@ -1059,9 +1084,15 @@ function Show-AssessmentGui {
                 Write-UiLog "Assessment process exit code $ExitCode." 'ERROR'
                 $detail = $script:LastEngineError
                 if (-not $detail) {
-                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Copy both .ps1 files, then check the activity log. AD Users and Computers can be installed without the ActiveDirectory PowerShell module — in powershell.exe run: Get-Module -ListAvailable ActiveDirectory"
+                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Confirm the window subtitle is GUI v$($script:GuiVersion). Copy both .ps1 files, then check the activity log. AD Users and Computers can be installed without the ActiveDirectory PowerShell module — in powershell.exe run: Get-Module -ListAvailable ActiveDirectory"
                 }
-                [System.Windows.Forms.MessageBox]::Show($form, $detail, 'Assessment failed', 'OK', 'Error') | Out-Null
+                if ($detail -match '<Objs\b') {
+                    $decoded = ConvertFrom-CliXmlErrorText $detail
+                    if ($decoded.Count) { $detail = ($decoded -join [Environment]::NewLine) }
+                }
+                if ($detail.Length -gt 1200) { $detail = $detail.Substring(0, 1200) + '...' }
+                $detail = ("GUI {0}`r`n`r`n{1}" -f $script:GuiVersion, $detail)
+                [System.Windows.Forms.MessageBox]::Show($form, $detail, ("Assessment failed — GUI {0}" -f $script:GuiVersion), 'OK', 'Error') | Out-Null
             }
             if ($script:PlanCsvPath -and (Test-Path -LiteralPath $script:PlanCsvPath)) {
                 Remove-Item -LiteralPath $script:PlanCsvPath -ErrorAction SilentlyContinue
@@ -1086,11 +1117,11 @@ function Show-AssessmentGui {
                 $sr.Dispose()
             } finally { $fs.Dispose() }
             if ([string]::IsNullOrWhiteSpace($chunk)) { return }
-            foreach ($line in ($chunk -split "`r`n|`n")) {
-                if (-not $line) { continue }
-                if ($line -match '^#<\s*CLIXML') { continue }
+            $lines = ConvertFrom-CliXmlErrorText $chunk
+            if ($lines.Count -eq 0) { return }
+            $script:LastEngineError = ($lines | Select-Object -First 12) -join [Environment]::NewLine
+            foreach ($line in $lines) {
                 Write-UiLog $line 'ERROR'
-                $script:LastEngineError = $line
                 foreach ($q in $script:Queue) {
                     if ($q.Status -eq 'Running' -or $q.Status -eq 'Queued') { $q.Message = $line }
                 }
@@ -1157,7 +1188,7 @@ function Show-AssessmentGui {
             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
             $script:StdOutPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-out-$stamp.txt"
             $script:StdErrPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-err-$stamp.txt"
-            $script:CmdPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-run-$stamp.cmd"
+            $script:CmdPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-launch-$stamp.ps1"
             $script:LogOffset = 0
             $script:ErrOffset = 0
             $script:LastEngineError = ''
@@ -1181,27 +1212,30 @@ function Show-AssessmentGui {
                 Write-QueueCsv $plan.CsvRows $plan.CsvPath
                 $script:PlanCsvPath = $plan.CsvPath
             } else { $script:PlanCsvPath = '' }
+            Write-EngineLauncherFile -CallCommand $plan.CallCommand -Path $script:CmdPath
+            $hostArgs = New-GuiList
+            $hostArgs.Add('-NoProfile')
+            $hostArgs.Add('-NonInteractive')
+            $hostArgs.Add('-ExecutionPolicy')
+            $hostArgs.Add('Bypass')
+            $hostArgs.Add('-File')
+            $hostArgs.Add($script:CmdPath)
+            $argLine = ConvertTo-ProcessArgumentString $hostArgs
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
+            Write-UiLog $argLine
             Write-UiLog $plan.CallCommand
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $plan.Exe
-            $psi.Arguments = $plan.ArgumentString
+            $psi.Arguments = $argLine
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
-            # Do not redirect stdout: Write-Progress / host UI in the child
-            # plus a PowerShell scriptblock on a .NET thread can kill this session.
             $psi.RedirectStandardOutput = $false
-            $psi.RedirectStandardError = [bool]$script:HaveStreamCopy
-            if ($psi.RedirectStandardError) {
-                $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-            }
+            $psi.RedirectStandardError = $false
+            try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($engine) } catch { }
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             [void]$proc.Start()
-            if ($script:HaveStreamCopy -and $psi.RedirectStandardError) {
-                try { [CasaStreamCopy]::Start($proc.StandardError, $script:StdErrPath) } catch { }
-            }
             $script:Proc = $proc
             $btnRun.Enabled = $false
             $btnCancel.Enabled = $true
