@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.9'
+$script:GuiVersion = '3.0'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -512,6 +512,7 @@ if ($SelfTest) {
     Assert-GuiTest 'UI errors do not Stop the host' ($src -match "ErrorActionPreference = 'Continue'")
     Assert-GuiTest 'Never kill own PID' ($src -match '\$script:Proc\.Id -ne \$PID')
     Assert-GuiTest 'Engine stdout is not redirected' ($src -match 'RedirectStandardOutput = \$false')
+    Assert-GuiTest 'Engine stderr is not redirected' ($src -match 'RedirectStandardError = \$false')
     $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
     Assert-GuiTest 'Engine log is not a bind-breaking switch' (-not ($planLog.ArgumentList -contains '-EngineLogPath'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
@@ -1299,8 +1300,8 @@ function Show-AssessmentGui {
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $false
-            $psi.RedirectStandardError = $true
-            try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch { }
+            $psi.RedirectStandardError = $false
+            try { $psi.LoadUserProfile = $true } catch { }
             try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($engine) } catch { }
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
             try { $psi.EnvironmentVariables['CASA_ENGINE_JSON'] = $script:PlanJsonPath } catch { }

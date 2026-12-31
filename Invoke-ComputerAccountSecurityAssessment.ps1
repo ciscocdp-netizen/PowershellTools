@@ -171,6 +171,7 @@ $MaxCriticalObjects = [int]$script:CasaBind['MaxCriticalObjects']
 $PasswordAgeWarningDays = [int]$script:CasaBind['PasswordAgeWarningDays']
 $EventHours = [int]$script:CasaBind['EventHours']
 $MaxEventsPerHost = [int]$script:CasaBind['MaxEventsPerHost']
+$script:CasaLdap = $null
 # This script targets Windows PowerShell; live assessment uses RSAT and Windows event-log APIs.
 function Start-EngineLog {
     param([string]$Path)
@@ -394,6 +395,7 @@ function Find-AssessmentDomainController {
 }
 function Connect-AssessmentDirectory {
     param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
+    $script:CasaLdap = $null
     $attempts = New-List
     $specified = ([string]$PreferredServer).Trim().TrimStart('\')
     if ($specified -and $Account -and (Test-SameDirectoryHost $specified $Account)) {
@@ -456,8 +458,366 @@ function Connect-AssessmentDirectory {
         }
     }
     $detail = ($attempts -join ' | ')
+    Write-EngineStage "ADWS bind failed on every candidate. $detail"
+    $ldap = Connect-CasaLdap $PreferredServer $PreferredDomain $Account
+    if ($ldap) { return $ldap }
     Write-EngineStage "Directory bind failed on every candidate. $detail"
-    throw "Could not bind to Active Directory. Directory analysis needs a reachable domain controller (ADWS) that accepts this logon. A NetBIOS DC name often fails with 'rejected the client credentials'; retry uses the FQDN and the default logon domain. The assessed computer does not need to be online. Attempts: $detail"
+    throw "Could not bind to Active Directory. ADWS rejected this logon and LDAP/ADSI also failed. Directory analysis needs a DC that accepts this Windows logon. The assessed computer does not need to be online. Attempts: $detail"
+}
+function ConvertFrom-CasaDnToDns {
+    param([string]$DN)
+    if ([string]::IsNullOrWhiteSpace($DN)) { return '' }
+    $parts = New-List
+    foreach ($p in @($DN.Split(','))) {
+        $t = $p.Trim()
+        if ($t.Length -ge 4 -and $t.Substring(0,3) -ieq 'DC=') { $parts.Add($t.Substring(3)) }
+    }
+    return ($parts -join '.')
+}
+function Get-CasaHashProp {
+    param($Hash, [string]$Name)
+    if ($null -eq $Hash) { return $null }
+    if ($Hash.ContainsKey($Name)) { return $Hash[$Name] }
+    $lower = $Name.ToLowerInvariant()
+    foreach ($k in @($Hash.Keys)) {
+        if (([string]$k) -eq $Name -or ([string]$k).ToLowerInvariant() -eq $lower) { return $Hash[$k] }
+    }
+    return $null
+}
+function ConvertFrom-CasaFileTime {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    try {
+        if ($Value -is [datetime]) { return $Value }
+        $n = [int64]0
+        if ($Value.PSObject.Properties['HighPart'] -and $Value.PSObject.Properties['LowPart']) {
+            $n = ([int64][int]$Value.HighPart -shl 32) -bor [uint32][int]$Value.LowPart
+        } else { $n = [int64]$Value }
+        if ($n -le 0) { return $null }
+        return [DateTime]::FromFileTime($n)
+    } catch { return $null }
+}
+function ConvertFrom-CasaSearchResult {
+    param($Result)
+    $h = @{}
+    foreach ($name in $Result.Properties.PropertyNames) {
+        $c = $Result.Properties[$name]
+        if ($null -eq $c -or $c.Count -eq 0) { continue }
+        if ($c.Count -eq 1) { $h[[string]$name] = $c[0] }
+        else {
+            $arr = New-Object object[] $c.Count
+            $c.CopyTo($arr, 0)
+            $h[[string]$name] = $arr
+        }
+    }
+    return $h
+}
+function New-CasaDirectoryEntry {
+    param([string]$Path)
+    $e = New-Object System.DirectoryServices.DirectoryEntry($Path)
+    [void]$e.NativeObject
+    return $e
+}
+function Search-CasaLdap {
+    param([string]$SearchBase, [string]$Filter, [string[]]$Properties, [int]$Limit = 0, [string]$Scope = 'Subtree')
+    if (-not $script:CasaLdap) { throw 'LDAP session is not connected.' }
+    $base = $SearchBase
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $script:CasaLdap.RootDn }
+    $root = New-Object System.DirectoryServices.DirectoryEntry($script:CasaLdap.Prefix + $base)
+    $ds = New-Object System.DirectoryServices.DirectorySearcher($root, $Filter)
+    $ds.PageSize = 200
+    if ($Scope -ieq 'Base') { $ds.SearchScope = [System.DirectoryServices.SearchScope]::Base }
+    elseif ($Scope -ieq 'OneLevel') { $ds.SearchScope = [System.DirectoryServices.SearchScope]::OneLevel }
+    else { $ds.SearchScope = [System.DirectoryServices.SearchScope]::Subtree }
+    if ($Limit -gt 0) { $ds.SizeLimit = $Limit }
+    foreach ($p in @($Properties)) {
+        if ($p) { [void]$ds.PropertiesToLoad.Add($p) }
+    }
+    $needSd = $false
+    foreach ($p in @($Properties)) { if ($p -and ($p -ieq 'nTSecurityDescriptor')) { $needSd = $true } }
+    if ($needSd) {
+        $ds.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl -bor [System.DirectoryServices.SecurityMasks]::Owner -bor [System.DirectoryServices.SecurityMasks]::Group
+    }
+    $col = $null
+    $out = New-List
+    try {
+        $col = $ds.FindAll()
+        foreach ($item in $col) { $out.Add((ConvertFrom-CasaSearchResult $item)) }
+    } finally {
+        try { if ($col) { $col.Dispose() } } catch { }
+        try { $root.Dispose() } catch { }
+        try { $ds.Dispose() } catch { }
+    }
+    return ,$out
+}
+function Connect-CasaLdap {
+    param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
+    Write-EngineStage 'ADWS rejected this logon. Trying LDAP/ADSI with the current Windows logon...'
+    $hosts = New-List
+    foreach ($n in @(Get-DirectoryServerCandidates $PreferredServer $Account $PreferredDomain)) {
+        if ($n) { $hosts.Add($n) }
+    }
+    if ($PreferredDomain) { $hosts.Add($PreferredDomain) }
+    try {
+        $cur = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+        if ($cur -and $cur.PdcRoleOwner -and $cur.PdcRoleOwner.Name) { $hosts.Add([string]$cur.PdcRoleOwner.Name) }
+        if ($cur -and $cur.Name) { $hosts.Add([string]$cur.Name) }
+    } catch {
+        Write-EngineStage ("Domain.GetCurrentDomain failed: " + $_.Exception.Message)
+    }
+    $hosts.Add('')
+    $seen = @{}
+    foreach ($h in $hosts) {
+        $name = [string]$h
+        $key = $name.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $rootDsePath = if ($name) { "LDAP://$name/RootDSE" } else { 'LDAP://RootDSE' }
+        Write-EngineStage "Trying LDAP $rootDsePath..."
+        try {
+            $r = New-CasaDirectoryEntry $rootDsePath
+            $dn = [string]$r.Properties['defaultNamingContext'][0]
+            $dnsHost = ''
+            $forestDn = ''
+            try { $dnsHost = [string]$r.Properties['dnsHostName'][0] } catch { }
+            try { $forestDn = [string]$r.Properties['rootDomainNamingContext'][0] } catch { }
+            try { $r.Dispose() } catch { }
+            if ([string]::IsNullOrWhiteSpace($dn)) { throw 'RootDSE defaultNamingContext was empty.' }
+            $ldapHost = $name
+            if ([string]::IsNullOrWhiteSpace($ldapHost)) { $ldapHost = $dnsHost }
+            if ([string]::IsNullOrWhiteSpace($ldapHost)) { $ldapHost = ConvertFrom-CasaDnToDns $dn }
+            $prefix = "LDAP://$ldapHost/"
+            $domainEntry = New-CasaDirectoryEntry ($prefix + $dn)
+            $sidBytes = $null
+            try { $sidBytes = [byte[]]$domainEntry.Properties['objectSid'][0] } catch { }
+            try { $domainEntry.Dispose() } catch { }
+            $sid = Get-SidString $sidBytes
+            if (-not $sid) { throw 'Domain objectSid was not returned over LDAP.' }
+            $dnsRoot = ConvertFrom-CasaDnToDns $dn
+            $forestDns = ConvertFrom-CasaDnToDns $forestDn
+            if ([string]::IsNullOrWhiteSpace($forestDns)) { $forestDns = $dnsRoot }
+            $netbios = [string]$env:USERDOMAIN
+            if ([string]::IsNullOrWhiteSpace($netbios)) { $netbios = (Get-DirectoryHostKey $ldapHost) }
+            $script:CasaLdap = @{
+                Server = $ldapHost
+                Prefix = $prefix
+                RootDn = $dn
+                DomainSid = $sid
+            }
+            $domainObj = [pscustomobject]@{
+                DNSRoot = $dnsRoot
+                NetBIOSName = $netbios
+                DistinguishedName = $dn
+                DomainSID = $sid
+                DomainMode = 'Unknown (LDAP)'
+                Forest = $forestDns
+                PDCEmulator = $ldapHost
+            }
+            if ($PreferredDomain -and $PreferredDomain -ine $dnsRoot -and $PreferredDomain -ine $netbios) {
+                throw "LDAP domain '$dnsRoot' does not match requested domain '$PreferredDomain'."
+            }
+            Add-Coverage 'Directory connection' 'Complete' $ldapHost "LDAP/ADSI bind after ADWS rejected credentials. Domain=$dnsRoot; naming context=$dn. The assessed computer does not need to be online."
+            Write-EngineStage "LDAP bind succeeded on $ldapHost ($dnsRoot)."
+            return [pscustomobject]@{ DC = $ldapHost; Domain = $domainObj }
+        } catch {
+            Write-EngineStage "LDAP $rootDsePath failed: $($_.Exception.Message)"
+        }
+    }
+    return $null
+}
+function Get-CasaLdapComputer {
+    param($Lookup, [string[]]$Properties)
+    $filter = ''
+    $base = $script:CasaLdap.RootDn
+    if ($Lookup.LdapFilter) { $filter = $Lookup.LdapFilter }
+    elseif ($Lookup.Identity) {
+        $id = [string]$Lookup.Identity
+        if (Test-IsDistinguishedName $id) {
+            $filter = '(objectClass=computer)'
+            $base = $id
+        } elseif (Test-IsSid $id) {
+            $esc = ConvertTo-LdapFilterEscape $id
+            $filter = "(&(objectClass=computer)(objectSid=$id))"
+        } elseif (Test-IsGuid $id) {
+            $filter = "(&(objectClass=computer)(objectGUID=$id))"
+        } else {
+            $esc = ConvertTo-LdapFilterEscape $id
+            $filter = "(&(objectClass=computer)(sAMAccountName=$esc))"
+        }
+    } else { throw 'Computer lookup has no identity or LDAP filter.' }
+    $props = @('sAMAccountName','distinguishedName','objectSid','dNSHostName','operatingSystem','operatingSystemVersion','pwdLastSet','lastLogonTimestamp','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','msDS-AllowedToDelegateTo','msDS-AllowedToActOnBehalfOfOtherIdentity','msDS-SupportedEncryptionTypes','sIDHistory','description','msDS-KeyCredentialLink','cn','name','objectClass','nTSecurityDescriptor')
+    foreach ($p in @($Properties)) { if ($p) { $props += $p } }
+    $scope = if (Test-IsDistinguishedName ([string]$Lookup.Identity)) { 'Base' } else { 'Subtree' }
+    $rows = @(Search-CasaLdap $base $filter $props 5 $scope)
+    if ($rows.Count -eq 0) { throw "Computer not found using $filter." }
+    if ($rows.Count -gt 1 -and -not (Test-IsDistinguishedName ([string]$Lookup.Identity))) { throw "Computer lookup matched $($rows.Count) objects; use SAM, SID, GUID or DN." }
+    $h = $rows[0]
+    $uac = 0
+    try { $uac = [int](Get-CasaHashProp $h 'userAccountControl') } catch { $uac = 0 }
+    $sid = Get-SidString (Get-CasaHashProp $h 'objectSid')
+    $sam = [string](Get-CasaHashProp $h 'sAMAccountName')
+    $rbcdRaw = Get-CasaHashProp $h 'msDS-AllowedToActOnBehalfOfOtherIdentity'
+    $rbcdSids = @()
+    if ($rbcdRaw) {
+        $sd = ConvertTo-AdSecurity $rbcdRaw
+        if ($sd) {
+            try {
+                foreach ($ace in @($sd.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))) {
+                    $s = Get-SidString $ace.IdentityReference
+                    if ($s) { $rbcdSids += $s }
+                }
+            } catch { }
+        }
+    }
+    $keyCred = Get-CasaHashProp $h 'msDS-KeyCredentialLink'
+    $computer = [pscustomobject]@{
+        Name = [string](Get-CasaHashProp $h 'name')
+        SamAccountName = $sam
+        SID = $sid
+        DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName')
+        DNSHostName = [string](Get-CasaHashProp $h 'dNSHostName')
+        OperatingSystem = [string](Get-CasaHashProp $h 'operatingSystem')
+        OperatingSystemVersion = [string](Get-CasaHashProp $h 'operatingSystemVersion')
+        PasswordLastSet = (ConvertFrom-CasaFileTime (Get-CasaHashProp $h 'pwdLastSet'))
+        LastLogonDate = (ConvertFrom-CasaFileTime (Get-CasaHashProp $h 'lastLogonTimestamp'))
+        whenCreated = (Get-CasaHashProp $h 'whenCreated')
+        whenChanged = (Get-CasaHashProp $h 'whenChanged')
+        userAccountControl = $uac
+        Enabled = (($uac -band 0x2) -eq 0)
+        primaryGroupID = (Get-CasaHashProp $h 'primaryGroupID')
+        ServicePrincipalName = (Get-CasaHashProp $h 'servicePrincipalName')
+        TrustedForDelegation = (($uac -band 0x80000) -ne 0)
+        TrustedToAuthForDelegation = (($uac -band 0x1000000) -ne 0)
+        'msDS-AllowedToDelegateTo' = (Get-CasaHashProp $h 'msDS-AllowedToDelegateTo')
+        PrincipalsAllowedToDelegateToAccount = $rbcdSids
+        'msDS-SupportedEncryptionTypes' = (Get-CasaHashProp $h 'msDS-SupportedEncryptionTypes')
+        SIDHistory = (Get-CasaHashProp $h 'sIDHistory')
+        Description = [string](Get-CasaHashProp $h 'description')
+        'msDS-KeyCredentialLink' = $keyCred
+        nTSecurityDescriptor = (Get-CasaHashProp $h 'nTSecurityDescriptor')
+        ObjectClass = (Get-CasaHashProp $h 'objectClass')
+    }
+    return [pscustomobject]@{ Computer = $computer; Dropped = @() }
+}
+function Get-CasaLdapObject {
+    param([string]$DN, [string[]]$Properties)
+    $props = @('distinguishedName','objectClass','nTSecurityDescriptor','name','objectSid','sAMAccountName')
+    foreach ($p in @($Properties)) { if ($p) { $props += $p } }
+    $rows = @(Search-CasaLdap $DN '(objectClass=*)' $props 1 'Base')
+    if ($rows.Count -eq 0) { throw "LDAP object not found: $DN" }
+    $h = $rows[0]
+    $o = [pscustomobject]@{
+        DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName')
+        ObjectClass = (Get-CasaHashProp $h 'objectClass')
+        nTSecurityDescriptor = (Get-CasaHashProp $h 'nTSecurityDescriptor')
+        Name = [string](Get-CasaHashProp $h 'name')
+        SID = (Get-SidString (Get-CasaHashProp $h 'objectSid'))
+        SamAccountName = [string](Get-CasaHashProp $h 'sAMAccountName')
+    }
+    foreach ($p in @($Properties)) {
+        if ($p -and -not $o.PSObject.Properties[$p]) {
+            $o | Add-Member -NotePropertyName $p -NotePropertyValue (Get-CasaHashProp $h $p)
+        }
+    }
+    return $o
+}
+function New-CasaLdapGroupFromDirectoryEntry {
+    param($Entry)
+    $sid = Get-SidString ([byte[]]$Entry.Properties['objectSid'][0])
+    $gt = 0
+    try { $gt = [int]$Entry.Properties['groupType'][0] } catch { }
+    return [pscustomobject]@{
+        Name = [string]$Entry.Properties['name'][0]
+        SamAccountName = [string]$Entry.Properties['sAMAccountName'][0]
+        SID = $sid
+        DistinguishedName = [string]$Entry.Properties['distinguishedName'][0]
+        GroupCategory = $(if ($gt -lt 0) { 'Security' } else { 'Distribution' })
+        GroupScope = 'Unknown'
+    }
+}
+function Get-CasaLdapGroup {
+    param([string]$Identity)
+    if (Test-IsSid $Identity) {
+        $de = $null
+        try {
+            $de = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + '<SID=' + $Identity + '>')
+            return (New-CasaLdapGroupFromDirectoryEntry $de)
+        } catch { }
+        finally { try { if ($de) { $de.Dispose() } } catch { } }
+    }
+    $filter = ''
+    $base = $script:CasaLdap.RootDn
+    $scope = 'Subtree'
+    if (Test-IsDistinguishedName $Identity) { $filter = '(objectClass=group)'; $base = $Identity; $scope = 'Base' }
+    else {
+        $esc = ConvertTo-LdapFilterEscape $Identity
+        $filter = "(&(objectClass=group)(|(sAMAccountName=$esc)(cn=$esc)))"
+    }
+    $rows = @()
+    try { $rows = @(Search-CasaLdap $base $filter @('name','sAMAccountName','objectSid','distinguishedName','groupType','objectClass') 3 $scope) } catch { $rows = @() }
+    if ($rows.Count -eq 0) { throw "Group not found: $Identity" }
+    $h = $rows[0]
+    $gt = 0
+    try { $gt = [int](Get-CasaHashProp $h 'groupType') } catch { }
+    return [pscustomobject]@{
+        Name = [string](Get-CasaHashProp $h 'name')
+        SamAccountName = [string](Get-CasaHashProp $h 'sAMAccountName')
+        SID = (Get-SidString (Get-CasaHashProp $h 'objectSid'))
+        DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName')
+        GroupCategory = $(if ($gt -lt 0) { 'Security' } else { 'Distribution' })
+        GroupScope = 'Unknown'
+    }
+}
+function Get-CasaLdapDirectGroups {
+    param($Computer)
+    $out = New-List
+    $dn = [string]$Computer.DistinguishedName
+    $hrows = @(Search-CasaLdap $dn '(objectClass=*)' @('memberOf','primaryGroupID','distinguishedName') 1 'Base')
+    $memberOf = @()
+    if ($hrows.Count) { $memberOf = @((Get-CasaHashProp $hrows[0] 'memberOf') | Where-Object { $_ }) }
+    foreach ($gdn in $memberOf) {
+        try { $out.Add((Get-CasaLdapGroup ([string]$gdn))) } catch { }
+    }
+    return ,$out
+}
+function Get-CasaLdapTokenGroups {
+    param($Computer)
+    $out = New-List
+    $de = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + $Computer.DistinguishedName)
+    try {
+        $de.RefreshCache(@('tokenGroups'))
+        foreach ($raw in @($de.Properties['tokenGroups'])) {
+            $sid = Get-SidString $raw
+            if (-not $sid) { continue }
+            try { $out.Add((Get-CasaLdapGroup $sid)) } catch {
+                $out.Add([pscustomobject]@{ Name = $sid; SamAccountName = ''; SID = $sid; DistinguishedName = ''; GroupCategory = 'Security'; GroupScope = 'Unknown' })
+            }
+        }
+    } finally { try { $de.Dispose() } catch { } }
+    return ,$out
+}
+function Get-CasaDirectoryGroup {
+    param([string]$Identity, [string]$DC)
+    if ($script:CasaLdap) { return (Get-CasaLdapGroup $Identity) }
+    return (Get-ADGroup -Identity $Identity -Server $DC -ErrorAction Stop)
+}
+function Get-CasaLdapTrusts {
+    $out = New-List
+    $rows = @(Search-CasaLdap ('CN=System,' + $script:CasaLdap.RootDn) '(objectClass=trustedDomain)' @('name','trustDirection','trustAttributes','trustType','flatName') 200)
+    foreach ($h in $rows) {
+        $name = [string](Get-CasaHashProp $h 'name')
+        $dir = Get-CasaHashProp $h 'trustDirection'
+        $out.Add([pscustomobject]@{
+            Name = $name
+            Direction = $dir
+            IntraForest = $false
+            ForestTransitive = $false
+            SelectiveAuthentication = $false
+            SIDFilteringQuarantined = $false
+            SIDFilteringForestAware = $false
+        })
+    }
+    return ,$out
 }
 function Test-IsSid {
     param([string]$Value)
@@ -595,6 +955,7 @@ function ConvertTo-ComputerLookup {
 }
 function Get-AdComputerWithPropertyFallback {
     param($Lookup,[string]$DC,[string[]]$Properties)
+    if ($script:CasaLdap) { return (Get-CasaLdapComputer $Lookup $Properties) }
     $attempt = New-Object 'System.Collections.Generic.List[string]'
     foreach ($p in @($Properties)) { if ($p) { [void]$attempt.Add($p) } }
     $dropped = New-List
@@ -870,7 +1231,8 @@ function Read-BaseAcl {
     param([string]$DN,[string]$Scope,[string]$DC)
     if ($script:seenAcl.ContainsKey($DN)) { return }
     try {
-        $o=Get-ADObject -Identity $DN -Server $DC -Properties nTSecurityDescriptor -ErrorAction Stop
+        if ($script:CasaLdap) { $o = Get-CasaLdapObject $DN @('nTSecurityDescriptor','objectClass','distinguishedName') }
+        else { $o=Get-ADObject -Identity $DN -Server $DC -Properties nTSecurityDescriptor -ErrorAction Stop }
         Add-AclObject $o $Scope
     } catch { $script:aclUnavailable++; Add-Problem 'Object ACL' $DN $_.Exception.Message }
 }
@@ -879,8 +1241,21 @@ function Read-AclScope {
     $count=0; $before=$script:aclUnavailable
     Write-EngineStage "ACL scan starting: $Label (cap $Limit)..."
     try {
+        if ($script:CasaLdap) {
+            $objects = @(Search-CasaLdap $Root $Filter @('distinguishedName','objectClass','nTSecurityDescriptor') ($Limit + 1))
+            $mapped = New-List
+            foreach ($h in $objects) {
+                $mapped.Add([pscustomobject]@{
+                    DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName')
+                    ObjectClass = (Get-CasaHashProp $h 'objectClass')
+                    nTSecurityDescriptor = (Get-CasaHashProp $h 'nTSecurityDescriptor')
+                })
+            }
+            $objects = @($mapped)
+        } else {
         # Select-Object -First stops the pipeline. ResultSetSize throws instead of truncating.
         $objects = @(Get-ADObject -LDAPFilter $Filter -SearchBase $Root -SearchScope Subtree -Server $DC -Properties nTSecurityDescriptor -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($Limit + 1))
+        }
         $truncated = $objects.Count -gt $Limit
         $toProcess = if ($truncated) { @($objects | Select-Object -First $Limit) } else { $objects }
         Write-EngineStage "ACL scan: $Label returned $($objects.Count) directory objects; processing $([Math]::Min($objects.Count, $Limit))."
@@ -1134,7 +1509,7 @@ function Invoke-Assessment {
         $directSids=@{}
         $directOk=$false
         try {
-            $dirGroups=@(Get-ADPrincipalGroupMembership -Identity $computer -Server $dc -ErrorAction Stop)
+            $dirGroups= if ($script:CasaLdap) { @(Get-CasaLdapDirectGroups $computer) } else { @(Get-ADPrincipalGroupMembership -Identity $computer -Server $dc -ErrorAction Stop) }
             foreach ($g in $dirGroups) {
                 $gsid=Get-SidString $g.SID
                 if (-not $gsid) { continue }
@@ -1150,7 +1525,7 @@ function Invoke-Assessment {
             Add-Coverage 'Direct groups' 'Complete' $dc "$($dirGroups.Count) groups returned, including primary group when reported."
         } catch { Add-Problem 'Direct groups' $dc $_.Exception.Message }
         try {
-            $authGroups=@(Get-ADAccountAuthorizationGroup -Identity $computer -Server $dc -ErrorAction Stop)
+            $authGroups= if ($script:CasaLdap) { @(Get-CasaLdapTokenGroups $computer) } else { @(Get-ADAccountAuthorizationGroup -Identity $computer -Server $dc -ErrorAction Stop) }
             foreach ($g in $authGroups) {
                 $gsid=Get-SidString $g.SID
                 if (-not $gsid) { continue }
@@ -1168,7 +1543,7 @@ function Invoke-Assessment {
         $primarySid="$domainSid-$($computer.primaryGroupID)"
         if (-not $script:principals.ContainsKey($primarySid)) {
             try {
-                $pg=Get-ADGroup -Identity $primarySid -Server $dc -ErrorAction Stop
+                $pg=Get-CasaDirectoryGroup $primarySid $dc
                 Add-Principal $primarySid $pg.Name $(if(Test-IsBroadSid $primarySid $domainSid){'Broad'}else{'Primary security group'}) $pg.DistinguishedName
                 if (-not @($script:groups | Where-Object SID -eq $primarySid).Count) {
                     $script:groups.Add([pscustomobject][ordered]@{Name=$pg.Name;SID=$primarySid;Membership='Primary (explicit lookup)';Category='Security';Scope=$pg.GroupScope;DistinguishedName=$pg.DistinguishedName})
@@ -1214,7 +1589,27 @@ function Invoke-Assessment {
         if ($IncludeDomainWideScan) {
             Write-EngineStage "Domain-wide RBCD scan (up to $MaxRelationshipObjects computers). This can take minutes on a large domain..."
             try {
+                if ($script:CasaLdap) {
+                    $rbcdMaps = @(Search-CasaLdap $root '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' @('distinguishedName','msDS-AllowedToActOnBehalfOfOtherIdentity') ($MaxRelationshipObjects+1))
+                    $rbcd = New-List
+                    foreach ($h in $rbcdMaps) {
+                        $raw = Get-CasaHashProp $h 'msDS-AllowedToActOnBehalfOfOtherIdentity'
+                        $sids = @()
+                        $sd = ConvertTo-AdSecurity $raw
+                        if ($sd) {
+                            try {
+                                foreach ($ace in @($sd.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))) {
+                                    $s = Get-SidString $ace.IdentityReference
+                                    if ($s) { $sids += $s }
+                                }
+                            } catch { }
+                        }
+                        $rbcd.Add([pscustomobject]@{ DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName'); PrincipalsAllowedToDelegateToAccount = $sids })
+                    }
+                    $rbcd = @($rbcd)
+                } else {
                 $rbcd=@(Get-ADComputer -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToDelegateToAccount -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
+                }
                 Write-EngineStage "RBCD query returned $($rbcd.Count) computer object(s)."
                 $unresolved=0
                 foreach ($t in @($rbcd | Select-Object -First $MaxRelationshipObjects)) {
@@ -1232,7 +1627,27 @@ function Invoke-Assessment {
             } catch { Add-Problem 'RBCD computer policies' $root $_.Exception.Message }
             Write-EngineStage "Domain-wide gMSA retrieval-policy scan (up to $MaxRelationshipObjects accounts)..."
             try {
+                if ($script:CasaLdap) {
+                    $gmsaMaps = @(Search-CasaLdap $root '(objectClass=msDS-GroupManagedServiceAccount)' @('sAMAccountName','msDS-GroupMSAMembership') ($MaxRelationshipObjects+1))
+                    $gmsas = New-List
+                    foreach ($h in $gmsaMaps) {
+                        $raw = Get-CasaHashProp $h 'msDS-GroupMSAMembership'
+                        $sids = @()
+                        $sd = ConvertTo-AdSecurity $raw
+                        if ($sd) {
+                            try {
+                                foreach ($ace in @($sd.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))) {
+                                    $s = Get-SidString $ace.IdentityReference
+                                    if ($s) { $sids += $s }
+                                }
+                            } catch { }
+                        }
+                        $gmsas.Add([pscustomobject]@{ SamAccountName = [string](Get-CasaHashProp $h 'sAMAccountName'); Enabled = $true; PrincipalsAllowedToRetrieveManagedPassword = $sids })
+                    }
+                    $gmsas = @($gmsas)
+                } else {
                 $gmsas=@(Get-ADServiceAccount -LDAPFilter '(objectClass=msDS-GroupManagedServiceAccount)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToRetrieveManagedPassword -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
+                }
                 Write-EngineStage "gMSA query returned $($gmsas.Count) account(s)."
                 $unresolved=0
                 foreach ($t in @($gmsas | Select-Object -First $MaxRelationshipObjects)) {
@@ -1259,7 +1674,8 @@ function Invoke-Assessment {
             $quota=$null
             foreach ($qn in @('ms-DS-MachineAccountQuota','msDS-MachineAccountQuota')) {
                 try {
-                    $quotaObj=Get-ADObject -Identity $root -Server $dc -Properties $qn -ErrorAction Stop
+                    if ($script:CasaLdap) { $quotaObj = Get-CasaLdapObject $root @($qn) }
+                    else { $quotaObj=Get-ADObject -Identity $root -Server $dc -Properties $qn -ErrorAction Stop }
                     $qp=$quotaObj.PSObject.Properties[$qn]
                     if ($qp) { $quota=$qp.Value }
                     break
@@ -1277,7 +1693,7 @@ function Invoke-Assessment {
             }
         } catch { Add-Problem 'Machine account quota' $root $_.Exception.Message }
         try {
-            $trusts=@(Get-ADTrust -Filter * -Server $dc -ErrorAction Stop)
+            $trusts= if ($script:CasaLdap) { @(Get-CasaLdapTrusts) } else { @(Get-ADTrust -Filter * -Server $dc -ErrorAction Stop) }
             foreach ($t in $trusts) {
                 $script:context.Add([pscustomobject][ordered]@{Type='Trust';Name=$t.Name;Detail="Direction=$($t.Direction); IntraForest=$($t.IntraForest); ForestTransitive=$($t.ForestTransitive); SelectiveAuthentication=$($t.SelectiveAuthentication); SIDFilteringQuarantined=$($t.SIDFilteringQuarantined); SIDFilteringForestAware=$($t.SIDFilteringForestAware)"})
             }
@@ -1296,15 +1712,18 @@ function Invoke-Assessment {
         $criticalRids=@(512,516,520,526)
         $isForestRoot = $false
         try {
+            if ($script:CasaLdap) { $isForestRoot = ($domainName -ieq $domainObj.Forest) }
+            else {
             $forestObj = Get-ADForest -Server $dc -ErrorAction Stop
             $isForestRoot = ($domainName -ieq $forestObj.RootDomain) -or ($domainName -ieq $forestObj.Name)
+            }
         } catch {
             $isForestRoot = ($domainName -ieq $domainObj.Forest)
         }
         if ($isForestRoot) { $criticalRids+=@(518,519,527) }
         foreach ($rid in $criticalRids) {
             try {
-                $g=Get-ADGroup -Identity "$domainSid-$rid" -Server $dc -ErrorAction Stop
+                $g=Get-CasaDirectoryGroup "$domainSid-$rid" $dc
                 Read-BaseAcl $g.DistinguishedName 'Privileged domain group' $dc
             } catch {
                 # Some RIDs exist only in the forest root or newer schemas. Do not hide missing coverage.
@@ -1313,7 +1732,7 @@ function Invoke-Assessment {
         }
         foreach ($builtin in $builtinPriv) {
             try {
-                $g=Get-ADGroup -Identity $builtin -Server $dc -ErrorAction Stop
+                $g=Get-CasaDirectoryGroup $builtin $dc
                 Read-BaseAcl $g.DistinguishedName 'Builtin privileged group' $dc
             } catch { Add-Coverage 'Privileged group ACL' 'Partial' $builtin $_.Exception.Message }
         }
@@ -1379,7 +1798,12 @@ function Invoke-Assessment {
         Add-Coverage 'Other resource ACLs' 'Not run' 'Destination systems' 'Other local groups, NTFS, SMB, databases, applications and effective resource access require separate authorized review.'
         if ($IncludeCertificateTemplates) {
             try {
+                if ($script:CasaLdap) {
+                    $r = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + 'RootDSE')
+                    try { $config = [string]$r.Properties['configurationNamingContext'][0] } finally { try { $r.Dispose() } catch { } }
+                } else {
                 $config=(Get-ADRootDSE -Server $dc -ErrorAction Stop).configurationNamingContext
+                }
                 $templateBase="CN=Certificate Templates,CN=Public Key Services,CN=Services,$config"
                 # ACL inventory only: enrollment/autoenrollment and template control entries.
                 Read-AclScope $templateBase '(objectClass=pKICertificateTemplate)' $MaxCriticalObjects 'Certificate template directory ACLs' $dc
@@ -1497,6 +1921,9 @@ if ($SelfTest) {
     Assert-Test 'FQDN keeps dotted name' ((Get-DirectoryServerFqdn 'DC01.contoso.com' 'contoso.com') -eq 'DC01.contoso.com')
     $keepFqdn = @(Get-DirectoryServerCandidates 'DC01' 'APP01$' 'contoso.com')
     Assert-Test 'FQDN candidate added' ($keepFqdn -contains 'DC01.contoso.com')
+    Assert-Test 'DN to DNS' ((ConvertFrom-CasaDnToDns 'OU=Servers,DC=OMI,DC=COM') -eq 'OMI.COM')
+    $hashProp = @{ sAMAccountName = 'APP01$'; useraccountcontrol = 4096 }
+    Assert-Test 'LDAP hash prop case' ([string](Get-CasaHashProp $hashProp 'sAMAccountName') -eq 'APP01$' -and [int](Get-CasaHashProp $hashProp 'userAccountControl') -eq 4096)
     $adwsErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'Unable to contact the server. This is because this server does not exist, it is currently down, or it does not have the Active Directory Web Services running.' } }
     Assert-Test 'ADWS error detector' (Test-AdwsContactError $adwsErr)
     $credErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'The server has rejected the client credentials.' } }
