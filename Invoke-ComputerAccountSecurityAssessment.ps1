@@ -702,7 +702,7 @@ function Read-BaseAcl {
 function Read-AclScope {
     param([string]$Root,[string]$Filter,[int]$Limit,[string]$Label,[string]$DC)
     $count=0; $before=$script:aclUnavailable
-    Write-EngineStage "ACL scan starting: $Label (cap $Limit)…"
+    Write-EngineStage "ACL scan starting: $Label (cap $Limit)..."
     try {
         # Select-Object -First stops the pipeline. ResultSetSize throws instead of truncating.
         $objects = @(Get-ADObject -LDAPFilter $Filter -SearchBase $Root -SearchScope Subtree -Server $DC -Properties nTSecurityDescriptor -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($Limit + 1))
@@ -712,7 +712,7 @@ function Read-AclScope {
         foreach ($obj in $toProcess) {
             $count++
             if ($count % 50 -eq 0) {
-                Write-EngineStage "ACL scan: $Label — $count / $Limit"
+                Write-EngineStage "ACL scan: $Label - $count / $Limit"
                 Write-SafeProgress -Id 2 -Activity "ACL scan: $Label" -Status "$count objects processed (cap $Limit)" -PercentComplete ([Math]::Min(99,100*$count/$Limit))
             }
             Add-AclObject $obj $Label
@@ -777,7 +777,7 @@ function Read-AccountEvents {
                 foreach ($v in $vals) {
                     if (-not $v) { continue }
                     $literal=Get-XPathLiteral $v
-                    $expr="*[System[($idExpr) and TimeCreated[timediff(@SystemTime) <= $windowMs]]] and *[EventData[Data[@Name='$f']=$literal]]"
+                    $expr = '*[System[(' + $idExpr + ') and TimeCreated[timediff(@SystemTime) <= ' + $windowMs + ']]] and *[EventData[Data[@Name=''' + $f + ''']=' + $literal + ']]'
                     $sel = $queryDoc.CreateElement('Select')
                     $sel.SetAttribute('Path','Security')
                     $sel.InnerText = $expr
@@ -788,10 +788,10 @@ function Read-AccountEvents {
             $count=0
             $seenRecords=@{}
             try {
-                Write-EngineStage "Security log query on $hostName — $($g.Name)…"
+                Write-EngineStage "Security log query on $hostName - $($g.Name)..."
                 # Retention/audit completeness cannot be inferred even with a successful query.
                 $records=@(Get-WinEvent -ComputerName $hostName -FilterXml $query -MaxEvents ($MaxEventsPerHost+1) -ErrorAction Stop)
-                Write-EngineStage "Security log query on $hostName — $($g.Name) returned $($records.Count) event(s)."
+                Write-EngineStage "Security log query on $hostName - $($g.Name) returned $($records.Count) event(s)."
                 foreach ($record in $records) {
                     $count++
                     if ($count -gt $MaxEventsPerHost) { break }
@@ -871,7 +871,7 @@ function Invoke-Assessment {
     $dc=''; $domainName=$RequestedDomain; $identity=$RequestedAccount
     [void](New-Item -Path $Folder -ItemType Directory -Force)
     try {
-        Write-EngineStage $(if ($RequestedServer) { "Connecting to directory server $RequestedServer…" } else { 'Discovering a directory server…' })
+        Write-EngineStage $(if ($RequestedServer) { "Connecting to directory server $RequestedServer..." } else { 'Discovering a directory server...' })
         if ($RequestedServer) {
             $dc=$RequestedServer
         } else {
@@ -890,7 +890,7 @@ function Invoke-Assessment {
         $root=[string]$domainObj.DistinguishedName
         $domainSid=Get-SidString $domainObj.DomainSID
         Add-Coverage 'Directory connection' 'Complete' $dc "Domain=$domainName; naming context=$root"
-        Write-EngineStage "Connected to $dc ($domainName). Reading account configuration…"
+        Write-EngineStage "Connected to $dc ($domainName). Reading account configuration..."
         Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Status 'Account configuration' -PercentComplete 10
         $lookup = ConvertTo-ComputerLookup $RequestedAccount $domainObj
         $props=@('DNSHostName','OperatingSystem','OperatingSystemVersion','PasswordLastSet','LastLogonDate','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo','PrincipalsAllowedToDelegateToAccount','msDS-SupportedEncryptionTypes','SIDHistory','Description','msDS-KeyCredentialLink')
@@ -952,7 +952,7 @@ function Invoke-Assessment {
         Add-Principal 'S-1-5-11' 'Authenticated Users' 'Broad' ''
         Add-Principal 'S-1-5-32-545' 'Users' 'Broad' ''
         Add-Principal 'S-1-5-32-554' 'Pre-Windows 2000 Compatible Access' 'Broad' ''
-        Write-EngineStage "Account found ($identity). Reading group memberships…"
+        Write-EngineStage "Account found ($identity). Reading group memberships..."
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Security groups and privileges' -PercentComplete 22
         $directSids=@{}
         $directOk=$false
@@ -1017,7 +1017,7 @@ function Invoke-Assessment {
             }
         }
 
-        Write-EngineStage 'Reading Kerberos delegation attributes on this computer…'
+        Write-EngineStage 'Reading Kerberos delegation attributes on this computer...'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Kerberos and service account policies' -PercentComplete 37
         if ($unconstrained) {
             $script:relations.Add([pscustomobject][ordered]@{Type='Unconstrained delegation';Target=$identity;Trustee=$identity;Via='Account flag';Detail='TrustedForDelegation=True'})
@@ -1035,7 +1035,7 @@ function Invoke-Assessment {
             Add-Finding 'Review' 'Delegation' 'Assessed computer accepts resource-based delegation' "Listed principal: $(Format-Value $p)" 'Confirm each listed trustee and administrative change history.'
         }
         if ($IncludeDomainWideScan) {
-            Write-EngineStage "Domain-wide RBCD scan (up to $MaxRelationshipObjects computers). This can take minutes on a large domain…"
+            Write-EngineStage "Domain-wide RBCD scan (up to $MaxRelationshipObjects computers). This can take minutes on a large domain..."
             try {
                 $rbcd=@(Get-ADComputer -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToDelegateToAccount -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
                 Write-EngineStage "RBCD query returned $($rbcd.Count) computer object(s)."
@@ -1053,7 +1053,7 @@ function Invoke-Assessment {
                 $status=if ($rbcd.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
                 Add-Coverage 'RBCD computer policies' $status $root "Computer objects with configured attribute; examined $([Math]::Min($rbcd.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable resolved policy=$unresolved; service/user objects excluded."
             } catch { Add-Problem 'RBCD computer policies' $root $_.Exception.Message }
-            Write-EngineStage "Domain-wide gMSA retrieval-policy scan (up to $MaxRelationshipObjects accounts)…"
+            Write-EngineStage "Domain-wide gMSA retrieval-policy scan (up to $MaxRelationshipObjects accounts)..."
             try {
                 $gmsas=@(Get-ADServiceAccount -LDAPFilter '(objectClass=msDS-GroupManagedServiceAccount)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToRetrieveManagedPassword -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
                 Write-EngineStage "gMSA query returned $($gmsas.Count) account(s)."
@@ -1076,7 +1076,7 @@ function Invoke-Assessment {
             Add-Coverage 'gMSA policies' 'Not run' $root 'Domain-wide gMSA retrieval-policy enumeration skipped. Enable -IncludeDomainWideScan. No managed password is retrieved.'
         }
 
-        Write-EngineStage 'Reading domain context, computer ACL, AdminSDHolder, and privileged-group ACLs…'
+        Write-EngineStage 'Reading domain context, computer ACL, AdminSDHolder, and privileged-group ACLs...'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Domain context and ACLs' -PercentComplete 55
         try {
             $quota=$null
@@ -1156,7 +1156,7 @@ function Invoke-Assessment {
             Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Requested local Administrators group checks' -PercentComplete 78
             foreach ($hostName in (Get-UniqueHostNames $LocalAdminComputer)) {
                 try {
-                    Write-EngineStage "Local Administrators on $hostName (CIM timeout 8s)…"
+                    Write-EngineStage "Local Administrators on $hostName (CIM timeout 8s)..."
                     $system = $null
                     $members = @()
                     try {
@@ -1214,7 +1214,7 @@ function Invoke-Assessment {
         Add-Coverage 'Network segmentation' 'Not run' 'DEV/PROD boundary' 'No connectivity probes; firewall exposure and routing must be validated by infrastructure/security teams.'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Optional Security event logs' -PercentComplete 87
         if ($IncludeEvents) {
-            Write-EngineStage "Querying Security events (last $EventHours hour(s)). This often takes several minutes on a DC…"
+            Write-EngineStage "Querying Security events (last $EventHours hour(s)). This often takes several minutes on a DC..."
             try { Read-AccountEvents $computer $domainName $dc }
             catch { Add-Problem 'Security events' $dc $_.Exception.Message }
         } else { Add-Coverage 'Security events' 'Not run' 'DC and destination Security logs' 'Enable -IncludeEvents and specify -EventComputer for incident time window.' }
@@ -1246,7 +1246,7 @@ if ($SelfTest) {
     $failures = New-List
     function Assert-Test {
         param([string]$Name,[bool]$Condition,[string]$Detail='')
-        if (-not $Condition) { $failures.Add($(if ($Detail) { "$Name — $Detail" } else { $Name })) }
+        if (-not $Condition) { $failures.Add($(if ($Detail) { "$Name - $Detail" } else { $Name })) }
     }
 
     Assert-Test 'IP IPv4' ((Normalize-IP '192.0.2.10') -eq '192.0.2.10')
@@ -1384,6 +1384,8 @@ if ($SelfTest) {
     Assert-Test 'Engine header has no param()' ($headLines[1] -match 'ErrorActionPreference' -and $headLines[1] -notmatch 'CmdletBinding' -and $headLines[1] -notmatch '^param\(')
     $headBytes = [System.IO.File]::ReadAllBytes($PSCommandPath)
     Assert-Test 'Engine file has no UTF-8 BOM' ($headBytes.Length -gt 0 -and $headBytes[0] -eq 0x23)
+    $nonAscii = @($headBytes | Where-Object { $_ -gt 127 }).Count
+    Assert-Test 'Engine file is 7-bit ASCII' ($nonAscii -eq 0)
 
     if ($failures.Count -gt 0) {
         throw ("Self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - "))

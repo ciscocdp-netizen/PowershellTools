@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.6'
+$script:GuiVersion = '2.7'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -432,7 +432,7 @@ if ($SelfTest) {
     $failures = New-GuiList
     function Assert-GuiTest {
         param([string]$Name, [bool]$Condition, [string]$Detail = '')
-        if (-not $Condition) { $failures.Add($(if ($Detail) { "$Name — $Detail" } else { $Name })) }
+        if (-not $Condition) { $failures.Add($(if ($Detail) { "$Name - $Detail" } else { $Name })) }
     }
     $names = Split-ComputerNameList "APP01`n# comment`nFILE01$; DC01"
     Assert-GuiTest 'Split newline and semicolon' ($names.Count -eq 3 -and $names[0] -eq 'APP01' -and $names[2] -eq 'DC01')
@@ -461,6 +461,7 @@ if ($SelfTest) {
     Assert-GuiTest 'Engine file parses' ($parseErrs.Count -eq 0)
     $eb = [System.IO.File]::ReadAllBytes($engine)
     Assert-GuiTest 'Engine file has no UTF-8 BOM' ($eb.Length -gt 0 -and $eb[0] -eq 0x23)
+    Assert-GuiTest 'Engine file is 7-bit ASCII' (@($eb | Where-Object { $_ -gt 127 }).Count -eq 0)
     $cli = @'
 #< CLIXML
 <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Unexpected attribute 'CmdletBinding'._x000D__x000A_</S></Objs>
@@ -715,7 +716,7 @@ function Show-AssessmentGui {
     $hdrKicker.Location = New-Object System.Drawing.Point(22, 8)
     $hdrTitle = New-Label 'Machine identity security assessment' $script:fontTitle ([System.Drawing.Color]::White) -Auto
     $hdrTitle.Location = New-Object System.Drawing.Point(20, 26)
-    $hdrSub = New-Label ("v{0}  ·  one or many computer accounts  ·  no passwords or tickets" -f $script:GuiVersion) $script:fontSmall ([System.Drawing.Color]::FromArgb(203,220,232)) -Auto
+    $hdrSub = New-Label ("v{0}  |  one or many computer accounts  |  no passwords or tickets" -f $script:GuiVersion) $script:fontSmall ([System.Drawing.Color]::FromArgb(203,220,232)) -Auto
     $hdrSub.Location = New-Object System.Drawing.Point(22, 54)
     $header.Controls.AddRange(@($hdrKicker, $hdrTitle, $hdrSub))
     $root.Controls.Add($header, 0, 0)
@@ -757,7 +758,7 @@ function Show-AssessmentGui {
     $txtAdd = New-TextBox
     $txtAdd.Dock = 'Fill'
     $txtAdd.Height = 28
-    $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) — paste several lines'
+    $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) - paste several lines'
     $txtAdd.ForeColor = $script:colMuted
     $txtAdd.Add_GotFocus({
         if ($txtAdd.ForeColor -eq $script:colMuted) { $txtAdd.Text = ''; $txtAdd.ForeColor = $script:colText }
@@ -1140,7 +1141,7 @@ function Show-AssessmentGui {
                 Write-UiLog "Assessment process exit code $ExitCode." 'ERROR'
                 $detail = $script:LastEngineError
                 if (-not $detail) {
-                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Confirm the window subtitle is GUI v$($script:GuiVersion). Copy both .ps1 files, then check the activity log. AD Users and Computers can be installed without the ActiveDirectory PowerShell module — in powershell.exe run: Get-Module -ListAvailable ActiveDirectory"
+                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Confirm the window subtitle is GUI v$($script:GuiVersion). Copy both .ps1 files, then check the activity log. AD Users and Computers can be installed without the ActiveDirectory PowerShell module - in powershell.exe run: Get-Module -ListAvailable ActiveDirectory"
                 }
                 if ($detail -match '<Objs\b') {
                     $decoded = ConvertFrom-CliXmlErrorText $detail
@@ -1148,7 +1149,7 @@ function Show-AssessmentGui {
                 }
                 if ($detail.Length -gt 1200) { $detail = $detail.Substring(0, 1200) + '...' }
                 $detail = ("GUI {0}`r`n`r`n{1}" -f $script:GuiVersion, $detail)
-                [System.Windows.Forms.MessageBox]::Show($form, $detail, ("Assessment failed — GUI {0}" -f $script:GuiVersion), 'OK', 'Error') | Out-Null
+                [System.Windows.Forms.MessageBox]::Show($form, $detail, ("Assessment failed - GUI {0}" -f $script:GuiVersion), 'OK', 'Error') | Out-Null
             }
             if ($script:PlanCsvPath -and (Test-Path -LiteralPath $script:PlanCsvPath)) {
                 Remove-Item -LiteralPath $script:PlanCsvPath -ErrorAction SilentlyContinue
@@ -1311,7 +1312,7 @@ function Show-AssessmentGui {
             $btnCancel.Enabled = $true
             $progress.Style = 'Marquee'
             $progress.MarqueeAnimationSpeed = 30
-            Set-Status 'Assessment running…'
+            Set-Status 'Assessment running...'
             Write-UiLog ("Process Id {0}" -f $proc.Id)
         } catch {
             Write-UiLog $_.Exception.Message 'ERROR'
@@ -1323,7 +1324,7 @@ function Show-AssessmentGui {
     function Stop-QueuedAssessment {
         if (-not (Test-IsRunning)) { return }
         try {
-            Write-UiLog 'Cancelling assessment process…' 'WARN'
+            Write-UiLog 'Cancelling assessment process...' 'WARN'
             if ($script:Proc.Id -ne $PID) { $script:Proc.Kill() }
             [void]$script:Proc.WaitForExit(8000)
         } catch {
@@ -1381,7 +1382,7 @@ function Show-AssessmentGui {
                 return
             }
             Add-AccountsFromText $text
-            $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) — paste several lines'
+            $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) - paste several lines'
             $txtAdd.ForeColor = $script:colMuted
         } catch { [System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Add failed', 'OK', 'Error') | Out-Null }
     })
@@ -1441,7 +1442,7 @@ function Show-AssessmentGui {
     })
     $txtAdd.Add_LostFocus({
         if ([string]::IsNullOrWhiteSpace($txtAdd.Text)) {
-            $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) — paste several lines'
+            $txtAdd.Text = 'Computer (SAM, DNS, SID, DN) - paste several lines'
             $txtAdd.ForeColor = $script:colMuted
         }
     })
