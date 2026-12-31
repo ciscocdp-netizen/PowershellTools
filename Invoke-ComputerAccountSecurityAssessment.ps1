@@ -1226,6 +1226,9 @@ if ($SelfTest) {
     return
 }
 try {
+    if ([string]::IsNullOrWhiteSpace($EngineLogPath) -and -not [string]::IsNullOrWhiteSpace($env:CASA_ENGINE_LOG)) {
+        $EngineLogPath = $env:CASA_ENGINE_LOG
+    }
     Start-EngineLog $EngineLogPath
     if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
         throw 'ActiveDirectory module (RSAT AD DS tools) is required. Install via approved administration process; then run in Windows PowerShell 5.1.'
