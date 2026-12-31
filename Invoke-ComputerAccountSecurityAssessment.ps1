@@ -299,14 +299,39 @@ function Test-SameDirectoryHost {
     if (-not $a -or -not $b) { return $false }
     return ($a -eq $b)
 }
-function Test-AdwsContactError {
+function Test-DirectoryRetryableError {
     param($ErrorRecord)
     $m = ''
     try { $m = [string]$ErrorRecord.Exception.Message } catch { $m = [string]$ErrorRecord }
-    return ($m -match 'Unable to contact the server' -or $m -match 'Active Directory Web Services' -or $m -match 'server does not exist' -or $m -match 'currently down')
+    return (
+        $m -match 'Unable to contact the server' -or
+        $m -match 'Active Directory Web Services' -or
+        $m -match 'server does not exist' -or
+        $m -match 'currently down' -or
+        $m -match 'rejected the client credentials' -or
+        $m -match 'invalid credentials' -or
+        $m -match 'logon failure' -or
+        $m -match 'access is denied' -or
+        $m -match '0x8007052E' -or
+        $m -match '0x8009030C'
+    )
+}
+function Test-AdwsContactError {
+    param($ErrorRecord)
+    return (Test-DirectoryRetryableError $ErrorRecord)
+}
+function Get-DirectoryServerFqdn {
+    param([string]$Name, [string]$Domain)
+    $n = ([string]$Name).Trim().TrimStart('\')
+    if ([string]::IsNullOrWhiteSpace($n)) { return '' }
+    if ($n.Contains('.')) { return $n }
+    $d = $Domain
+    if ([string]::IsNullOrWhiteSpace($d)) { $d = [string]$env:USERDNSDOMAIN }
+    if ([string]::IsNullOrWhiteSpace($d)) { return '' }
+    return ($n + '.' + $d.Trim())
 }
 function Get-DirectoryServerCandidates {
-    param([string]$PreferredServer, [string]$Account)
+    param([string]$PreferredServer, [string]$Account, [string]$PreferredDomain)
     $out = New-List
     $seen = @{}
     $names = New-List
@@ -315,11 +340,14 @@ function Get-DirectoryServerCandidates {
     foreach ($raw in $names) {
         $n = ([string]$raw).Trim().TrimStart('\')
         if ([string]::IsNullOrWhiteSpace($n)) { continue }
-        $key = $n.ToLowerInvariant()
-        if ($seen.ContainsKey($key)) { continue }
         if ($Account -and (Test-SameDirectoryHost $n $Account)) { continue }
-        $seen[$key] = $true
-        $out.Add($n)
+        foreach ($alias in @($n, (Get-DirectoryServerFqdn $n $PreferredDomain))) {
+            if ([string]::IsNullOrWhiteSpace($alias)) { continue }
+            $key = $alias.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $out.Add($alias)
+        }
     }
     return [string[]]$out.ToArray()
 }
@@ -334,6 +362,36 @@ function Get-AdDomainOnServer {
     }
     return $domainObj
 }
+function Invoke-AssessmentDirectoryTarget {
+    param([string]$Label, [string]$Server, [string]$PreferredDomain, $Attempts)
+    $shown = $Server
+    if ([string]::IsNullOrWhiteSpace($shown)) { $shown = '(default logon domain)' }
+    Write-EngineStage "Trying directory $Label on $shown..."
+    try {
+        $domainObj = Get-AdDomainOnServer $Server $PreferredDomain
+        $dcName = $Server
+        if ([string]::IsNullOrWhiteSpace($dcName)) {
+            try { if ($domainObj.PDCEmulator) { $dcName = [string]$domainObj.PDCEmulator } } catch { }
+            if (-not $dcName) { $dcName = [string]$domainObj.DNSRoot }
+        }
+        return [pscustomobject]@{ DC = $dcName; Domain = $domainObj }
+    } catch {
+        $msg = $_.Exception.Message
+        Write-EngineStage "Directory $Label on ${shown} failed: $msg"
+        $Attempts.Add("${Label} ${shown}: $msg")
+        return $null
+    }
+}
+function Find-AssessmentDomainController {
+    param([string]$PreferredDomain, [switch]$RequireAdws)
+    $p = @{ Discover = $true; ErrorAction = 'SilentlyContinue' }
+    if ($PreferredDomain) { $p['DomainName'] = $PreferredDomain }
+    if ($RequireAdws) { $p['Service'] = 'ADWS' }
+    $obj = $null
+    try { $obj = Get-ADDomainController @p } catch { $obj = $null }
+    if ($null -eq $obj) { return '' }
+    try { return (Resolve-DirectoryServerName $obj) } catch { return '' }
+}
 function Connect-AssessmentDirectory {
     param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
     $attempts = New-List
@@ -343,64 +401,63 @@ function Connect-AssessmentDirectory {
         Add-Coverage 'Specified directory server' 'Not run' $specified 'Matches the assessed computer. Directory analysis uses a domain controller with ADWS. The computer does not need to be online.'
         $specified = ''
     }
-    $candidates = @(Get-DirectoryServerCandidates $specified $Account)
-    foreach ($name in $candidates) {
-        Write-EngineStage "Trying Active Directory Web Services on $name..."
-        try {
-            $domainObj = Get-AdDomainOnServer $name $PreferredDomain
+    $targets = New-List
+    foreach ($n in @(Get-DirectoryServerCandidates $specified $Account $PreferredDomain)) {
+        if (-not [string]::IsNullOrWhiteSpace($n)) { $targets.Add($n) }
+    }
+    if ($PreferredDomain -and $PreferredDomain.Contains('.')) { $targets.Add($PreferredDomain) }
+    $seenTarget = @{}
+    for ($i = 0; $i -lt $targets.Count; $i++) {
+        $name = [string]$targets[$i]
+        $key = $name.ToLowerInvariant()
+        if ($seenTarget.ContainsKey($key)) { continue }
+        $seenTarget[$key] = $true
+        $conn = Invoke-AssessmentDirectoryTarget 'ADWS' $name $PreferredDomain $attempts
+        if ($conn) {
             if ($PreferredServer -and -not (Test-SameDirectoryHost $name $PreferredServer)) {
-                Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis against $name. The assessed computer does not need to be online."
+                Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "Directory bind failed on the specified server. Continuing against $name. The assessed computer does not need to be online."
             }
-            return [pscustomobject]@{ DC = $name; Domain = $domainObj }
-        } catch {
-            Write-EngineStage "No ADWS on ${name}: $($_.Exception.Message)"
-            $attempts.Add("${name}: $($_.Exception.Message)")
+            return $conn
         }
+    }
+    $conn = Invoke-AssessmentDirectoryTarget 'default' '' $PreferredDomain $attempts
+    if ($conn) {
+        if ($PreferredServer) {
+            Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "Directory bind failed on the specified server. Continuing using the current logon domain ($($conn.DC))."
+        }
+        return $conn
     }
     Write-EngineStage 'Discovering a domain controller...'
-    $discoverParams = @{ ErrorAction = 'Stop' }
-    if ($PreferredDomain) { $discoverParams['DomainName'] = $PreferredDomain }
     $discovered = New-List
-    try {
-        $discovered.Add((Resolve-DirectoryServerName (Get-ADDomainController -Discover -Service ADWS @discoverParams)))
-    } catch {
-        $attempts.Add("Discover ADWS: $($_.Exception.Message)")
-        try {
-            $discovered.Add((Resolve-DirectoryServerName (Get-ADDomainController -Discover @discoverParams)))
-        } catch {
-            $attempts.Add("Discover: $($_.Exception.Message)")
-        }
-    }
-    foreach ($name in @($discovered)) {
-        if ([string]::IsNullOrWhiteSpace([string]$name)) { continue }
+    $d1 = Find-AssessmentDomainController $PreferredDomain -RequireAdws
+    if ($d1) { $discovered.Add($d1) } else { $attempts.Add('Discover ADWS: no controller returned') }
+    $d2 = Find-AssessmentDomainController $PreferredDomain
+    if ($d2) { $discovered.Add($d2) } else { $attempts.Add('Discover: no controller returned') }
+    for ($i = 0; $i -lt $discovered.Count; $i++) {
+        $name = [string]$discovered[$i]
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
         if ($Account -and (Test-SameDirectoryHost $name $Account)) { continue }
-        Write-EngineStage "Trying discovered DC $name..."
-        try {
-            $domainObj = Get-AdDomainOnServer $name $PreferredDomain
-            if ($PreferredServer) {
-                Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis against discovered DC $name."
+        $key = $name.ToLowerInvariant()
+        if ($seenTarget.ContainsKey($key)) { continue }
+        $seenTarget[$key] = $true
+        $fqdn = Get-DirectoryServerFqdn $name $PreferredDomain
+        foreach ($alias in @($name, $fqdn)) {
+            if ([string]::IsNullOrWhiteSpace($alias)) { continue }
+            $akey = $alias.ToLowerInvariant()
+            if ($seenTarget.ContainsKey($akey) -and $alias -ine $name) { continue }
+            $seenTarget[$akey] = $true
+            $conn = Invoke-AssessmentDirectoryTarget 'discovered' $alias $PreferredDomain $attempts
+            if ($conn) {
+                if ($PreferredServer) {
+                    Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "Directory bind failed on the specified server. Continuing against discovered DC $alias."
+                }
+                return $conn
             }
-            return [pscustomobject]@{ DC = $name; Domain = $domainObj }
-        } catch {
-            Write-EngineStage "Discovered DC ${name} failed: $($_.Exception.Message)"
-            $attempts.Add("${name}: $($_.Exception.Message)")
         }
-    }
-    Write-EngineStage 'Trying the current logon domain with no explicit server...'
-    try {
-        $domainObj = Get-AdDomainOnServer '' $PreferredDomain
-        $dcName = ''
-        try { if ($domainObj.PDCEmulator) { $dcName = [string]$domainObj.PDCEmulator } } catch { }
-        if (-not $dcName) { $dcName = [string]$domainObj.DNSRoot }
-        if ($PreferredServer) {
-            Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis using the current logon domain ($dcName)."
-        }
-        return [pscustomobject]@{ DC = $dcName; Domain = $domainObj }
-    } catch {
-        $attempts.Add("Current domain: $($_.Exception.Message)")
     }
     $detail = ($attempts -join ' | ')
-    throw "Could not reach Active Directory Web Services. Directory analysis needs a reachable domain controller (ADWS), not connectivity to the assessed computer. Attempts: $detail"
+    Write-EngineStage "Directory bind failed on every candidate. $detail"
+    throw "Could not bind to Active Directory. Directory analysis needs a reachable domain controller (ADWS) that accepts this logon. A NetBIOS DC name often fails with 'rejected the client credentials'; retry uses the FQDN and the default logon domain. The assessed computer does not need to be online. Attempts: $detail"
 }
 function Test-IsSid {
     param([string]$Value)
@@ -1339,6 +1396,7 @@ function Invoke-Assessment {
             catch { Add-Problem 'Security events' $dc $_.Exception.Message }
         } else { Add-Coverage 'Security events' 'Not run' 'DC and destination Security logs' 'Enable -IncludeEvents and specify -EventComputer for incident time window.' }
     } catch {
+        Write-EngineStage ("Assessment interrupted: " + $_.Exception.Message)
         Add-Problem 'Assessment interrupted' $RequestedAccount $_.Exception.Message
         Add-Finding 'Review' 'Coverage' 'Assessment could not complete' $_.Exception.Message 'Review errors, permissions, RSAT, directory connectivity and account identity; rerun affected checks.'
     } finally { Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Completed }
@@ -1435,8 +1493,14 @@ if ($SelfTest) {
     Assert-Test 'Account is not a DC candidate' (@($skipDc | Where-Object { Test-SameDirectoryHost $_ 'APP01$' }).Count -eq 0)
     $keepDc = @(Get-DirectoryServerCandidates 'DC01' 'APP01$')
     Assert-Test 'Real DC stays a candidate' ($keepDc -contains 'DC01')
+    Assert-Test 'FQDN from short name' ((Get-DirectoryServerFqdn 'DC01' 'contoso.com') -eq 'DC01.contoso.com')
+    Assert-Test 'FQDN keeps dotted name' ((Get-DirectoryServerFqdn 'DC01.contoso.com' 'contoso.com') -eq 'DC01.contoso.com')
+    $keepFqdn = @(Get-DirectoryServerCandidates 'DC01' 'APP01$' 'contoso.com')
+    Assert-Test 'FQDN candidate added' ($keepFqdn -contains 'DC01.contoso.com')
     $adwsErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'Unable to contact the server. This is because this server does not exist, it is currently down, or it does not have the Active Directory Web Services running.' } }
     Assert-Test 'ADWS error detector' (Test-AdwsContactError $adwsErr)
+    $credErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'The server has rejected the client credentials.' } }
+    Assert-Test 'Credential rejection is retryable' (Test-DirectoryRetryableError $credErr)
     $wrongIndex = [string]('DC01.dev.example.com'[0])
     Assert-Test 'Document HostName[0] pitfall' ($wrongIndex -eq 'D')
 

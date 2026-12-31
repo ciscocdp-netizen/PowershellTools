@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.8'
+$script:GuiVersion = '2.9'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
