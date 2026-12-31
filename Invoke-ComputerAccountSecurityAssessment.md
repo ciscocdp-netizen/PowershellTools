@@ -8,7 +8,7 @@ Run it in **Windows PowerShell 5.1** with the RSAT **ActiveDirectory** module. `
 
 - Windows PowerShell 5.1 (live AD/event queries). Helper `-SelfTest` also runs on PowerShell 7.
 - GUI: Windows + WinForms. Run `powershell.exe -STA` if the window does not appear. Keep `Invoke-ComputerAccountSecurityAssessment.Gui.ps1` beside the engine script.
-- RSAT AD DS tools (`ActiveDirectory` module) for a live assessment
+- RSAT **ActiveDirectory PowerShell module** (`Get-Module -ListAvailable ActiveDirectory` in **powershell.exe** 5.1). AD Users and Computers (dsa.msc) can be installed without this module. Server: `Install-WindowsFeature RSAT-AD-PowerShell`.
 - An account that can **read** the target domain (and, if requested, Security logs / local Administrators via CIM/WMI)
 
 ## Usage

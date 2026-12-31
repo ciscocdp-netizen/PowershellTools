@@ -28,7 +28,7 @@ parser (including PowerShell 7 for helper checks).
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .NOTES
-Version 1.3. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+Version 1.4. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
 host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
 DistinguishedName. -Gui opens the WinForms queue for one or many accounts
@@ -101,6 +101,30 @@ function Write-SafeProgress {
         if ($PercentComplete -ge 0) { $p['PercentComplete'] = $PercentComplete }
         Write-Progress @p
     } catch { }
+}
+function Import-AssessmentAdModule {
+    Write-EngineLine ("Host PowerShell $($PSVersionTable.PSVersion); 64-bit process=$([Environment]::Is64BitProcess); user=$([Environment]::UserName)")
+    Write-EngineLine ("USERDNSDOMAIN=$($env:USERDNSDOMAIN); LOGONSERVER=$($env:LOGONSERVER)")
+    $listed = @(Get-Module -ListAvailable -Name ActiveDirectory -ErrorAction SilentlyContinue | Select-Object -First 3)
+    if ($listed.Count) {
+        foreach ($m in $listed) { Write-EngineLine ("AD module on disk: $($m.Path) [$($m.Version)]") }
+    } else {
+        Write-EngineLine 'Get-Module -ListAvailable ActiveDirectory returned nothing; still trying Import-Module.'
+    }
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+    } catch {
+        throw @"
+Cannot import the ActiveDirectory PowerShell module in this Windows PowerShell 5.1 process.
+$($_.Exception.Message)
+AD Users and Computers (dsa.msc) can be installed without the module. Confirm in powershell.exe (not pwsh): Get-Module -ListAvailable ActiveDirectory
+Server: Install-WindowsFeature RSAT-AD-PowerShell
+Windows 10/11: Get-WindowsCapability -Name Rsat.ActiveDirectory.DS-LDS.Tools* -Online
+"@
+    }
+    $loaded = Get-Module ActiveDirectory -ErrorAction SilentlyContinue
+    if ($loaded) { Write-EngineLine ("ActiveDirectory imported: $($loaded.Path)") }
+    else { Write-EngineLine 'ActiveDirectory imported (path not reported).' }
 }
 function Add-Coverage {
     param([string]$Check,[string]$Status,[string]$Scope,[string]$Detail)
@@ -1230,12 +1254,7 @@ try {
         $EngineLogPath = $env:CASA_ENGINE_LOG
     }
     Start-EngineLog $EngineLogPath
-    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-        throw 'ActiveDirectory module (RSAT AD DS tools) is required. Install via approved administration process; then run in Windows PowerShell 5.1.'
-    }
-    Write-EngineLine 'Loading ActiveDirectory module...'
-    Import-Module ActiveDirectory -ErrorAction Stop
-    Write-EngineLine 'ActiveDirectory module loaded.'
+    Import-AssessmentAdModule
     if ($ExpectedSourceIP) {
         foreach ($address in $ExpectedSourceIP) { if (-not (Normalize-IP $address)) { throw "Invalid -ExpectedSourceIP value: $address" } }
     }

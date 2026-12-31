@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.7'
+$script:GuiVersion = '1.8'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -737,7 +737,9 @@ function Show-AssessmentGui {
     }
     $txtOut.Text = $defaultOut
     if ($Domain) { $txtDomain.Text = $Domain }
+    elseif ($env:USERDNSDOMAIN) { $txtDomain.Text = $env:USERDNSDOMAIN }
     if ($Server) { $txtServer.Text = $Server }
+    elseif ($env:LOGONSERVER) { $txtServer.Text = $env:LOGONSERVER.TrimStart('\') }
     if ($Account) {
         [void](Add-QueueItems $script:Queue @((New-QueueItem $Account $Domain $Server)))
     }
@@ -940,7 +942,7 @@ function Show-AssessmentGui {
                 Write-UiLog "Assessment process exit code $ExitCode." 'ERROR'
                 $detail = $script:LastEngineError
                 if (-not $detail) {
-                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Typical causes: RSAT ActiveDirectory is not installed for Windows PowerShell 5.1, or this host cannot discover a domain controller. Fill Domain / Directory server and retry."
+                    $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Copy both .ps1 files, then check the activity log. AD Users and Computers can be installed without the ActiveDirectory PowerShell module — in powershell.exe run: Get-Module -ListAvailable ActiveDirectory"
                 }
                 [System.Windows.Forms.MessageBox]::Show($form, $detail, 'Assessment failed', 'OK', 'Error') | Out-Null
             }
