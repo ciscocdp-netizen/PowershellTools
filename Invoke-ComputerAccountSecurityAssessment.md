@@ -37,18 +37,18 @@ Run it in **Windows PowerShell 5.1** with the RSAT **ActiveDirectory** module. `
     -OutputDirectory C:\Temp\MachineAssessment
 ```
 
-Optional switches: `-IncludeCertificateTemplates`, `-AclSearchBase <DN>`, `-LocalAdminComputer <host>`, `-ExpectedSourceIP <ip>`, `-OpenReport`.
+Optional switches: `-IncludeCertificateTemplates`, `-IncludeDomainWideScan` (domain-wide RBCD, gMSA, and OU/GPO ACLs — off by default because it can take minutes), `-AclSearchBase <DN>`, `-LocalAdminComputer <host>`, `-ExpectedSourceIP <ip>`, `-OpenReport`.
 
 ## GUI
 
 `Invoke-ComputerAccountSecurityAssessment.Gui.ps1` is a WinForms queue for **one or many** computer accounts.
 
 - Add a single name, paste a list, import CSV (`Account` / `Name` / `SamAccountName` / `ComputerName` / `DNSHostName`), or **Find AD**
-- Domain, DC, output folder, Security events, certificate-template ACLs, local Administrators hosts, and ACL search bases
+- Domain, DC, output folder, Security events, certificate-template ACLs, optional domain-wide RBCD/gMSA/OU-GPO ACL scan (off by default), local Administrators hosts, and ACL search bases
 - **Run queued assessment** starts Windows PowerShell 5.1 as a child process so the window does not freeze
 - Progress follows `[n/N] Assessing` lines from the engine; **Cancel** kills the child process
 - Engine stdout is not redirected. Stderr is read after the child exits (CLIXML is decoded). Activity comes from `%TEMP%\casa-out-*.txt`. If the GUI process itself dies, `%TEMP%\casa-gui-crash.log` has the exception
-- The child is `powershell.exe -File <engine.ps1>` with **no extra bound parameters**. The GUI writes `%TEMP%\casa-args-*.json` and sets `CASA_ENGINE_JSON`. It also strips UTF-8 BOM prefixes from the engine file (`?#Requires` is a BOM). Failure dialogs include the GUI version (must be **v2.5**). Copy **both** `.ps1` files.
+- The child is `powershell.exe -File <engine.ps1>` with **no extra bound parameters**. The GUI writes `%TEMP%\casa-args-*.json` and sets `CASA_ENGINE_JSON`. It also strips UTF-8 BOM prefixes from the engine file (`?#Requires` is a BOM). Failure dialogs include the GUI version (must be **v2.6**). Copy **both** `.ps1` files. A single-account run skips domain-wide RBCD, gMSA, and OU/GPO ACL enumeration unless that checkbox is on; the activity log shows `[HH:mm:ss]` stage lines so a long query is visible.
 - Double-click a finished row (or the context menu) to open `Assessment.html`. Ctrl+Enter runs the queue
 - Distinguished names in ACL search bases and CSV are kept intact (not split on commas)
 - `-SelfTest` on the GUI script checks queue/CSV/argument helpers and does not open a window
@@ -100,3 +100,4 @@ Open `Assessment.html`. **No findings is not proof the account is safe.** Partia
 - **GUI host crash on Run.** Copying the engine's stdout/stderr on a PowerShell `.NET` thread with `$ErrorActionPreference = 'Stop'` terminated the window with no error. Stdout is no longer redirected; stderr is copied in C#; unhandled exceptions go to `%TEMP%\casa-gui-crash.log`.
 - **GUI `Unexpected attribute CmdletBinding`.** On the IR host, 5.1 `ParseFile` and `-File` reject `param()` in the engine script even when the GUI companion's `param()` works. The engine now binds CLI `$args` and `CASA_ENGINE_JSON` instead of `param()`.
 - **`?#Requires` after a successful run.** A UTF-8 BOM (sometimes two) before `#Requires` is executed as a command. The GUI strips leading BOMs; the engine file in git has none.
+- **Single-account run hung for minutes.** Domain-wide RBCD, gMSA, and OU/GPO ACL scans (`nTSecurityDescriptor` on up to 1000 objects, plus unindexed RBCD LDAP) ran on every assessment. They are now opt-in (`-IncludeDomainWideScan` / GUI checkbox). Stage lines go to the activity log. CIM local-admin queries time out after 8 seconds.

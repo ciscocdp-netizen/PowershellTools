@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.5'
+$script:GuiVersion = '2.6'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -252,6 +252,7 @@ function New-AssessmentRunPlan {
         $EventComputer,
         $ExpectedSourceIP,
         [bool]$IncludeCertificateTemplates = $false,
+        [bool]$IncludeDomainWideScan = $false,
         $LocalAdminComputer,
         $AclSearchBase,
         [bool]$OpenReport = $false,
@@ -296,6 +297,7 @@ function New-AssessmentRunPlan {
         Add-RepeatedNamedArgument $arg '-ExpectedSourceIP' $ExpectedSourceIP
     }
     if ($IncludeCertificateTemplates) { $arg.Add('-IncludeCertificateTemplates') }
+    if ($IncludeDomainWideScan) { $arg.Add('-IncludeDomainWideScan') }
     Add-RepeatedNamedArgument $arg '-LocalAdminComputer' $LocalAdminComputer
     Add-RepeatedNamedArgument $arg '-AclSearchBase' $AclSearchBase
     if ($OpenReport -and $accounts.Count -eq 1) { $arg.Add('-OpenReport') }
@@ -333,7 +335,7 @@ function ConvertTo-EngineArgumentJson {
     $o = [ordered]@{}
     $list = New-GuiList
     foreach ($item in $ScriptArgument) { $list.Add($item) }
-    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','OpenReport')
+    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','IncludeDomainWideScan','OpenReport')
     $i = 0
     while ($i -lt $list.Count) {
         $t = [string]$list[$i]
@@ -470,6 +472,11 @@ if ($SelfTest) {
     $plan2 = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$'), (New-QueueItem 'FILE01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -IncludeEvents $true -EventComputer @('dc01.contoso.com')
     Assert-GuiTest 'Many accounts use -CsvPath' (($plan2.ArgumentList -contains '-CsvPath') -and $plan2.CsvPath -like '*.csv' -and $plan2.AccountCount -eq 2)
     Assert-GuiTest 'Events flag present' ($plan2.ArgumentList -contains '-IncludeEvents')
+    Assert-GuiTest 'Domain-wide scan off by default' (-not ($plan.ArgumentList -contains '-IncludeDomainWideScan'))
+    $planWide = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -IncludeDomainWideScan $true
+    Assert-GuiTest 'Domain-wide scan flag present' ($planWide.ArgumentList -contains '-IncludeDomainWideScan')
+    $dtoWide = ConvertTo-EngineArgumentJson $planWide.ArgumentList
+    Assert-GuiTest 'JSON includes domain-wide scan' ([bool]$dtoWide.IncludeDomainWideScan -eq $true)
     $ecAt = -1
     for ($i = 0; $i -lt $plan2.ArgumentList.Count; $i++) {
         if ($plan2.ArgumentList[$i] -eq '-EventComputer') { $ecAt = $i; break }
@@ -837,7 +844,7 @@ function Show-AssessmentGui {
     $numAge = New-Object System.Windows.Forms.NumericUpDown
     $numAge.Minimum = 1; $numAge.Maximum = 3650; $numAge.Value = 60; $numAge.Dock = 'Left'; $numAge.Width = 90
     $chkEvents = New-Object System.Windows.Forms.CheckBox
-    $chkEvents.Text = 'Query Security events'; $chkEvents.AutoSize = $true; $chkEvents.ForeColor = $script:colText
+    $chkEvents.Text = 'Query Security events (slow)'; $chkEvents.AutoSize = $true; $chkEvents.ForeColor = $script:colText
     $numHours = New-Object System.Windows.Forms.NumericUpDown
     $numHours.Minimum = 1; $numHours.Maximum = 720; $numHours.Value = 24; $numHours.Width = 70
     $txtEventHosts = New-TextBox -Multiline; $txtEventHosts.Height = 52; $txtEventHosts.Dock = 'Fill'
@@ -845,6 +852,8 @@ function Show-AssessmentGui {
     $txtIps = New-TextBox; $txtIps.Dock = 'Fill'
     $chkCert = New-Object System.Windows.Forms.CheckBox
     $chkCert.Text = 'Certificate template ACLs'; $chkCert.AutoSize = $true; $chkCert.ForeColor = $script:colText
+    $chkDomainWide = New-Object System.Windows.Forms.CheckBox
+    $chkDomainWide.Text = 'Scan domain RBCD, gMSA, and OU/GPO ACLs (slow)'; $chkDomainWide.AutoSize = $true; $chkDomainWide.ForeColor = $script:colText
     $txtAdmins = New-TextBox; $txtAdmins.Dock = 'Fill'
     $txtAcl = New-TextBox; $txtAcl.Dock = 'Fill'
     $chkOpen = New-Object System.Windows.Forms.CheckBox
@@ -862,9 +871,10 @@ function Show-AssessmentGui {
     $opt.Controls.Add((Add-OptLabel 'Event hosts'), 0, 7); $opt.Controls.Add($txtEventHosts, 1, 7)
     $opt.Controls.Add((Add-OptLabel 'Expected IPs'), 0, 8); $opt.Controls.Add($txtIps, 1, 8)
     $opt.SetColumnSpan($chkCert, 2); $opt.Controls.Add($chkCert, 0, 9)
-    $opt.Controls.Add((Add-OptLabel 'Local admins'), 0, 10); $opt.Controls.Add($txtAdmins, 1, 10)
-    $opt.Controls.Add((Add-OptLabel 'ACL search DN'), 0, 11); $opt.Controls.Add($txtAcl, 1, 11)
-    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 12)
+    $opt.SetColumnSpan($chkDomainWide, 2); $opt.Controls.Add($chkDomainWide, 0, 10)
+    $opt.Controls.Add((Add-OptLabel 'Local admins'), 0, 11); $opt.Controls.Add($txtAdmins, 1, 11)
+    $opt.Controls.Add((Add-OptLabel 'ACL search DN'), 0, 12); $opt.Controls.Add($txtAcl, 1, 12)
+    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 13)
 
     $action = New-Object System.Windows.Forms.Panel
     $action.Dock = 'Fill'
@@ -1253,6 +1263,7 @@ function Show-AssessmentGui {
                 -IncludeEvents ([bool]$chkEvents.Checked) -EventHours ([int]$numHours.Value) `
                 -EventComputer $eventHosts -ExpectedSourceIP (ConvertTo-LineArray $txtIps.Text) `
                 -IncludeCertificateTemplates ([bool]$chkCert.Checked) `
+                -IncludeDomainWideScan ([bool]$chkDomainWide.Checked) `
                 -LocalAdminComputer (ConvertTo-LineArray $txtAdmins.Text) `
                 -AclSearchBase (ConvertTo-LineArray $txtAcl.Text) `
                 -OpenReport ([bool]$chkOpen.Checked) `

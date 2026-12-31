@@ -42,7 +42,7 @@ function Get-CasaArgvMap {
     param($Argv)
     $map = @{}
     $list = @($Argv)
-    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','OpenReport')
+    $switches = @('SelfTest','Gui','IncludeEvents','IncludeCertificateTemplates','IncludeDomainWideScan','OpenReport')
     $i = 0
     while ($i -lt $list.Count) {
         $t = [string]$list[$i]
@@ -122,6 +122,8 @@ function Get-CasaEngineBindResult {
     if (-not $h['IncludeEvents'] -and (Get-CasaMapValue $argvMap 'IncludeEvents' $null)) { $h['IncludeEvents'] = $true }
     $h['IncludeCertificateTemplates'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'IncludeCertificateTemplates' $false))
     if (-not $h['IncludeCertificateTemplates'] -and (Get-CasaMapValue $argvMap 'IncludeCertificateTemplates' $null)) { $h['IncludeCertificateTemplates'] = $true }
+    $h['IncludeDomainWideScan'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'IncludeDomainWideScan' $false))
+    if (-not $h['IncludeDomainWideScan'] -and (Get-CasaMapValue $argvMap 'IncludeDomainWideScan' $null)) { $h['IncludeDomainWideScan'] = $true }
     $h['OpenReport'] = [bool](ConvertTo-CasaSwitch (Get-CasaJsonProperty $jsonObj 'OpenReport' $false))
     if (-not $h['OpenReport'] -and (Get-CasaMapValue $argvMap 'OpenReport' $null)) { $h['OpenReport'] = $true }
     $acl = Get-CasaJsonProperty $jsonObj 'AclSearchBase' $null
@@ -157,6 +159,7 @@ $SelfTest = [bool]$script:CasaBind['SelfTest']
 $Gui = [bool]$script:CasaBind['Gui']
 $IncludeEvents = [bool]$script:CasaBind['IncludeEvents']
 $IncludeCertificateTemplates = [bool]$script:CasaBind['IncludeCertificateTemplates']
+$IncludeDomainWideScan = [bool]$script:CasaBind['IncludeDomainWideScan']
 $OpenReport = [bool]$script:CasaBind['OpenReport']
 $AclSearchBase = @($script:CasaBind['AclSearchBase'])
 $LocalAdminComputer = @($script:CasaBind['LocalAdminComputer'])
@@ -193,6 +196,10 @@ function Write-EngineLine {
     try {
         if ($ForegroundColor) { Write-Host $Message -ForegroundColor $ForegroundColor } else { Write-Host $Message }
     } catch { }
+}
+function Write-EngineStage {
+    param([string]$Message)
+    Write-EngineLine (('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message))
 }
 function Write-SafeProgress {
     param([int]$Id = 1, [string]$Activity = '', [string]$Status = '', [int]$PercentComplete = -1, [switch]$Completed)
@@ -695,14 +702,19 @@ function Read-BaseAcl {
 function Read-AclScope {
     param([string]$Root,[string]$Filter,[int]$Limit,[string]$Label,[string]$DC)
     $count=0; $before=$script:aclUnavailable
+    Write-EngineStage "ACL scan starting: $Label (cap $Limit)…"
     try {
         # Select-Object -First stops the pipeline. ResultSetSize throws instead of truncating.
         $objects = @(Get-ADObject -LDAPFilter $Filter -SearchBase $Root -SearchScope Subtree -Server $DC -Properties nTSecurityDescriptor -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($Limit + 1))
         $truncated = $objects.Count -gt $Limit
         $toProcess = if ($truncated) { @($objects | Select-Object -First $Limit) } else { $objects }
+        Write-EngineStage "ACL scan: $Label returned $($objects.Count) directory objects; processing $([Math]::Min($objects.Count, $Limit))."
         foreach ($obj in $toProcess) {
             $count++
-            if ($count % 100 -eq 0) { Write-SafeProgress -Id 2 -Activity "ACL scan: $Label" -Status "$count objects processed (cap $Limit)" -PercentComplete ([Math]::Min(99,100*$count/$Limit)) }
+            if ($count % 50 -eq 0) {
+                Write-EngineStage "ACL scan: $Label — $count / $Limit"
+                Write-SafeProgress -Id 2 -Activity "ACL scan: $Label" -Status "$count objects processed (cap $Limit)" -PercentComplete ([Math]::Min(99,100*$count/$Limit))
+            }
             Add-AclObject $obj $Label
         }
         $status=if ($truncated -or $script:aclUnavailable -gt $before) {'Partial'} else {'Complete'}
@@ -776,8 +788,10 @@ function Read-AccountEvents {
             $count=0
             $seenRecords=@{}
             try {
+                Write-EngineStage "Security log query on $hostName — $($g.Name)…"
                 # Retention/audit completeness cannot be inferred even with a successful query.
                 $records=@(Get-WinEvent -ComputerName $hostName -FilterXml $query -MaxEvents ($MaxEventsPerHost+1) -ErrorAction Stop)
+                Write-EngineStage "Security log query on $hostName — $($g.Name) returned $($records.Count) event(s)."
                 foreach ($record in $records) {
                     $count++
                     if ($count -gt $MaxEventsPerHost) { break }
@@ -857,6 +871,7 @@ function Invoke-Assessment {
     $dc=''; $domainName=$RequestedDomain; $identity=$RequestedAccount
     [void](New-Item -Path $Folder -ItemType Directory -Force)
     try {
+        Write-EngineStage $(if ($RequestedServer) { "Connecting to directory server $RequestedServer…" } else { 'Discovering a directory server…' })
         if ($RequestedServer) {
             $dc=$RequestedServer
         } else {
@@ -875,6 +890,7 @@ function Invoke-Assessment {
         $root=[string]$domainObj.DistinguishedName
         $domainSid=Get-SidString $domainObj.DomainSID
         Add-Coverage 'Directory connection' 'Complete' $dc "Domain=$domainName; naming context=$root"
+        Write-EngineStage "Connected to $dc ($domainName). Reading account configuration…"
         Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Status 'Account configuration' -PercentComplete 10
         $lookup = ConvertTo-ComputerLookup $RequestedAccount $domainObj
         $props=@('DNSHostName','OperatingSystem','OperatingSystemVersion','PasswordLastSet','LastLogonDate','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo','PrincipalsAllowedToDelegateToAccount','msDS-SupportedEncryptionTypes','SIDHistory','Description','msDS-KeyCredentialLink')
@@ -936,6 +952,7 @@ function Invoke-Assessment {
         Add-Principal 'S-1-5-11' 'Authenticated Users' 'Broad' ''
         Add-Principal 'S-1-5-32-545' 'Users' 'Broad' ''
         Add-Principal 'S-1-5-32-554' 'Pre-Windows 2000 Compatible Access' 'Broad' ''
+        Write-EngineStage "Account found ($identity). Reading group memberships…"
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Security groups and privileges' -PercentComplete 22
         $directSids=@{}
         $directOk=$false
@@ -1000,6 +1017,7 @@ function Invoke-Assessment {
             }
         }
 
+        Write-EngineStage 'Reading Kerberos delegation attributes on this computer…'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Kerberos and service account policies' -PercentComplete 37
         if ($unconstrained) {
             $script:relations.Add([pscustomobject][ordered]@{Type='Unconstrained delegation';Target=$identity;Trustee=$identity;Via='Account flag';Detail='TrustedForDelegation=True'})
@@ -1016,39 +1034,49 @@ function Invoke-Assessment {
             $script:relations.Add([pscustomobject][ordered]@{Type='RBCD on assessed computer';Target=$identity;Trustee=Format-Value $p;Via='Target policy';Detail='Principal listed on this computer; not necessarily a privilege of this computer.'})
             Add-Finding 'Review' 'Delegation' 'Assessed computer accepts resource-based delegation' "Listed principal: $(Format-Value $p)" 'Confirm each listed trustee and administrative change history.'
         }
-        try {
-            $rbcd=@(Get-ADComputer -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToDelegateToAccount -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
-            $unresolved=0
-            foreach ($t in @($rbcd | Select-Object -First $MaxRelationshipObjects)) {
-                if (-not $t.PrincipalsAllowedToDelegateToAccount) { $unresolved++; continue }
-                foreach ($p in @($t.PrincipalsAllowedToDelegateToAccount | Where-Object {$_})) {
-                    $match=Get-PolicyMatch $p
-                    if ($match) {
-                        $script:relations.Add([pscustomobject][ordered]@{Type='RBCD candidate relationship';Target=$t.DistinguishedName;Trustee=$match.Name;Via=$match.Source;Detail='Listed principal or known security group'})
-                        Add-Finding 'High' 'Delegation' 'Computer or group listed in another computer RBCD policy' "$($match.Name) -> $($t.DistinguishedName)" 'Validate membership, policy descriptor and actual service authorization; candidate relationship only.'
+        if ($IncludeDomainWideScan) {
+            Write-EngineStage "Domain-wide RBCD scan (up to $MaxRelationshipObjects computers). This can take minutes on a large domain…"
+            try {
+                $rbcd=@(Get-ADComputer -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToDelegateToAccount -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
+                Write-EngineStage "RBCD query returned $($rbcd.Count) computer object(s)."
+                $unresolved=0
+                foreach ($t in @($rbcd | Select-Object -First $MaxRelationshipObjects)) {
+                    if (-not $t.PrincipalsAllowedToDelegateToAccount) { $unresolved++; continue }
+                    foreach ($p in @($t.PrincipalsAllowedToDelegateToAccount | Where-Object {$_})) {
+                        $match=Get-PolicyMatch $p
+                        if ($match) {
+                            $script:relations.Add([pscustomobject][ordered]@{Type='RBCD candidate relationship';Target=$t.DistinguishedName;Trustee=$match.Name;Via=$match.Source;Detail='Listed principal or known security group'})
+                            Add-Finding 'High' 'Delegation' 'Computer or group listed in another computer RBCD policy' "$($match.Name) -> $($t.DistinguishedName)" 'Validate membership, policy descriptor and actual service authorization; candidate relationship only.'
+                        }
                     }
                 }
-            }
-            $status=if ($rbcd.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
-            Add-Coverage 'RBCD computer policies' $status $root "Computer objects with configured attribute; examined $([Math]::Min($rbcd.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable resolved policy=$unresolved; service/user objects excluded."
-        } catch { Add-Problem 'RBCD computer policies' $root $_.Exception.Message }
-        try {
-            $gmsas=@(Get-ADServiceAccount -LDAPFilter '(objectClass=msDS-GroupManagedServiceAccount)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToRetrieveManagedPassword -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
-            $unresolved=0
-            foreach ($t in @($gmsas | Select-Object -First $MaxRelationshipObjects)) {
-                if (-not $t.PrincipalsAllowedToRetrieveManagedPassword) { $unresolved++; continue }
-                foreach ($p in @($t.PrincipalsAllowedToRetrieveManagedPassword | Where-Object {$_})) {
-                    $match=Get-PolicyMatch $p
-                    if ($match) {
-                        $script:relations.Add([pscustomobject][ordered]@{Type='gMSA retrieval policy';Target=$t.SamAccountName;Trustee=$match.Name;Via=$match.Source;Detail="gMSA Enabled=$($t.Enabled); policy match only; no password queried"})
-                        Add-Finding 'High' 'gMSA' 'Matching principal listed in gMSA retrieval policy' "$($match.Name) -> $($t.SamAccountName)" 'Validate intended authorized hosts and gMSA privileges; coordinate remediation if unexpected. No managed password was retrieved.'
+                $status=if ($rbcd.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
+                Add-Coverage 'RBCD computer policies' $status $root "Computer objects with configured attribute; examined $([Math]::Min($rbcd.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable resolved policy=$unresolved; service/user objects excluded."
+            } catch { Add-Problem 'RBCD computer policies' $root $_.Exception.Message }
+            Write-EngineStage "Domain-wide gMSA retrieval-policy scan (up to $MaxRelationshipObjects accounts)…"
+            try {
+                $gmsas=@(Get-ADServiceAccount -LDAPFilter '(objectClass=msDS-GroupManagedServiceAccount)' -SearchBase $root -Server $dc -Properties PrincipalsAllowedToRetrieveManagedPassword -ResultPageSize 200 -ErrorAction Stop | Select-Object -First ($MaxRelationshipObjects+1))
+                Write-EngineStage "gMSA query returned $($gmsas.Count) account(s)."
+                $unresolved=0
+                foreach ($t in @($gmsas | Select-Object -First $MaxRelationshipObjects)) {
+                    if (-not $t.PrincipalsAllowedToRetrieveManagedPassword) { $unresolved++; continue }
+                    foreach ($p in @($t.PrincipalsAllowedToRetrieveManagedPassword | Where-Object {$_})) {
+                        $match=Get-PolicyMatch $p
+                        if ($match) {
+                            $script:relations.Add([pscustomobject][ordered]@{Type='gMSA retrieval policy';Target=$t.SamAccountName;Trustee=$match.Name;Via=$match.Source;Detail="gMSA Enabled=$($t.Enabled); policy match only; no password queried"})
+                            Add-Finding 'High' 'gMSA' 'Matching principal listed in gMSA retrieval policy' "$($match.Name) -> $($t.SamAccountName)" 'Validate intended authorized hosts and gMSA privileges; coordinate remediation if unexpected. No managed password was retrieved.'
+                        }
                     }
                 }
-            }
-            $status=if ($gmsas.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
-            Add-Coverage 'gMSA policies' $status $root "Examined $([Math]::Min($gmsas.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable policy=$unresolved. Policy only; no password access attempted."
-        } catch { Add-Problem 'gMSA policies' $root $_.Exception.Message }
+                $status=if ($gmsas.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
+                Add-Coverage 'gMSA policies' $status $root "Examined $([Math]::Min($gmsas.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable policy=$unresolved. Policy only; no password access attempted."
+            } catch { Add-Problem 'gMSA policies' $root $_.Exception.Message }
+        } else {
+            Add-Coverage 'RBCD computer policies' 'Not run' $root 'Domain-wide RBCD enumeration skipped. This computer''s own PrincipalsAllowedToDelegateToAccount was still read. Enable -IncludeDomainWideScan (GUI: Scan domain RBCD / gMSA / OU-GPO ACLs).'
+            Add-Coverage 'gMSA policies' 'Not run' $root 'Domain-wide gMSA retrieval-policy enumeration skipped. Enable -IncludeDomainWideScan. No managed password is retrieved.'
+        }
 
+        Write-EngineStage 'Reading domain context, computer ACL, AdminSDHolder, and privileged-group ACLs…'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Domain context and ACLs' -PercentComplete 55
         try {
             $quota=$null
@@ -1081,9 +1109,13 @@ function Invoke-Assessment {
         Read-BaseAcl $root 'Domain root' $dc
         Read-BaseAcl "CN=AdminSDHolder,CN=System,$root" 'AdminSDHolder' $dc
         Read-BaseAcl $script:computerDN 'Assessed computer' $dc
-        # The default review covers OU and GPO object ACLs and selected security groups,
-        # not every user/group/computer object. Optional explicit subtree provides deeper review.
-        Read-AclScope $root '(|(objectClass=organizationalUnit)(objectClass=groupPolicyContainer))' $MaxCriticalObjects 'OUs and GPO directory objects' $dc
+        # Domain-wide OU/GPO ACL enumeration is optional: nTSecurityDescriptor on
+        # hundreds of objects is the usual multi-minute hang for a single-account run.
+        if ($IncludeDomainWideScan) {
+            Read-AclScope $root '(|(objectClass=organizationalUnit)(objectClass=groupPolicyContainer))' $MaxCriticalObjects 'OUs and GPO directory objects' $dc
+        } else {
+            Add-Coverage 'ACL scope' 'Not run' $root 'OU and GPO directory ACL enumeration skipped. Domain root, AdminSDHolder, the computer object, and privileged-group ACLs were still read. Enable -IncludeDomainWideScan.'
+        }
         $criticalRids=@(512,516,520,526)
         $isForestRoot = $false
         try {
@@ -1124,11 +1156,13 @@ function Invoke-Assessment {
             Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Requested local Administrators group checks' -PercentComplete 78
             foreach ($hostName in (Get-UniqueHostNames $LocalAdminComputer)) {
                 try {
+                    Write-EngineStage "Local Administrators on $hostName (CIM timeout 8s)…"
                     $system = $null
                     $members = @()
                     try {
-                        $system = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $hostName -ErrorAction Stop
+                        $system = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $hostName -OperationTimeoutSec 8 -ErrorAction Stop
                     } catch {
+                        if ($_.Exception.Message -match 'timed out|timeout|expired') { throw }
                         $system = Get-WmiObject -Class Win32_ComputerSystem -ComputerName $hostName -ErrorAction Stop
                     }
                     if ($system.DomainRole -in 4,5) {
@@ -1138,11 +1172,12 @@ function Invoke-Assessment {
                     # Filter by well-known SID, not localized group name. Query only requested hosts.
                     $usedCim = $false
                     try {
-                        $admin = @(Get-CimInstance -ClassName Win32_Group -Filter "LocalAccount=TRUE AND SID='S-1-5-32-544'" -ComputerName $hostName -ErrorAction Stop)
+                        $admin = @(Get-CimInstance -ClassName Win32_Group -Filter "LocalAccount=TRUE AND SID='S-1-5-32-544'" -ComputerName $hostName -OperationTimeoutSec 8 -ErrorAction Stop)
                         if ($admin.Count -ne 1) { throw 'Local Administrators group could not be uniquely resolved.' }
-                        $members = @(Get-CimAssociatedInstance -InputObject $admin[0] -Association Win32_GroupUser -ErrorAction Stop)
+                        $members = @(Get-CimAssociatedInstance -InputObject $admin[0] -Association Win32_GroupUser -OperationTimeoutSec 8 -ErrorAction Stop)
                         $usedCim = $true
                     } catch {
+                        if ($_.Exception.Message -match 'timed out|timeout|expired') { throw }
                         $admin=@(Get-WmiObject -Class Win32_Group -Filter "LocalAccount=TRUE AND SID='S-1-5-32-544'" -ComputerName $hostName -ErrorAction Stop)
                         if ($admin.Count -ne 1 -or -not $admin[0].__RELPATH) { throw 'Local Administrators group could not be uniquely resolved.' }
                         $wql='ASSOCIATORS OF {'+$admin[0].__RELPATH+'} WHERE AssocClass=Win32_GroupUser Role=GroupComponent'
@@ -1179,6 +1214,7 @@ function Invoke-Assessment {
         Add-Coverage 'Network segmentation' 'Not run' 'DEV/PROD boundary' 'No connectivity probes; firewall exposure and routing must be validated by infrastructure/security teams.'
         Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Optional Security event logs' -PercentComplete 87
         if ($IncludeEvents) {
+            Write-EngineStage "Querying Security events (last $EventHours hour(s)). This often takes several minutes on a DC…"
             try { Read-AccountEvents $computer $domainName $dc }
             catch { Add-Problem 'Security events' $dc $_.Exception.Message }
         } else { Add-Coverage 'Security events' 'Not run' 'DC and destination Security logs' 'Enable -IncludeEvents and specify -EventComputer for incident time window.' }
@@ -1342,6 +1378,8 @@ if ($SelfTest) {
     Assert-Test 'Argv binder account' ([string]$argvMap['Account'][0] -eq 'APP01$')
     Assert-Test 'Argv binder switch' ($argvMap.ContainsKey('OpenReport'))
     Assert-Test 'Argv binder repeated' ($argvMap['EventComputer'].Count -eq 2)
+    $argvWide = Get-CasaArgvMap @('-Account','APP01$','-IncludeDomainWideScan')
+    Assert-Test 'Argv binder domain-wide scan' ($argvWide.ContainsKey('IncludeDomainWideScan'))
     $headLines = Get-Content -LiteralPath $PSCommandPath -TotalCount 3
     Assert-Test 'Engine header has no param()' ($headLines[1] -match 'ErrorActionPreference' -and $headLines[1] -notmatch 'CmdletBinding' -and $headLines[1] -notmatch '^param\(')
     $headBytes = [System.IO.File]::ReadAllBytes($PSCommandPath)
@@ -1377,8 +1415,12 @@ try {
             $Account=Read-Host 'Computer account (e.g. GPDCCTM003VPM16$)'
             if (-not $Domain -and -not $Server) { $Domain=Read-Host 'AD DNS domain (blank = current domain)' }
             if (-not $IncludeEvents) {
-                $answer=Read-Host 'Query Security events on selected DC? [y/N]'
+                $answer=Read-Host 'Query Security events on selected DC? This can take several minutes. [y/N]'
                 if ($answer -match '^y(es)?$') { $IncludeEvents=$true }
+            }
+            if (-not $IncludeDomainWideScan) {
+                $answer=Read-Host 'Scan domain-wide RBCD, gMSA, and OU/GPO ACLs? This can take several minutes. [y/N]'
+                if ($answer -match '^y(es)?$') { $IncludeDomainWideScan=$true }
             }
         }
         $items=@([pscustomobject]@{Account=$Account;Domain=$Domain;Server=$Server})
@@ -1440,17 +1482,21 @@ parser (including PowerShell 7 for helper checks).
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' -IncludeEvents -EventHours 48 -EventComputer 'dc01.dev.example.com','server01.dev.example.com'
 .EXAMPLE
+.\Invoke-ComputerAccountSecurityAssessment.ps1 -Account 'GPDCCTM003VPM16$' -Domain 'dev.example.com' -IncludeDomainWideScan
+.EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -CsvPath .\samples\ComputerAccountAssessment.sample.csv -OutputDirectory C:\Temp\MachineAssessment
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .NOTES
-Version 1.5. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+Version 1.6. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
 host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
 DistinguishedName. -Gui opens the WinForms queue for one or many accounts
 (requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
-This file does not use param()/CmdletBinding so Windows PowerShell 5.1
-on the IR host can parse it. The GUI passes JSON via CASA_ENGINE_JSON;
-CLI still accepts -Account / -CsvPath on the command line via $args.
+Domain-wide RBCD, gMSA, and OU/GPO ACL scans are off unless
+-IncludeDomainWideScan is set (GUI checkbox). This file does not use
+param()/CmdletBinding so Windows PowerShell 5.1 on the IR host can parse it.
+The GUI passes JSON via CASA_ENGINE_JSON; CLI still accepts -Account /
+-CsvPath on the command line via $args.
 #>
 
