@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.4'
+$script:GuiVersion = '1.5'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -187,7 +187,8 @@ function New-AssessmentRunPlan {
         $LocalAdminComputer,
         $AclSearchBase,
         [bool]$OpenReport = $false,
-        [string]$TempDirectory
+        [string]$TempDirectory,
+        [string]$EngineLogPath
     )
     $accounts = New-GuiList
     foreach ($q in (Get-ObjectList $Queue)) {
@@ -233,6 +234,7 @@ function New-AssessmentRunPlan {
     Add-RepeatedNamedArgument $arg '-LocalAdminComputer' $LocalAdminComputer
     Add-RepeatedNamedArgument $arg '-AclSearchBase' $AclSearchBase
     if ($OpenReport -and $accounts.Count -eq 1) { $arg.Add('-OpenReport') }
+    if ($EngineLogPath) { $arg.Add('-EngineLogPath'); $arg.Add($EngineLogPath) }
 
     $csvRows = New-GuiList
     foreach ($a in $accounts) {
@@ -346,6 +348,8 @@ if ($SelfTest) {
     $src = Get-Content -LiteralPath $PSCommandPath -Raw -ErrorAction SilentlyContinue
     if (-not $src) { $src = Get-Content -LiteralPath $MyInvocation.MyCommand.Path -Raw }
     Assert-GuiTest 'STA relaunch does not exit the host' ($src -notmatch 'exit \$p\.ExitCode')
+    $planLog = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -EngineLogPath 'C:\Temp\engine.log'
+    Assert-GuiTest 'Engine log path is passed through' (($planLog.ArgumentList -contains '-EngineLogPath') -and ($planLog.ArgumentList -contains 'C:\Temp\engine.log'))
     if ($failures.Count) { throw ("GUI self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - ")) }
     Write-Host 'GUI self-test passed' -ForegroundColor Green
     return
@@ -453,6 +457,7 @@ function Show-AssessmentGui {
     $script:PlanCsvPath = ''
     $script:RunStarted = [datetime]::MinValue
     $script:LogOffset = 0
+    $script:LastEngineError = ''
     $script:LastRunFolder = ''
 
     $form = New-Object System.Windows.Forms.Form
@@ -878,10 +883,11 @@ function Show-AssessmentGui {
                 Write-UiLog ("Could not read summary: $($_.Exception.Message)") 'ERROR'
             }
         } elseif ($ExitCode -ne 0) {
+            $failMsg = "Engine exit code $ExitCode"
             foreach ($q in $script:Queue) {
                 if ($q.Status -eq 'Running' -or $q.Status -eq 'Queued') {
                     $q.Status = 'Failed'
-                    $q.Message = "Engine exit code $ExitCode"
+                    if (-not $q.Message) { $q.Message = $failMsg }
                 }
             }
         } else {
@@ -894,6 +900,11 @@ function Show-AssessmentGui {
         } else {
             Set-Status "Assessment finished with exit code $ExitCode."
             Write-UiLog "Assessment process exit code $ExitCode." 'ERROR'
+            $detail = $script:LastEngineError
+            if (-not $detail) {
+                $detail = "The engine exited with code $ExitCode and wrote no ERROR line. Typical causes: RSAT ActiveDirectory is not installed for Windows PowerShell 5.1, or this host cannot discover a domain controller. Fill Domain / Directory server and retry."
+            }
+            [System.Windows.Forms.MessageBox]::Show($form, $detail, 'Assessment failed', 'OK', 'Error') | Out-Null
         }
         $script:Proc = $null
         if ($script:PlanCsvPath -and (Test-Path -LiteralPath $script:PlanCsvPath)) {
@@ -914,7 +925,15 @@ function Show-AssessmentGui {
             if ([string]::IsNullOrWhiteSpace($chunk)) { return }
             foreach ($line in ($chunk -split "`r`n|`n")) {
                 if (-not $line) { continue }
-                Write-UiLog $line
+                if ($line -match '^ERROR:') {
+                    $script:LastEngineError = $line
+                    Write-UiLog $line 'ERROR'
+                    foreach ($q in $script:Queue) {
+                        if ($q.Status -eq 'Running' -or $q.Status -eq 'Queued') { $q.Message = $line }
+                    }
+                } else {
+                    Write-UiLog $line
+                }
                 if ($line -match '^\[(\d+)/(\d+)\] Assessing (.+) in domain') {
                     $cur = [int]$Matches[1]; $tot = [int]$Matches[2]; $who = $Matches[3]
                     $progress.Style = 'Continuous'
@@ -949,6 +968,16 @@ function Show-AssessmentGui {
             $engine = Get-AssessmentEnginePath
             $exe = Get-WindowsPowerShellExe
             $eventHosts = Get-OptionEventHosts
+            $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $script:StdOutPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-out-$stamp.txt"
+            $script:StdErrPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-err-$stamp.txt"
+            $script:LogOffset = 0
+            $script:LastEngineError = ''
+            $script:RunStarted = Get-Date
+            $script:LastRunFolder = ''
+            foreach ($q in $script:Queue) { $q.Status = 'Queued'; $q.Message = '' }
+            $script:Queue[0].Status = 'Running'
+            Update-QueueGrid
             $plan = New-AssessmentRunPlan -Queue $script:Queue -EnginePath $engine -PowerShellExe $exe `
                 -OutputDirectory $outDir -Domain $txtDomain.Text.Trim() -Server $txtServer.Text.Trim() `
                 -PasswordAgeWarningDays ([int]$numAge.Value) `
@@ -958,20 +987,12 @@ function Show-AssessmentGui {
                 -LocalAdminComputer (ConvertTo-LineArray $txtAdmins.Text) `
                 -AclSearchBase (ConvertTo-LineArray $txtAcl.Text) `
                 -OpenReport ([bool]$chkOpen.Checked) `
-                -TempDirectory ([System.IO.Path]::GetTempPath())
+                -TempDirectory ([System.IO.Path]::GetTempPath()) `
+                -EngineLogPath $script:StdOutPath
             if ($plan.CsvPath) {
                 Write-QueueCsv $plan.CsvRows $plan.CsvPath
                 $script:PlanCsvPath = $plan.CsvPath
             } else { $script:PlanCsvPath = '' }
-            $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-            $script:StdOutPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-out-$stamp.txt"
-            $script:StdErrPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-err-$stamp.txt"
-            $script:LogOffset = 0
-            $script:RunStarted = Get-Date
-            $script:LastRunFolder = ''
-            foreach ($q in $script:Queue) { $q.Status = 'Queued'; $q.Message = '' }
-            $script:Queue[0].Status = 'Running'
-            Update-QueueGrid
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
             Write-UiLog $plan.ArgumentString
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -979,37 +1000,9 @@ function Show-AssessmentGui {
             $psi.Arguments = $plan.ArgumentString
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
-            $outFs = New-Object System.IO.FileStream($script:StdOutPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            $errFs = New-Object System.IO.FileStream($script:StdErrPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            $outWriter = New-Object System.IO.StreamWriter($outFs, [System.Text.Encoding]::UTF8)
-            $errWriter = New-Object System.IO.StreamWriter($errFs, [System.Text.Encoding]::UTF8)
-            $outWriter.AutoFlush = $true; $errWriter.AutoFlush = $true
-            $script:StdOutWriter = $outWriter
-            $script:StdErrWriter = $errWriter
-            $script:LogLock = New-Object object
-            $handlerOut = [System.Diagnostics.DataReceivedEventHandler]{
-                param($s,$e)
-                if (-not $e.Data) { return }
-                [System.Threading.Monitor]::Enter($script:LogLock)
-                try { if ($script:StdOutWriter) { $script:StdOutWriter.WriteLine($e.Data) } } finally { [System.Threading.Monitor]::Exit($script:LogLock) }
-            }
-            $handlerErr = [System.Diagnostics.DataReceivedEventHandler]{
-                param($s,$e)
-                if (-not $e.Data) { return }
-                [System.Threading.Monitor]::Enter($script:LogLock)
-                try { if ($script:StdErrWriter) { $script:StdErrWriter.WriteLine($e.Data) } } finally { [System.Threading.Monitor]::Exit($script:LogLock) }
-            }
-            $proc.add_OutputDataReceived($handlerOut)
-            $proc.add_ErrorDataReceived($handlerErr)
             [void]$proc.Start()
-            $proc.BeginOutputReadLine()
-            $proc.BeginErrorReadLine()
             $script:Proc = $proc
             $btnRun.Enabled = $false
             $btnCancel.Enabled = $true

@@ -28,7 +28,7 @@ parser (including PowerShell 7 for helper checks).
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .NOTES
-Version 1.2. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+Version 1.3. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
 host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
 DistinguishedName. -Gui opens the WinForms queue for one or many accounts
@@ -57,12 +57,51 @@ param(
     [ValidateRange(1,720)][int]$EventHours = 24,
     [ValidateRange(1,10000)][int]$MaxEventsPerHost = 500,
     [string[]]$ExpectedSourceIP,
-    [switch]$OpenReport
+    [switch]$OpenReport,
+    [string]$EngineLogPath
 )
 $ErrorActionPreference = 'Stop'
 # This script targets Windows PowerShell; live assessment uses RSAT and Windows event-log APIs.
+$script:EngineLogPath = ''
+$script:EngineLogWriter = $null
 
 function New-List { return ,(New-Object 'System.Collections.Generic.List[object]') }
+function Start-EngineLog {
+    param([string]$Path)
+    $script:EngineLogPath = $Path
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void](New-Item -Path $dir -ItemType Directory -Force) }
+    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    $script:EngineLogWriter = New-Object System.IO.StreamWriter($fs, [System.Text.Encoding]::UTF8)
+    $script:EngineLogWriter.AutoFlush = $true
+    $script:EngineLogWriter.WriteLine(('Engine started {0:o}' -f (Get-Date)))
+}
+function Stop-EngineLog {
+    try {
+        if ($script:EngineLogWriter) { $script:EngineLogWriter.Dispose(); $script:EngineLogWriter = $null }
+    } catch { }
+}
+function Write-EngineLine {
+    param([string]$Message, [string]$ForegroundColor = '')
+    if ($script:EngineLogWriter) {
+        try { $script:EngineLogWriter.WriteLine($Message) } catch { }
+    }
+    try {
+        if ($ForegroundColor) { Write-Host $Message -ForegroundColor $ForegroundColor } else { Write-Host $Message }
+    } catch { }
+}
+function Write-SafeProgress {
+    param([int]$Id = 1, [string]$Activity = '', [string]$Status = '', [int]$PercentComplete = -1, [switch]$Completed)
+    try {
+        if ([Console]::IsOutputRedirected) { return }
+        $p = @{ Id = $Id; Activity = $Activity }
+        if ($Completed) { Write-Progress @p -Completed; return }
+        if ($Status) { $p['Status'] = $Status }
+        if ($PercentComplete -ge 0) { $p['PercentComplete'] = $PercentComplete }
+        Write-Progress @p
+    } catch { }
+}
 function Add-Coverage {
     param([string]$Check,[string]$Status,[string]$Scope,[string]$Detail)
     $script:coverage.Add([pscustomobject][ordered]@{Check=$Check;Status=$Status;Scope=$Scope;Detail=$Detail})
@@ -542,13 +581,13 @@ function Read-AclScope {
         $toProcess = if ($truncated) { @($objects | Select-Object -First $Limit) } else { $objects }
         foreach ($obj in $toProcess) {
             $count++
-            if ($count % 100 -eq 0) { Write-Progress -Id 2 -Activity "ACL scan: $Label" -Status "$count objects processed (cap $Limit)" -PercentComplete ([Math]::Min(99,100*$count/$Limit)) }
+            if ($count % 100 -eq 0) { Write-SafeProgress -Id 2 -Activity "ACL scan: $Label" -Status "$count objects processed (cap $Limit)" -PercentComplete ([Math]::Min(99,100*$count/$Limit)) }
             Add-AclObject $obj $Label
         }
         $status=if ($truncated -or $script:aclUnavailable -gt $before) {'Partial'} else {'Complete'}
         Add-Coverage 'ACL scope' $status $Root "$Label; filter=$Filter; processed=$count; cap=$Limit; truncated=$truncated; new unreadable ACLs=$($script:aclUnavailable-$before)."
     } catch { Add-Problem 'ACL scope' $Root "$Label; enumeration stopped after $count returned objects: $($_.Exception.Message)" }
-    finally { Write-Progress -Id 2 -Activity "ACL scan: $Label" -Completed }
+    finally { Write-SafeProgress -Id 2 -Activity "ACL scan: $Label" -Completed }
 }
 
 function Get-XPathLiteral {
@@ -715,7 +754,7 @@ function Invoke-Assessment {
         $root=[string]$domainObj.DistinguishedName
         $domainSid=Get-SidString $domainObj.DomainSID
         Add-Coverage 'Directory connection' 'Complete' $dc "Domain=$domainName; naming context=$root"
-        Write-Progress -Id 1 -Activity "Assessing $RequestedAccount" -Status 'Account configuration' -PercentComplete 10
+        Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Status 'Account configuration' -PercentComplete 10
         $lookup = ConvertTo-ComputerLookup $RequestedAccount $domainObj
         $props=@('DNSHostName','OperatingSystem','OperatingSystemVersion','PasswordLastSet','LastLogonDate','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo','PrincipalsAllowedToDelegateToAccount','msDS-SupportedEncryptionTypes','SIDHistory','Description','msDS-KeyCredentialLink')
         # Request only named attributes, never -Properties * or confidential credential attributes.
@@ -776,7 +815,7 @@ function Invoke-Assessment {
         Add-Principal 'S-1-5-11' 'Authenticated Users' 'Broad' ''
         Add-Principal 'S-1-5-32-545' 'Users' 'Broad' ''
         Add-Principal 'S-1-5-32-554' 'Pre-Windows 2000 Compatible Access' 'Broad' ''
-        Write-Progress -Id 1 -Activity "Assessing $identity" -Status 'Security groups and privileges' -PercentComplete 22
+        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Security groups and privileges' -PercentComplete 22
         $directSids=@{}
         $directOk=$false
         try {
@@ -840,7 +879,7 @@ function Invoke-Assessment {
             }
         }
 
-        Write-Progress -Id 1 -Activity "Assessing $identity" -Status 'Kerberos and service account policies' -PercentComplete 37
+        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Kerberos and service account policies' -PercentComplete 37
         if ($unconstrained) {
             $script:relations.Add([pscustomobject][ordered]@{Type='Unconstrained delegation';Target=$identity;Trustee=$identity;Via='Account flag';Detail='TrustedForDelegation=True'})
             Add-Finding $(if($isDC){'Info'}else{'High'}) 'Delegation' 'Unconstrained delegation flag set' $identity 'Review delegated credentials and necessity. This flag is expected on domain controllers.'
@@ -889,7 +928,7 @@ function Invoke-Assessment {
             Add-Coverage 'gMSA policies' $status $root "Examined $([Math]::Min($gmsas.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable policy=$unresolved. Policy only; no password access attempted."
         } catch { Add-Problem 'gMSA policies' $root $_.Exception.Message }
 
-        Write-Progress -Id 1 -Activity "Assessing $identity" -Status 'Domain context and ACLs' -PercentComplete 55
+        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Domain context and ACLs' -PercentComplete 55
         try {
             $quota=$null
             foreach ($qn in @('ms-DS-MachineAccountQuota','msDS-MachineAccountQuota')) {
@@ -961,7 +1000,7 @@ function Invoke-Assessment {
             Add-Coverage 'Optional ACL subtree' 'Not run' $root 'No -AclSearchBase specified; arbitrary AD user, computer and group ACLs outside default scope were not scanned.'
         }
         if ($LocalAdminComputer) {
-            Write-Progress -Id 1 -Activity "Assessing $identity" -Status 'Requested local Administrators group checks' -PercentComplete 78
+            Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Requested local Administrators group checks' -PercentComplete 78
             foreach ($hostName in (Get-UniqueHostNames $LocalAdminComputer)) {
                 try {
                     $system = $null
@@ -1017,7 +1056,7 @@ function Invoke-Assessment {
             Add-Coverage 'AD CS and certificates' 'Not run' 'Certificate authorities/templates' 'Enable -IncludeCertificateTemplates for candidate template ACL entries. Issuance and CA configuration require separate review.'
         }
         Add-Coverage 'Network segmentation' 'Not run' 'DEV/PROD boundary' 'No connectivity probes; firewall exposure and routing must be validated by infrastructure/security teams.'
-        Write-Progress -Id 1 -Activity "Assessing $identity" -Status 'Optional Security event logs' -PercentComplete 87
+        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Optional Security event logs' -PercentComplete 87
         if ($IncludeEvents) {
             try { Read-AccountEvents $computer $domainName $dc }
             catch { Add-Problem 'Security events' $dc $_.Exception.Message }
@@ -1025,7 +1064,7 @@ function Invoke-Assessment {
     } catch {
         Add-Problem 'Assessment interrupted' $RequestedAccount $_.Exception.Message
         Add-Finding 'Review' 'Coverage' 'Assessment could not complete' $_.Exception.Message 'Review errors, permissions, RSAT, directory connectivity and account identity; rerun affected checks.'
-    } finally { Write-Progress -Id 1 -Activity "Assessing $RequestedAccount" -Completed }
+    } finally { Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Completed }
     return (Save-Report $Folder $identity $domainName $dc)
 }
 
@@ -1170,6 +1209,11 @@ if ($SelfTest) {
     Assert-Test 'CSV formula escape' ($csv.Note -eq "'=1+1")
     Assert-Test 'Review count' ($result.Review -eq 1)
     Assert-Test 'Report file exists' (Test-Path -LiteralPath $result.Report)
+    $logProbe = Join-Path $folder 'engine-log-selftest.txt'
+    Start-EngineLog $logProbe
+    Write-EngineLine 'hello-log'
+    Stop-EngineLog
+    Assert-Test 'Engine log file' ((Get-Content -LiteralPath $logProbe -Raw) -match 'hello-log')
     $guiCompanion = Join-Path $PSScriptRoot 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1'
     if (-not $PSScriptRoot) { $guiCompanion = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'Invoke-ComputerAccountSecurityAssessment.Gui.ps1' }
     Assert-Test 'GUI companion is beside this script' (Test-Path -LiteralPath $guiCompanion)
@@ -1181,54 +1225,65 @@ if ($SelfTest) {
     if ($OpenReport) { Start-Process -FilePath $result.Report }
     return
 }
-if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
-    throw 'ActiveDirectory module (RSAT AD DS tools) is required. Install via approved administration process; then run in Windows PowerShell 5.1.'
-}
-Import-Module ActiveDirectory -ErrorAction Stop
-if ($ExpectedSourceIP) {
-    foreach ($address in $ExpectedSourceIP) { if (-not (Normalize-IP $address)) { throw "Invalid -ExpectedSourceIP value: $address" } }
-}
-if ($PSCmdlet.ParameterSetName -eq 'Bulk') {
-    $rawItems=@(Import-Csv -LiteralPath $CsvPath)
-    if ($rawItems.Count -eq 0) { throw 'CSV must have at least one row. Optional Domain and Server headers override defaults per row.' }
-    $items=ConvertTo-AssessmentCsvRows $rawItems
-    if (@($items | Where-Object { -not [string]::IsNullOrWhiteSpace($_.Account) }).Count -eq 0) {
-        throw 'CSV must have an Account column (or Name / SamAccountName / ComputerName / DNSHostName / DistinguishedName) with at least one value.'
+try {
+    Start-EngineLog $EngineLogPath
+    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+        throw 'ActiveDirectory module (RSAT AD DS tools) is required. Install via approved administration process; then run in Windows PowerShell 5.1.'
     }
-} else {
-    if (-not $Account) {
-        Write-Host 'Active Directory Computer Account Security Assessment' -ForegroundColor Cyan
-        Write-Host 'Read-only. Reports are written locally; optional log collection is disabled unless selected.' -ForegroundColor Gray
-        $Account=Read-Host 'Computer account (e.g. GPDCCTM003VPM16$)'
-        if (-not $Domain -and -not $Server) { $Domain=Read-Host 'AD DNS domain (blank = current domain)' }
-        if (-not $IncludeEvents) {
-            $answer=Read-Host 'Query Security events on selected DC? [y/N]'
-            if ($answer -match '^y(es)?$') { $IncludeEvents=$true }
+    Write-EngineLine 'Loading ActiveDirectory module...'
+    Import-Module ActiveDirectory -ErrorAction Stop
+    Write-EngineLine 'ActiveDirectory module loaded.'
+    if ($ExpectedSourceIP) {
+        foreach ($address in $ExpectedSourceIP) { if (-not (Normalize-IP $address)) { throw "Invalid -ExpectedSourceIP value: $address" } }
+    }
+    if ($PSCmdlet.ParameterSetName -eq 'Bulk') {
+        $rawItems=@(Import-Csv -LiteralPath $CsvPath)
+        if ($rawItems.Count -eq 0) { throw 'CSV must have at least one row. Optional Domain and Server headers override defaults per row.' }
+        $items=ConvertTo-AssessmentCsvRows $rawItems
+        if (@($items | Where-Object { -not [string]::IsNullOrWhiteSpace($_.Account) }).Count -eq 0) {
+            throw 'CSV must have an Account column (or Name / SamAccountName / ComputerName / DNSHostName / DistinguishedName) with at least one value.'
         }
+    } else {
+        if (-not $Account) {
+            Write-EngineLine 'Active Directory Computer Account Security Assessment' 'Cyan'
+            Write-EngineLine 'Read-only. Reports are written locally; optional log collection is disabled unless selected.' 'Gray'
+            $Account=Read-Host 'Computer account (e.g. GPDCCTM003VPM16$)'
+            if (-not $Domain -and -not $Server) { $Domain=Read-Host 'AD DNS domain (blank = current domain)' }
+            if (-not $IncludeEvents) {
+                $answer=Read-Host 'Query Security events on selected DC? [y/N]'
+                if ($answer -match '^y(es)?$') { $IncludeEvents=$true }
+            }
+        }
+        $items=@([pscustomobject]@{Account=$Account;Domain=$Domain;Server=$Server})
     }
-    $items=@([pscustomobject]@{Account=$Account;Domain=$Domain;Server=$Server})
+    if (@($items | Where-Object {[string]::IsNullOrWhiteSpace([string]$_.Account)}).Count -gt 0) { throw 'At least one row has no Account value. Correct the input and rerun.' }
+    $runName='Run_'+(Get-Date -Format 'yyyyMMdd_HHmmss')+'_'+([guid]::NewGuid().ToString('N').Substring(0,8))
+    $runFolder=Join-Path $OutputDirectory $runName
+    [void](New-Item -Path $runFolder -ItemType Directory -Force)
+    $results=New-List
+    $i=0
+    foreach ($item in $items) {
+        $i++
+        $dom=if ($item.Domain) {[string]$item.Domain} else {$Domain}
+        $srv=if ($item.Server) {[string]$item.Server} else {$Server}
+        $safe=([string]$item.Account -replace '[^a-zA-Z0-9._-]','_')
+        if ($safe.Length -gt 65) {$safe=$safe.Substring(0,65)}
+        $folder=Join-Path $runFolder ('{0:D3}_{1}' -f $i,$safe)
+        Write-EngineLine "[$i/$($items.Count)] Assessing $($item.Account) in domain '$dom'..." 'Cyan'
+        $result=Invoke-Assessment ([string]$item.Account) $dom $srv $folder
+        $results.Add($result)
+        Write-EngineLine "  Critical=$($result.Critical); High=$($result.High); Review=$($result.Review); Coverage gaps=$($result.CoverageGaps)"
+        Write-EngineLine ("  Report: $($result.Report)") 'Green'
+    }
+    Export-SafeCsv $results (Join-Path $runFolder 'Assessment-Summary.csv')
+    Write-EngineLine "Assessment output: $runFolder" 'Cyan'
+    Write-EngineLine 'No findings does not mean no compromise. Review coverage and correlate with EDR.' 'Yellow'
+    if ($OpenReport -and $results.Count -eq 1) { Start-Process -FilePath $results[0].Report }
+    $results | Format-Table Account,Domain,Critical,High,Review,CoverageGaps -AutoSize
+} catch {
+    Write-EngineLine ("ERROR: " + $_.Exception.Message) 'Red'
+    if ($_.ScriptStackTrace) { Write-EngineLine $_.ScriptStackTrace }
+    throw
+} finally {
+    Stop-EngineLog
 }
-if (@($items | Where-Object {[string]::IsNullOrWhiteSpace([string]$_.Account)}).Count -gt 0) { throw 'At least one row has no Account value. Correct the input and rerun.' }
-$runName='Run_'+(Get-Date -Format 'yyyyMMdd_HHmmss')+'_'+([guid]::NewGuid().ToString('N').Substring(0,8))
-$runFolder=Join-Path $OutputDirectory $runName
-[void](New-Item -Path $runFolder -ItemType Directory -Force)
-$results=New-List
-$i=0
-foreach ($item in $items) {
-    $i++
-    $dom=if ($item.Domain) {[string]$item.Domain} else {$Domain}
-    $srv=if ($item.Server) {[string]$item.Server} else {$Server}
-    $safe=([string]$item.Account -replace '[^a-zA-Z0-9._-]','_')
-    if ($safe.Length -gt 65) {$safe=$safe.Substring(0,65)}
-    $folder=Join-Path $runFolder ('{0:D3}_{1}' -f $i,$safe)
-    Write-Host "[$i/$($items.Count)] Assessing $($item.Account) in domain '$dom'..." -ForegroundColor Cyan
-    $result=Invoke-Assessment ([string]$item.Account) $dom $srv $folder
-    $results.Add($result)
-    Write-Host "  Critical=$($result.Critical); High=$($result.High); Review=$($result.Review); Coverage gaps=$($result.CoverageGaps)"
-    Write-Host "  Report: $($result.Report)" -ForegroundColor Green
-}
-Export-SafeCsv $results (Join-Path $runFolder 'Assessment-Summary.csv')
-Write-Host "Assessment output: $runFolder" -ForegroundColor Cyan
-Write-Host 'No findings does not mean no compromise. Review coverage and correlate with EDR.' -ForegroundColor Yellow
-if ($OpenReport -and $results.Count -eq 1) { Start-Process -FilePath $results[0].Report }
-$results | Format-Table Account,Domain,Critical,High,Review,CoverageGaps -AutoSize
