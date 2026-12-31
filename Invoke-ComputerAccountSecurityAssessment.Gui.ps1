@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.7'
+$script:GuiVersion = '2.8'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -861,7 +861,7 @@ function Show-AssessmentGui {
     $chkOpen.Text = 'Open HTML report when a single account finishes'; $chkOpen.AutoSize = $true; $chkOpen.ForeColor = $script:colText; $chkOpen.Checked = $true
 
     $opt.Controls.Add((Add-OptLabel 'Domain'), 0, 1); $opt.Controls.Add($txtDomain, 1, 1)
-    $opt.Controls.Add((Add-OptLabel 'Directory server'), 0, 2); $opt.Controls.Add($txtServer, 1, 2)
+    $opt.Controls.Add((Add-OptLabel 'Directory DC'), 0, 2); $opt.Controls.Add($txtServer, 1, 2)
     $opt.Controls.Add((Add-OptLabel 'Output folder'), 0, 3); $opt.Controls.Add($outRow, 1, 3)
     $opt.Controls.Add((Add-OptLabel 'Password-age days'), 0, 4); $opt.Controls.Add($numAge, 1, 4)
     $opt.SetColumnSpan($chkEvents, 2); $opt.Controls.Add($chkEvents, 0, 5)

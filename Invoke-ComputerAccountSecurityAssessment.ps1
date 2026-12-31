@@ -284,6 +284,124 @@ function Resolve-DirectoryServerName {
     }
     throw 'Directory server hostname was not returned.'
 }
+function Get-DirectoryHostKey {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $t = $Name.Trim().TrimStart('\')
+    $dot = $t.IndexOf('.')
+    if ($dot -gt 0) { $t = $t.Substring(0, $dot) }
+    return $t.TrimEnd('$').ToLowerInvariant()
+}
+function Test-SameDirectoryHost {
+    param([string]$Left, [string]$Right)
+    $a = Get-DirectoryHostKey $Left
+    $b = Get-DirectoryHostKey $Right
+    if (-not $a -or -not $b) { return $false }
+    return ($a -eq $b)
+}
+function Test-AdwsContactError {
+    param($ErrorRecord)
+    $m = ''
+    try { $m = [string]$ErrorRecord.Exception.Message } catch { $m = [string]$ErrorRecord }
+    return ($m -match 'Unable to contact the server' -or $m -match 'Active Directory Web Services' -or $m -match 'server does not exist' -or $m -match 'currently down')
+}
+function Get-DirectoryServerCandidates {
+    param([string]$PreferredServer, [string]$Account)
+    $out = New-List
+    $seen = @{}
+    $names = New-List
+    if ($PreferredServer) { $names.Add($PreferredServer) }
+    if ($env:LOGONSERVER) { $names.Add([string]$env:LOGONSERVER) }
+    foreach ($raw in $names) {
+        $n = ([string]$raw).Trim().TrimStart('\')
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        $key = $n.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        if ($Account -and (Test-SameDirectoryHost $n $Account)) { continue }
+        $seen[$key] = $true
+        $out.Add($n)
+    }
+    return [string[]]$out.ToArray()
+}
+function Get-AdDomainOnServer {
+    param([string]$Server, [string]$PreferredDomain)
+    $p = @{ ErrorAction = 'Stop' }
+    if (-not [string]::IsNullOrWhiteSpace($Server)) { $p['Server'] = $Server }
+    elseif (-not [string]::IsNullOrWhiteSpace($PreferredDomain)) { $p['Identity'] = $PreferredDomain }
+    $domainObj = Get-ADDomain @p
+    if ($PreferredDomain -and $PreferredDomain -ine $domainObj.DNSRoot -and $PreferredDomain -ine $domainObj.NetBIOSName) {
+        throw "Selected server domain '$($domainObj.DNSRoot)' does not match requested domain '$PreferredDomain'."
+    }
+    return $domainObj
+}
+function Connect-AssessmentDirectory {
+    param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
+    $attempts = New-List
+    $specified = ([string]$PreferredServer).Trim().TrimStart('\')
+    if ($specified -and $Account -and (Test-SameDirectoryHost $specified $Account)) {
+        Write-EngineStage "Directory server '$specified' is the assessed computer, not a DC. Discovering a domain controller; the target host can be offline."
+        Add-Coverage 'Specified directory server' 'Not run' $specified 'Matches the assessed computer. Directory analysis uses a domain controller with ADWS. The computer does not need to be online.'
+        $specified = ''
+    }
+    $candidates = @(Get-DirectoryServerCandidates $specified $Account)
+    foreach ($name in $candidates) {
+        Write-EngineStage "Trying Active Directory Web Services on $name..."
+        try {
+            $domainObj = Get-AdDomainOnServer $name $PreferredDomain
+            if ($PreferredServer -and -not (Test-SameDirectoryHost $name $PreferredServer)) {
+                Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis against $name. The assessed computer does not need to be online."
+            }
+            return [pscustomobject]@{ DC = $name; Domain = $domainObj }
+        } catch {
+            Write-EngineStage "No ADWS on ${name}: $($_.Exception.Message)"
+            $attempts.Add("${name}: $($_.Exception.Message)")
+        }
+    }
+    Write-EngineStage 'Discovering a domain controller...'
+    $discoverParams = @{ ErrorAction = 'Stop' }
+    if ($PreferredDomain) { $discoverParams['DomainName'] = $PreferredDomain }
+    $discovered = New-List
+    try {
+        $discovered.Add((Resolve-DirectoryServerName (Get-ADDomainController -Discover -Service ADWS @discoverParams)))
+    } catch {
+        $attempts.Add("Discover ADWS: $($_.Exception.Message)")
+        try {
+            $discovered.Add((Resolve-DirectoryServerName (Get-ADDomainController -Discover @discoverParams)))
+        } catch {
+            $attempts.Add("Discover: $($_.Exception.Message)")
+        }
+    }
+    foreach ($name in @($discovered)) {
+        if ([string]::IsNullOrWhiteSpace([string]$name)) { continue }
+        if ($Account -and (Test-SameDirectoryHost $name $Account)) { continue }
+        Write-EngineStage "Trying discovered DC $name..."
+        try {
+            $domainObj = Get-AdDomainOnServer $name $PreferredDomain
+            if ($PreferredServer) {
+                Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis against discovered DC $name."
+            }
+            return [pscustomobject]@{ DC = $name; Domain = $domainObj }
+        } catch {
+            Write-EngineStage "Discovered DC ${name} failed: $($_.Exception.Message)"
+            $attempts.Add("${name}: $($_.Exception.Message)")
+        }
+    }
+    Write-EngineStage 'Trying the current logon domain with no explicit server...'
+    try {
+        $domainObj = Get-AdDomainOnServer '' $PreferredDomain
+        $dcName = ''
+        try { if ($domainObj.PDCEmulator) { $dcName = [string]$domainObj.PDCEmulator } } catch { }
+        if (-not $dcName) { $dcName = [string]$domainObj.DNSRoot }
+        if ($PreferredServer) {
+            Add-Coverage 'Specified directory server' 'Partial' $PreferredServer "ADWS was not reachable on the specified server. Continuing directory analysis using the current logon domain ($dcName)."
+        }
+        return [pscustomobject]@{ DC = $dcName; Domain = $domainObj }
+    } catch {
+        $attempts.Add("Current domain: $($_.Exception.Message)")
+    }
+    $detail = ($attempts -join ' | ')
+    throw "Could not reach Active Directory Web Services. Directory analysis needs a reachable domain controller (ADWS), not connectivity to the assessed computer. Attempts: $detail"
+}
 function Test-IsSid {
     param([string]$Value)
     return ($Value -match '^S-\d(-\d+)+$')
@@ -871,22 +989,10 @@ function Invoke-Assessment {
     $dc=''; $domainName=$RequestedDomain; $identity=$RequestedAccount
     [void](New-Item -Path $Folder -ItemType Directory -Force)
     try {
-        Write-EngineStage $(if ($RequestedServer) { "Connecting to directory server $RequestedServer..." } else { 'Discovering a directory server...' })
-        if ($RequestedServer) {
-            $dc=$RequestedServer
-        } else {
-            $discoverParams = @{ ErrorAction = 'Stop' }
-            if ($RequestedDomain) { $discoverParams['DomainName'] = $RequestedDomain }
-            try {
-                $dcObj = Get-ADDomainController -Discover -Service ADWS @discoverParams
-            } catch {
-                $dcObj = Get-ADDomainController -Discover @discoverParams
-            }
-            $dc = Resolve-DirectoryServerName $dcObj
-        }
-        $domainObj=Get-ADDomain -Server $dc -ErrorAction Stop
+        $conn = Connect-AssessmentDirectory $RequestedServer $RequestedDomain $RequestedAccount
+        $dc = [string]$conn.DC
+        $domainObj = $conn.Domain
         $domainName=$domainObj.DNSRoot
-        if ($RequestedDomain -and $RequestedDomain -ine $domainObj.DNSRoot -and $RequestedDomain -ine $domainObj.NetBIOSName) { throw "Selected server domain '$domainName' does not match requested domain '$RequestedDomain'." }
         $root=[string]$domainObj.DistinguishedName
         $domainSid=Get-SidString $domainObj.DomainSID
         Add-Coverage 'Directory connection' 'Complete' $dc "Domain=$domainName; naming context=$root"
@@ -896,7 +1002,21 @@ function Invoke-Assessment {
         $props=@('DNSHostName','OperatingSystem','OperatingSystemVersion','PasswordLastSet','LastLogonDate','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','TrustedForDelegation','TrustedToAuthForDelegation','msDS-AllowedToDelegateTo','PrincipalsAllowedToDelegateToAccount','msDS-SupportedEncryptionTypes','SIDHistory','Description','msDS-KeyCredentialLink')
         # Request only named attributes, never -Properties * or confidential credential attributes.
         # Drop unknown names and retry: one bad property name fails the entire Get-ADComputer call.
-        $resolved = Get-AdComputerWithPropertyFallback -Lookup $lookup -DC $dc -Properties $props
+        try {
+            $resolved = Get-AdComputerWithPropertyFallback -Lookup $lookup -DC $dc -Properties $props
+        } catch {
+            if (-not (Test-AdwsContactError $_)) { throw }
+            Write-EngineStage "Account lookup via $dc failed ($($_.Exception.Message)). Rediscovering a DC..."
+            $conn = Connect-AssessmentDirectory '' $RequestedDomain $RequestedAccount
+            $dc = [string]$conn.DC
+            $domainObj = $conn.Domain
+            $domainName = $domainObj.DNSRoot
+            $root = [string]$domainObj.DistinguishedName
+            $domainSid = Get-SidString $domainObj.DomainSID
+            $lookup = ConvertTo-ComputerLookup $RequestedAccount $domainObj
+            $resolved = Get-AdComputerWithPropertyFallback -Lookup $lookup -DC $dc -Properties $props
+            Add-Coverage 'Directory connection' 'Partial' $dc "Retried account lookup after ADWS error; now using $dc."
+        }
         $computer = $resolved.Computer
         if (@($resolved.Dropped).Count) {
             Add-Coverage 'Account attributes' 'Partial' $dc ("Dropped unknown/unsupported properties: " + ((@($resolved.Dropped) | ForEach-Object { $_ }) -join ', '))
@@ -1307,6 +1427,16 @@ if ($SelfTest) {
     $dcFake = [pscustomobject]@{ HostName = 'DC01.dev.example.com'; Name = 'DC01' }
     Assert-Test 'DC HostName not first char' ((Resolve-DirectoryServerName $dcFake) -eq 'DC01.dev.example.com')
     Assert-Test 'First text not char index' ((Get-FirstTextValue 'DC01.dev.example.com') -eq 'DC01.dev.example.com')
+    Assert-Test 'Host key strips $' ((Get-DirectoryHostKey 'MDDFHFM002VPM19$') -eq 'mddfhfm002vpm19')
+    Assert-Test 'Host key uses first DNS label' ((Get-DirectoryHostKey 'APP01.contoso.com') -eq 'app01')
+    Assert-Test 'Same host SAM vs FQDN' (Test-SameDirectoryHost 'APP01$' 'app01.contoso.com')
+    Assert-Test 'Different hosts' (-not (Test-SameDirectoryHost 'AZOMIVP2202' 'MDDFHFM002VPM19'))
+    $skipDc = @(Get-DirectoryServerCandidates 'APP01$' 'APP01$')
+    Assert-Test 'Account is not a DC candidate' (@($skipDc | Where-Object { Test-SameDirectoryHost $_ 'APP01$' }).Count -eq 0)
+    $keepDc = @(Get-DirectoryServerCandidates 'DC01' 'APP01$')
+    Assert-Test 'Real DC stays a candidate' ($keepDc -contains 'DC01')
+    $adwsErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'Unable to contact the server. This is because this server does not exist, it is currently down, or it does not have the Active Directory Web Services running.' } }
+    Assert-Test 'ADWS error detector' (Test-AdwsContactError $adwsErr)
     $wrongIndex = [string]('DC01.dev.example.com'[0])
     Assert-Test 'Document HostName[0] pitfall' ($wrongIndex -eq 'D')
 
@@ -1490,13 +1620,15 @@ parser (including PowerShell 7 for helper checks).
 .EXAMPLE
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -Gui
 .NOTES
-Version 1.6. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
+Version 1.7. Account accepts SAM (with or without $), DOMAIN\SAM, UPN, DNS
 host name, SID, GUID (with or without braces) or distinguished name. Bulk CSV
 Account column aliases: SamAccountName, ComputerName, Name, DNSHostName,
 DistinguishedName. -Gui opens the WinForms queue for one or many accounts
 (requires Invoke-ComputerAccountSecurityAssessment.Gui.ps1 beside this file).
 Domain-wide RBCD, gMSA, and OU/GPO ACL scans are off unless
--IncludeDomainWideScan is set (GUI checkbox). This file does not use
+-IncludeDomainWideScan is set (GUI checkbox). If -Server is unreachable
+or is the assessed computer, another DC with ADWS is used; the target
+host does not need to be online. This file does not use
 param()/CmdletBinding so Windows PowerShell 5.1 on the IR host can parse it.
 The GUI passes JSON via CASA_ENGINE_JSON; CLI still accepts -Account /
 -CsvPath on the command line via $args.
