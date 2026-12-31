@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '2.4'
+$script:GuiVersion = '2.5'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -357,6 +357,18 @@ function ConvertTo-EngineArgumentJson {
     }
     return $dto
 }
+function Repair-Utf8BomFile {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return 0 }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $i = 0
+    while (($i + 2) -lt $bytes.Length -and $bytes[$i] -eq 0xEF -and $bytes[$i+1] -eq 0xBB -and $bytes[$i+2] -eq 0xBF) { $i += 3 }
+    if ($i -eq 0) { return 0 }
+    $new = New-Object byte[] ($bytes.Length - $i)
+    [Array]::Copy($bytes, $i, $new, 0, $new.Length)
+    [System.IO.File]::WriteAllBytes($Path, $new)
+    return [int]($i / 3)
+}
 function Get-EngineParseErrors {
     param([string]$Path)
     $out = New-GuiList
@@ -445,6 +457,8 @@ if ($SelfTest) {
     Assert-GuiTest 'JSON args include Account' ([string]$dto.Account -eq 'APP01$')
     $parseErrs = Get-EngineParseErrors $engine
     Assert-GuiTest 'Engine file parses' ($parseErrs.Count -eq 0)
+    $eb = [System.IO.File]::ReadAllBytes($engine)
+    Assert-GuiTest 'Engine file has no UTF-8 BOM' ($eb.Length -gt 0 -and $eb[0] -eq 0x23)
     $cli = @'
 #< CLIXML
 <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Unexpected attribute 'CmdletBinding'._x000D__x000A_</S></Objs>
@@ -1252,6 +1266,8 @@ function Show-AssessmentGui {
             $json = $dto | ConvertTo-Json -Depth 6
             [System.IO.File]::WriteAllText($script:PlanJsonPath, $json, (New-Object System.Text.UTF8Encoding $false))
             try {
+                $bomCount = Repair-Utf8BomFile $engine
+                if ($bomCount -gt 0) { Write-UiLog ("Removed {0} UTF-8 BOM prefix(es) from the engine file." -f $bomCount) 'WARN' }
                 $bytes = [System.IO.File]::ReadAllBytes($engine)
                 $n = [Math]::Min(16, $bytes.Length)
                 Write-UiLog ('Engine header bytes: ' + [BitConverter]::ToString($bytes[0..($n-1)]))

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 # Do not use [CmdletBinding()]/param() in this file. On the IR host, Windows
 # PowerShell 5.1 rejects those tokens here (ParseFile and -File) even though
@@ -1344,6 +1344,8 @@ if ($SelfTest) {
     Assert-Test 'Argv binder repeated' ($argvMap['EventComputer'].Count -eq 2)
     $headLines = Get-Content -LiteralPath $PSCommandPath -TotalCount 3
     Assert-Test 'Engine header has no param()' ($headLines[1] -match 'ErrorActionPreference' -and $headLines[1] -notmatch 'CmdletBinding' -and $headLines[1] -notmatch '^param\(')
+    $headBytes = [System.IO.File]::ReadAllBytes($PSCommandPath)
+    Assert-Test 'Engine file has no UTF-8 BOM' ($headBytes.Length -gt 0 -and $headBytes[0] -eq 0x23)
 
     if ($failures.Count -gt 0) {
         throw ("Self-test failed ($($failures.Count)):`n - " + ($failures -join "`n - "))
