@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.2'
+$script:GuiVersion = '1.3'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -354,11 +354,9 @@ if (-not $isWindows) {
     throw 'The assessment GUI requires Windows (WinForms). Use -SelfTest on this host, or run Invoke-ComputerAccountSecurityAssessment.ps1 on Windows PowerShell 5.1.'
 }
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
-
+# Relaunch in STA before loading WinForms. SetCompatibleTextRenderingDefault throws
+# if any IWin32Window already exists in this AppDomain (ISE, a prior run, or
+# EnableVisualStyles), and $ErrorActionPreference Stop made that fatal.
 if (-not $SkipStaRelaunch -and -not (Test-IsStaApartment)) {
     $exe = Get-WindowsPowerShellExe
     if (-not $exe) { $exe = Join-Path $PSHOME 'pwsh.exe' }
@@ -373,6 +371,11 @@ if (-not $SkipStaRelaunch -and -not (Test-IsStaApartment)) {
     $p = Start-Process -FilePath $exe -ArgumentList (ConvertTo-ProcessArgumentString $parts) -PassThru -Wait
     exit $p.ExitCode
 }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch { }
+try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
 
 function Set-DoubleBuffered {
     param([System.Windows.Forms.Control]$Control)
