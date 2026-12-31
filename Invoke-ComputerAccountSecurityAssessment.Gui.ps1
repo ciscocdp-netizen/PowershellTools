@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '1.8'
+$script:GuiVersion = '1.9'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -66,7 +66,6 @@ function Test-IsStaApartment {
 function ConvertTo-QuotedArgument {
     param([string]$Value)
     if ($null -eq $Value) { return '""' }
-    if ($Value -notmatch '[ \t"]') { return $Value }
     return '"' + ($Value -replace '\\','\\' -replace '"','\"') + '"'
 }
 function ConvertTo-ProcessArgumentString {
@@ -74,6 +73,19 @@ function ConvertTo-ProcessArgumentString {
     $bits = New-GuiList
     foreach ($p in (Get-ObjectList $Part)) { $bits.Add((ConvertTo-QuotedArgument ([string]$p))) }
     return ($bits -join ' ')
+}
+function Start-StreamCopyToFile {
+    param($Reader, [string]$Path)
+    $t = New-Object System.Threading.Thread ([System.Threading.ParameterizedThreadStart]{
+        param($st)
+        try {
+            $text = $st.Reader.ReadToEnd()
+            if ($null -eq $text) { $text = '' }
+            [System.IO.File]::WriteAllText($st.Path, $text)
+        } catch { }
+    })
+    $t.IsBackground = $true
+    $t.Start(@{ Reader = $Reader; Path = $Path })
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -314,10 +326,12 @@ if ($SelfTest) {
     $r1 = Add-QueueItems $q @((New-QueueItem 'APP01$' 'contoso.com' ''), (New-QueueItem 'APP01$' 'contoso.com' ''))
     Assert-GuiTest 'Queue dedupe' ($r1.Added -eq 1 -and $r1.Skipped -eq 1 -and $q.Count -eq 1)
     Assert-GuiTest 'Quoted arg with space' ((ConvertTo-QuotedArgument 'C:\Temp\My Dir') -match '^".+"$')
+    Assert-GuiTest 'Switch is quoted for -File child' ((ConvertTo-QuotedArgument '-File') -eq '"-File"')
     $engine = Get-AssessmentEnginePath
     Assert-GuiTest 'Engine path is sibling ps1' ([System.IO.Path]::GetFileName($engine) -eq 'Invoke-ComputerAccountSecurityAssessment.ps1')
     $plan = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp'
     Assert-GuiTest 'Single account uses -Account' (($plan.ArgumentList -contains '-Account') -and ($plan.ArgumentList -contains 'APP01$') -and -not $plan.CsvPath)
+    Assert-GuiTest 'Child command line uses -File' ($plan.ArgumentString -match '"-File"')
     $plan2 = New-AssessmentRunPlan -Queue @((New-QueueItem 'APP01$'), (New-QueueItem 'FILE01$')) -EnginePath $engine -PowerShellExe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -OutputDirectory 'C:\Temp\out' -TempDirectory 'C:\Temp' -IncludeEvents $true -EventComputer @('dc01.contoso.com')
     Assert-GuiTest 'Many accounts use -CsvPath' (($plan2.ArgumentList -contains '-CsvPath') -and $plan2.CsvPath -like '*.csv' -and $plan2.AccountCount -eq 2)
     Assert-GuiTest 'Events flag present' ($plan2.ArgumentList -contains '-IncludeEvents')
@@ -1066,22 +1080,21 @@ function Show-AssessmentGui {
             } else { $script:PlanCsvPath = '' }
             Write-UiLog ("Starting engine: {0}" -f $plan.Exe)
             Write-UiLog $plan.ArgumentString
-            $cmdLines = @(
-                '@echo off'
-                ('set "CASA_ENGINE_LOG={0}"' -f $script:StdOutPath)
-                ('"{0}" {1} 2> "{2}"' -f $plan.Exe, $plan.ArgumentString, $script:StdErrPath)
-                'exit /b %ERRORLEVEL%'
-            )
-            Set-Content -LiteralPath $script:CmdPath -Value $cmdLines -Encoding ASCII
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
-            $psi.Arguments = '/c "' + $script:CmdPath + '"'
+            $psi.FileName = $plan.Exe
+            $psi.Arguments = $plan.ArgumentString
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
+            $psi.RedirectStandardError = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
             try { $psi.EnvironmentVariables['CASA_ENGINE_LOG'] = $script:StdOutPath } catch { }
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             [void]$proc.Start()
+            Start-StreamCopyToFile -Reader $proc.StandardError -Path $script:StdErrPath
+            Start-StreamCopyToFile -Reader $proc.StandardOutput -Path ($script:StdErrPath + '.host.txt')
             $script:Proc = $proc
             $btnRun.Enabled = $false
             $btnCancel.Enabled = $true
@@ -1142,6 +1155,7 @@ function Show-AssessmentGui {
             if ($script:Proc -and $script:Proc.HasExited -and -not $script:CompletingRun) {
                 $code = 1
                 try { $code = $script:Proc.ExitCode } catch { }
+                Start-Sleep -Milliseconds 200
                 Complete-AssessmentRun -ExitCode $code
             }
         } catch { }

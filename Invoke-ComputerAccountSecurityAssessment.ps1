@@ -114,13 +114,7 @@ function Import-AssessmentAdModule {
     try {
         Import-Module ActiveDirectory -ErrorAction Stop
     } catch {
-        throw @"
-Cannot import the ActiveDirectory PowerShell module in this Windows PowerShell 5.1 process.
-$($_.Exception.Message)
-AD Users and Computers (dsa.msc) can be installed without the module. Confirm in powershell.exe (not pwsh): Get-Module -ListAvailable ActiveDirectory
-Server: Install-WindowsFeature RSAT-AD-PowerShell
-Windows 10/11: Get-WindowsCapability -Name Rsat.ActiveDirectory.DS-LDS.Tools* -Online
-"@
+        throw ('Cannot import the ActiveDirectory PowerShell module in this Windows PowerShell 5.1 process. ' + $_.Exception.Message + ' AD Users and Computers (dsa.msc) can be installed without the module. In powershell.exe run: Get-Module -ListAvailable ActiveDirectory. Server: Install-WindowsFeature RSAT-AD-PowerShell')
     }
     $loaded = Get-Module ActiveDirectory -ErrorAction SilentlyContinue
     if ($loaded) { Write-EngineLine ("ActiveDirectory imported: $($loaded.Path)") }
