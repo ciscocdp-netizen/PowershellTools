@@ -179,7 +179,8 @@ $script:HasAdModule = $false
 $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
-$script:GuiVersion = '1.3'
+$script:AuditComputer = ''
+$script:GuiVersion = '1.4'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -343,6 +344,7 @@ function Add-Finding {
         [string]$Recommendation = ''
     )
     $script:Findings.Add([pscustomobject]@{
+            Computer       = [string]$script:AuditComputer
             Severity       = $Severity
             Category       = $Category
             Title          = $Title
@@ -1038,10 +1040,16 @@ function ConvertTo-FlatObject {
 function Get-AuditHtmlFragment {
     param($Rows, [switch]$AsList)
     $htmlEnc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
-    $arr = @($Rows)
+    $arr = New-Object System.Collections.ArrayList
+    if ($null -ne $Rows) {
+        if (($Rows -is [System.Collections.IEnumerable]) -and -not ($Rows -is [string]) -and -not ($Rows -is [System.Collections.IDictionary])) {
+            foreach ($r in $Rows) { if ($null -ne $r) { [void]$arr.Add($r) } }
+        } else { [void]$arr.Add($Rows) }
+    }
     if ($arr.Count -eq 0) { return "<p class='muted'>No data.</p>" }
     $sb = New-Object System.Text.StringBuilder
-    $props = @($arr[0].PSObject.Properties)
+    $props = New-Object System.Collections.ArrayList
+    foreach ($p in $arr[0].PSObject.Properties) { [void]$props.Add($p) }
     if ($AsList -or ($arr.Count -eq 1 -and $props.Count -gt 8)) {
         [void]$sb.Append('<table>')
         foreach ($p in $props) {
@@ -1070,6 +1078,146 @@ function Get-AuditHtmlFragment {
     }
     [void]$sb.Append('</table>')
     return $sb.ToString()
+}
+function Get-AuditHtmlCss {
+    return @'
+<style>
+body{font-family:"Segoe UI",Arial,sans-serif;margin:24px;color:#1b2430;background:#f4f6f8;line-height:1.45}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:16px;margin:28px 0 6px;padding-bottom:4px;border-bottom:2px solid #1f4e79;color:#1f4e79}
+.meta{font-size:12px;color:#4a5563}
+table{border-collapse:collapse;width:100%;font-size:12px;background:#fff;margin-top:6px}
+th{background:#1f4e79;color:#fff;text-align:left;padding:6px 8px;font-weight:600}
+td{border-bottom:1px solid #dde3ea;padding:5px 8px;vertical-align:top;word-break:break-word}
+.summary{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+.pill{padding:8px 14px;border-radius:6px;font-weight:600;font-size:13px}
+.sev{font-weight:600;white-space:nowrap}
+.sev-Critical{background:#8b1a1a;color:#fff}.sev-High{background:#d9480f;color:#fff}
+.sev-Medium{background:#f2c94c;color:#1b2430}.sev-Low{background:#cfe3f5;color:#1b2430}.sev-Info{background:#e6e9ee;color:#1b2430}
+.muted{color:#6b7280;font-size:12px}
+</style>
+'@
+}
+function Add-ComputerColumn {
+    param($Rows, [string]$Computer, $Target)
+    if ($null -eq $Target) { return }
+    $list = New-Object System.Collections.ArrayList
+    if ($null -eq $Rows) { return }
+    if (($Rows -is [System.Collections.IEnumerable]) -and -not ($Rows -is [string]) -and -not ($Rows -is [System.Collections.IDictionary])) {
+        foreach ($r in $Rows) { if ($null -ne $r) { [void]$list.Add($r) } }
+    } else { [void]$list.Add($Rows) }
+    foreach ($r in $list) {
+        $h = [ordered]@{ Computer = $Computer }
+        try {
+            foreach ($p in $r.PSObject.Properties) {
+                if ([string]$p.Name -eq 'Computer') {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$p.Value)) { $h['Computer'] = [string]$p.Value }
+                    continue
+                }
+                $h[$p.Name] = $p.Value
+            }
+        } catch { }
+        [void]$Target.Add([pscustomobject]$h)
+    }
+}
+function New-CumulativeAuditReport {
+    param([string]$OutputPath, [string[]]$JsonFile)
+    if ([string]::IsNullOrWhiteSpace($OutputPath)) { throw 'OutputPath is required.' }
+    if (-not (Test-Path -LiteralPath $OutputPath)) { [void](New-Item -Path $OutputPath -ItemType Directory -Force) }
+    $findings = New-Object System.Collections.ArrayList
+    $computers = New-Object System.Collections.ArrayList
+    $sections = @{}
+    foreach ($path in $JsonFile) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
+        $j = $null
+        try { $j = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { continue }
+        if ($null -eq $j) { continue }
+        $name = ''
+        try { $name = [string]$j.Metadata.Computer } catch { }
+        if (-not $name) {
+            try { $name = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($path)) } catch { $name = 'Unknown' }
+        }
+        $sum = @{ Critical = 0; High = 0; Medium = 0; Low = 0; Info = 0 }
+        try {
+            $sum.Critical = [int]$j.Summary.Critical
+            $sum.High = [int]$j.Summary.High
+            $sum.Medium = [int]$j.Summary.Medium
+            $sum.Low = [int]$j.Summary.Low
+            $sum.Info = [int]$j.Summary.Info
+        } catch { }
+        [void]$computers.Add([pscustomobject]@{
+                Computer = $name
+                Critical = $sum.Critical
+                High     = $sum.High
+                Medium   = $sum.Medium
+                Low      = $sum.Low
+                Info     = $sum.Info
+                Domain   = [string]$j.Metadata.Domain
+                DC       = [string]$j.Metadata.DomainController
+                Json     = $path
+            })
+        foreach ($f in $j.Findings) { Add-ComputerColumn $f $name $findings }
+        $sec = $null
+        try { $sec = $j.Sections } catch { }
+        if ($sec) {
+            foreach ($p in $sec.PSObject.Properties) {
+                $key = [string]$p.Name
+                if (-not $sections.ContainsKey($key)) { $sections[$key] = New-Object System.Collections.ArrayList }
+                Add-ComputerColumn $p.Value $name $sections[$key]
+            }
+        }
+    }
+    $sorted = @($findings | Sort-Object @{ Expression = { if ($SevRank.ContainsKey([string]$_.Severity)) { $SevRank[$_.Severity] } else { 9 } } }, Computer, Category, Title)
+    $counts = [ordered]@{}
+    foreach ($s in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $counts[$s] = @($sorted | Where-Object { $_.Severity -eq $s }).Count }
+    $css = Get-AuditHtmlCss
+    $htmlEnc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $sb = New-Object System.Text.StringBuilder
+    $n = [int]$computers.Count
+    [void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>AD computer audit ($n computers)</title>$css</head><body>")
+    [void]$sb.Append("<h1>AD computer security audit ($n computers)</h1>")
+    [void]$sb.Append("<div class='meta'><div><b>GeneratedAt:</b> $(& $htmlEnc ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))</div>")
+    [void]$sb.Append("<div><b>Computers:</b> $n</div></div><div class='summary'>")
+    foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
+    [void]$sb.Append('</div>')
+    [void]$sb.Append('<h2>Computers</h2>')
+    $compView = New-Object System.Collections.ArrayList
+    foreach ($c in $computers) {
+        [void]$compView.Add([pscustomobject]@{
+                Computer = $c.Computer; Critical = $c.Critical; High = $c.High
+                Medium = $c.Medium; Low = $c.Low; Info = $c.Info; Domain = $c.Domain; DC = $c.DC
+            })
+    }
+    [void]$sb.Append((Get-AuditHtmlFragment $compView))
+    [void]$sb.Append('<h2>Findings</h2>')
+    [void]$sb.Append((Get-AuditHtmlFragment $sorted))
+    $secKeys = @($sections.Keys | Sort-Object)
+    foreach ($key in $secKeys) {
+        $flat = @(ConvertTo-FlatObject $sections[$key])
+        [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
+        if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
+        $asList = ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 8)
+        [void]$sb.Append((Get-AuditHtmlFragment $flat -AsList:$asList))
+    }
+    [void]$sb.Append("<p class='muted'>Read-only assessment. Combined report for every computer in this queue.</p></body></html>")
+    $reportPath = Join-Path $OutputPath 'Report.html'
+    [System.IO.File]::WriteAllText($reportPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+    $findCsv = @(ConvertTo-FlatObject $sorted)
+    if ($findCsv.Count -gt 0) {
+        $findCsv | Export-Csv -Path (Join-Path $OutputPath 'Findings.csv') -NoTypeInformation -Encoding UTF8
+    }
+    $compCsv = @(ConvertTo-FlatObject $computers)
+    if ($compCsv.Count -gt 0) {
+        $compCsv | Export-Csv -Path (Join-Path $OutputPath 'Computers.csv') -NoTypeInformation -Encoding UTF8
+    }
+    foreach ($key in $secKeys) {
+        $safe = (($key -replace '[^\w]+', '_').Trim('_'))
+        if (-not $safe) { $safe = 'Section' }
+        $flat = @(ConvertTo-FlatObject $sections[$key])
+        if ($flat.Count -eq 0) { continue }
+        $flat | Export-Csv -Path (Join-Path $OutputPath "$safe.csv") -NoTypeInformation -Encoding UTF8
+    }
+    return $reportPath
 }
 
 #endregion
@@ -1186,7 +1334,7 @@ function New-QueueItem {
     param([string]$Computer, [string]$Server = '')
     return [pscustomobject]@{
         Computer = $Computer.Trim(); Server = ([string]$Server).Trim()
-        Status = 'Queued'; Critical = ''; High = ''; Medium = ''; Report = ''; Message = ''
+        Status = 'Queued'; Critical = ''; High = ''; Medium = ''; Report = ''; Message = ''; WorkDir = ''
     }
 }
 function Add-QueueItems {
@@ -1430,6 +1578,10 @@ function Show-AdComputerAuditGui {
     $script:SplitLayoutBusy = $false
     $script:CancelRequested = $false
     $script:RunActive = $false
+    $script:RunFolder = ''
+    $script:WorkFolder = ''
+    $script:GuiDeepAcl = $false
+    $script:GuiFullAudit = $false
     $placeholder = 'Computer name (SAM, DNS, DN) - paste several lines'
 
     $form = New-Object System.Windows.Forms.Form
@@ -1711,6 +1863,50 @@ function Show-AdComputerAuditGui {
         } catch { }
         return $false
     }
+    function Test-GuiCheckBox {
+        param($Box)
+        if ($null -eq $Box) { return $false }
+        try {
+            if ([string]$Box.CheckState -eq 'Checked') { return $true }
+        } catch { }
+        return $false
+    }
+    function Get-QueueJsonFiles {
+        $files = New-Object System.Collections.Generic.List[string]
+        $seen = @{}
+        foreach ($q in $script:Queue) {
+            $dir = [string]$q.WorkDir
+            if (-not $dir) { continue }
+            $json = Join-Path $dir 'Audit.json'
+            $key = $json.ToLowerInvariant()
+            if ((Test-Path -LiteralPath $json) -and -not $seen.ContainsKey($key)) { $files.Add($json); $seen[$key] = $true }
+        }
+        if ($script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
+            try {
+                foreach ($f in [System.IO.Directory]::GetFiles($script:WorkFolder, 'Audit.json', [System.IO.SearchOption]::AllDirectories)) {
+                    $key = ([string]$f).ToLowerInvariant()
+                    if (-not $seen.ContainsKey($key)) { $files.Add([string]$f); $seen[$key] = $true }
+                }
+            } catch { }
+        }
+        return ,$files
+    }
+    function Write-CumulativeQueueReport {
+        if (-not $script:RunFolder) { return }
+        $jsons = @(Get-QueueJsonFiles)
+        if ($jsons.Count -lt 1) { return }
+        try {
+            $report = New-CumulativeAuditReport -OutputPath $script:RunFolder -JsonFile $jsons
+            $script:LastReport = $report
+            $script:LastFolder = $script:RunFolder
+            foreach ($q in $script:Queue) {
+                if ([string]$q.Status -eq 'Done' -or [string]$q.Status -eq 'Failed') { $q.Report = $report }
+            }
+            Write-UiLog ("Combined report: {0}" -f $report)
+        } catch {
+            Write-UiLog ("Combined report failed: {0}" -f $_.Exception.Message) 'ERROR'
+        }
+    }
     function Set-QueueGridRow {
         param($Row, $Item)
         $Row.Cells[0].Value = [string]$Item.Computer
@@ -1817,9 +2013,7 @@ function Show-AdComputerAuditGui {
                 if (-not $item.Message) { $item.Message = "Exit code $ExitCode" }
             }
             Update-QueueGrid
-            if ($item.Status -eq 'Done' -and $chkOpen.Checked -and $item.Report -and (Test-Path -LiteralPath $item.Report)) {
-                try { Start-Process -FilePath $item.Report } catch { }
-            }
+            if ($item.Status -eq 'Done' -or $item.Status -eq 'Failed') { Write-CumulativeQueueReport }
         }
     }
     function Start-OneAuditProcess {
@@ -1836,16 +2030,20 @@ function Show-AdComputerAuditGui {
                 Update-QueueGrid
                 return
             }
-            $outRoot = [string]$txtOut.Text.Trim()
-            if (-not (Test-Path -LiteralPath $outRoot)) { [void](New-Item -Path $outRoot -ItemType Directory -Force) }
+            $workRoot = [string]$script:WorkFolder
+            if (-not $workRoot) { $workRoot = [string]$txtOut.Text.Trim() }
+            if (-not (Test-Path -LiteralPath $workRoot)) { [void](New-Item -Path $workRoot -ItemType Directory -Force) }
             $short = $computer.Trim().TrimEnd('$')
             if ($short -match '\\') { $short = $short.Split('\')[-1] }
             if ($short -match '\.' -and $short -notmatch '^S-') { $short = $short.Split('.')[0] }
             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-            $out = Join-Path $outRoot ("ADComputerAudit_{0}_{1}" -f $short, $stamp)
+            $out = Join-Path $workRoot $short
+            if (Test-Path -LiteralPath $out) { $out = Join-Path $workRoot ("{0}_{1}" -f $short, $stamp) }
+            [void](New-Item -Path $out -ItemType Directory -Force)
             $log = Join-Path ([System.IO.Path]::GetTempPath()) ("adcomp-audit-{0}-{1}.log" -f $short, $stamp)
             try { [System.IO.File]::WriteAllText($log, '') } catch { }
-            $script:LastFolder = $out
+            $next.WorkDir = $out
+            $script:LastFolder = $script:RunFolder
             $stage = 'grid'
             $next.Status = 'Running'
             $next.Message = ''
@@ -1869,13 +2067,13 @@ function Show-AdComputerAuditGui {
                 [void]$sb.Append(' ')
                 [void]$sb.Append((ConvertTo-QuotedArgument $dc))
             }
-            if ($chkDeep.Checked) {
+            if ($script:GuiDeepAcl) {
                 [void]$sb.Append(' ')
-                [void]$sb.Append((ConvertTo-QuotedArgument '-DeepAclScan'))
+                [void]$sb.Append('-DeepAclScan')
             }
-            if ($chkFull.Checked) {
+            if ($script:GuiFullAudit) {
                 [void]$sb.Append(' ')
-                [void]$sb.Append((ConvertTo-QuotedArgument '-FullAudit'))
+                [void]$sb.Append('-FullAudit')
             }
             $stage = 'process-start'
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -1886,7 +2084,7 @@ function Show-AdComputerAuditGui {
             $psi.RedirectStandardOutput = $false
             $psi.RedirectStandardError = $false
             try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($self) } catch { }
-            Write-UiLog ("Starting {0}" -f $computer)
+            Write-UiLog ("Starting {0} (DeepAclScan={1} FullAudit={2})" -f $computer, $script:GuiDeepAcl, $script:GuiFullAudit)
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             $started = $proc.Start()
@@ -1926,6 +2124,7 @@ function Show-AdComputerAuditGui {
         } catch { }
         if ($max -lt 1) { $max = 1 }
         if ($max -gt 8) { $max = 8 }
+        if ($script:GuiDeepAcl -or $script:GuiFullAudit) { $max = 1 }
         while ((Get-LiveWorkerCount) -lt $max) {
             $next = $null
             foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $next = $q; break } }
@@ -1948,8 +2147,15 @@ function Show-AdComputerAuditGui {
             $progress.Value = [int]$progress.Maximum
             $done = @($script:Queue | Where-Object { $_.Status -eq 'Done' }).Count
             $fail = @($script:Queue | Where-Object { $_.Status -eq 'Failed' }).Count
+            Write-CumulativeQueueReport
+            if ($script:LastReport -and (Test-Path -LiteralPath $script:LastReport) -and $script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
+                try { Remove-Item -LiteralPath $script:WorkFolder -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            }
             Set-Status ("Finished. Done: {0}. Failed: {1}." -f $done, $fail)
             Write-UiLog 'Queue complete.' 'SUCCESS'
+            if ((Test-GuiCheckBox $chkOpen) -and $script:LastReport -and (Test-Path -LiteralPath $script:LastReport)) {
+                try { Start-Process -FilePath $script:LastReport } catch { }
+            }
             return
         }
         $btnRun.Enabled = $false
@@ -1973,8 +2179,30 @@ function Show-AdComputerAuditGui {
             $script:CancelRequested = $false
             $script:RunActive = $true
             $script:Workers = New-Object System.Collections.ArrayList
+            $script:GuiDeepAcl = Test-GuiCheckBox $chkDeep
+            $script:GuiFullAudit = Test-GuiCheckBox $chkFull
+            $outRoot = [string]$txtOut.Text.Trim()
+            if (-not (Test-Path -LiteralPath $outRoot)) { [void](New-Item -Path $outRoot -ItemType Directory -Force) }
+            $script:RunFolder = Join-Path $outRoot ("ADComputerAudit_{0}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+            $script:WorkFolder = Join-Path $script:RunFolder '_work'
+            [void](New-Item -Path $script:RunFolder -ItemType Directory -Force)
+            [void](New-Item -Path $script:WorkFolder -ItemType Directory -Force)
+            $script:LastFolder = $script:RunFolder
+            Write-UiLog ("Run folder: {0}" -f $script:RunFolder)
+            Write-UiLog ("Options: DeepAclScan={0} FullAudit={1}" -f $script:GuiDeepAcl, $script:GuiFullAudit)
+            if ($script:GuiDeepAcl -or $script:GuiFullAudit) {
+                Write-UiLog 'Deep ACL / Full audit is on: computers run one at a time so the domain-wide scan is not skipped.' 'WARN'
+            }
             foreach ($q in $script:Queue) {
-                if ([string]$q.Status -ne 'Done') { $q.Status = 'Queued'; $q.Message = '' }
+                if ([string]$q.Status -ne 'Done') {
+                    $q.Status = 'Queued'
+                    $q.Message = ''
+                    $q.WorkDir = ''
+                    $q.Report = ''
+                    $q.Critical = ''
+                    $q.High = ''
+                    $q.Medium = ''
+                }
             }
             $stage = 'grid'
             Update-QueueGrid
@@ -2230,9 +2458,40 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
-    if ($src -notmatch "GuiVersion = '1.3'") { $failures.Add('GUI version is not 1.3') }
+    if ($src -notmatch "GuiVersion = '1.4'") { $failures.Add('GUI version is not 1.4') }
     if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
     if ($src -match '@\(\$script:Workers\)') { $failures.Add('Workers still enumerated with @()') }
+    if ($src -notmatch 'New-CumulativeAuditReport') { $failures.Add('Combined queue report missing') }
+    if ($src -notmatch 'GuiDeepAcl') { $failures.Add('Deep ACL snapshot missing') }
+    $cumulDir = Join-Path ([System.IO.Path]::GetTempPath()) ('adcomp-cumul-' + [guid]::NewGuid().ToString('n'))
+    try {
+        [void](New-Item -Path $cumulDir -ItemType Directory -Force)
+        $j1 = [ordered]@{
+            Metadata = @{ Computer = 'APP01'; Domain = 'contoso.com'; DomainController = 'dc01' }
+            Summary  = @{ Critical = 1; High = 0; Medium = 0; Low = 0; Info = 0 }
+            Findings = @(@{ Computer = 'APP01'; Severity = 'Critical'; Category = 't'; Title = 'one'; Detail = ''; Recommendation = '' })
+            Sections = @{ 'Computer configuration' = @(@{ Name = 'APP01'; Enabled = 'True' }) }
+        }
+        $j2 = [ordered]@{
+            Metadata = @{ Computer = 'APP02'; Domain = 'contoso.com'; DomainController = 'dc01' }
+            Summary  = @{ Critical = 0; High = 1; Medium = 0; Low = 0; Info = 0 }
+            Findings = @(@{ Computer = 'APP02'; Severity = 'High'; Category = 't'; Title = 'two'; Detail = ''; Recommendation = '' })
+            Sections = @{ 'Computer configuration' = @(@{ Name = 'APP02'; Enabled = 'True' }) }
+        }
+        $p1 = Join-Path $cumulDir 'a.json'; $p2 = Join-Path $cumulDir 'b.json'
+        [System.IO.File]::WriteAllText($p1, (ConvertTo-Json $j1 -Depth 6), (New-Object System.Text.UTF8Encoding $false))
+        [System.IO.File]::WriteAllText($p2, (ConvertTo-Json $j2 -Depth 6), (New-Object System.Text.UTF8Encoding $false))
+        $html = New-CumulativeAuditReport -OutputPath $cumulDir -JsonFile @($p1, $p2)
+        if (-not (Test-Path -LiteralPath $html)) { $failures.Add('Combined HTML missing') }
+        if (-not (Test-Path -LiteralPath (Join-Path $cumulDir 'Findings.csv'))) { $failures.Add('Combined Findings.csv missing') }
+        if (-not (Test-Path -LiteralPath (Join-Path $cumulDir 'Computers.csv'))) { $failures.Add('Combined Computers.csv missing') }
+        $csv = Get-Content -LiteralPath (Join-Path $cumulDir 'Findings.csv') -Raw
+        if ($csv -notmatch 'APP01' -or $csv -notmatch 'APP02') { $failures.Add('Combined Findings.csv missing both computers') }
+    } catch {
+        $failures.Add("Cumulative report: $($_.Exception.Message)")
+    } finally {
+        try { Remove-Item -LiteralPath $cumulDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
     $argLine = ConvertTo-ProcessArgumentString @('-File', 'C:\Tools\Invoke-ADComputerSecurityAudit.ps1', '-ComputerName', 'APP01$')
     if ($argLine -notmatch '-File' -or $argLine -notmatch 'APP01') { $failures.Add('ConvertTo-ProcessArgumentString array') }
     if ($src -match 'exit \$p\.ExitCode') { $failures.Add('STA relaunch exits the host') }
@@ -2370,13 +2629,15 @@ else {
 
 $Sam = $Computer.SamAccountName
 $DN = $Computer.DistinguishedName
+$script:AuditComputer = [string]$Computer.Name
+if (-not $script:AuditComputer) { $script:AuditComputer = [string]$Identity }
 $CompSid = Get-SidString $Computer.SID
 if (-not $CompSid) { $CompSid = Get-SidString $Computer.objectSid }
 if (-not $CompSid) { throw "Computer '$Identity' was found but objectSid was empty." }
 
 $DCs = @()
 try {
-    if ($FullAudit -and -not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
+    if (($FullAudit -or $DeepAclScan) -and -not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
 }
 catch { Write-Warning "Could not enumerate domain controllers: $($_.Exception.Message)" }
 if ($DCs.Count -eq 0) {
@@ -3686,23 +3947,7 @@ $meta = [ordered]@{
     Options             = ("EventDays={0}; CertTemplates={1}; AuthEvents={2}; ChangeEvents={3}; DeepAclScan={4}; TargetServers={5}" -f $EventDays, [bool]$IncludeCertificateTemplates, [bool]$IncludeAuthenticationEvents, [bool]$IncludeDirectoryChangeEvents, [bool]$DeepAclScan, (@($TargetServers) -join ','))
 }
 
-$css = @'
-<style>
-body{font-family:"Segoe UI",Arial,sans-serif;margin:24px;color:#1b2430;background:#f4f6f8;line-height:1.45}
-h1{font-size:22px;margin:0 0 4px}
-h2{font-size:16px;margin:28px 0 6px;padding-bottom:4px;border-bottom:2px solid #1f4e79;color:#1f4e79}
-.meta{font-size:12px;color:#4a5563}
-table{border-collapse:collapse;width:100%;font-size:12px;background:#fff;margin-top:6px}
-th{background:#1f4e79;color:#fff;text-align:left;padding:6px 8px;font-weight:600}
-td{border-bottom:1px solid #dde3ea;padding:5px 8px;vertical-align:top;word-break:break-word}
-.summary{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
-.pill{padding:8px 14px;border-radius:6px;font-weight:600;font-size:13px}
-.sev{font-weight:600;white-space:nowrap}
-.sev-Critical{background:#8b1a1a;color:#fff}.sev-High{background:#d9480f;color:#fff}
-.sev-Medium{background:#f2c94c;color:#1b2430}.sev-Low{background:#cfe3f5;color:#1b2430}.sev-Info{background:#e6e9ee;color:#1b2430}
-.muted{color:#6b7280;font-size:12px}
-</style>
-'@
+$css = Get-AuditHtmlCss
 
 $reportPath = Join-Path $OutputPath 'Report.html'
 try {
