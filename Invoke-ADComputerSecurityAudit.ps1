@@ -179,7 +179,7 @@ $script:HasAdModule = $false
 $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
-$script:GuiVersion = '1.2'
+$script:GuiVersion = '1.3'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -1419,7 +1419,7 @@ function Show-AdComputerAuditGui {
     $script:fontMono    = New-Object System.Drawing.Font('Consolas', 9)
     $script:Queue = New-GuiList
     $script:Proc = $null
-    $script:Workers = New-GuiList
+    $script:Workers = New-Object System.Collections.ArrayList
     $script:LogPath = ''
     $script:LogOffset = 0
     $script:CurrentItem = $null
@@ -1672,15 +1672,44 @@ function Show-AdComputerAuditGui {
         $txtLog.ScrollToCaret()
     }
     function Set-Status([string]$Text) { $statusLabel.Text = $Text }
+    function Copy-WorkerList {
+        $copy = New-Object System.Collections.ArrayList
+        if ($null -eq $script:Workers) { return ,$copy }
+        $total = 0
+        try { $total = [int]$script:Workers.Count } catch { return ,$copy }
+        for ($i = 0; $i -lt $total; $i++) {
+            try {
+                $item = $script:Workers[$i]
+                if ($null -ne $item) { [void]$copy.Add($item) }
+            } catch { }
+        }
+        return ,$copy
+    }
     function Get-LiveWorkerCount {
         $n = 0
-        foreach ($w in @($script:Workers)) {
-            if ($w -and $w.Proc -and -not $w.Proc.HasExited) { $n++ }
+        $total = 0
+        if ($null -eq $script:Workers) { return 0 }
+        try { $total = [int]$script:Workers.Count } catch { return 0 }
+        if ($total -le 0) { return 0 }
+        for ($i = 0; $i -lt $total; $i++) {
+            try {
+                $w = $script:Workers[$i]
+                if ($null -eq $w) { continue }
+                $p = $null
+                try { $p = $w.Proc } catch { continue }
+                if ($null -eq $p) { continue }
+                $exited = $true
+                try { $exited = [bool]$p.HasExited } catch { $exited = $true }
+                if (-not $exited) { $n = $n + 1 }
+            } catch { }
         }
-        return $n
+        return [int]$n
     }
     function Test-IsRunning {
-        return ((Get-LiveWorkerCount) -gt 0)
+        try {
+            if ((Get-LiveWorkerCount) -gt 0) { return $true }
+        } catch { }
+        return $false
     }
     function Set-QueueGridRow {
         param($Row, $Item)
@@ -1944,7 +1973,7 @@ function Show-AdComputerAuditGui {
             $script:CancelRequested = $false
             $script:RunActive = $true
             $script:Workers = New-Object System.Collections.ArrayList
-            foreach ($q in @($script:Queue)) {
+            foreach ($q in $script:Queue) {
                 if ([string]$q.Status -ne 'Done') { $q.Status = 'Queued'; $q.Message = '' }
             }
             $stage = 'grid'
@@ -1965,7 +1994,7 @@ function Show-AdComputerAuditGui {
         $script:CancelRequested = $true
         if (-not (Test-IsRunning)) { return }
         Write-UiLog 'Cancelling running audit process(es)...' 'WARN'
-        foreach ($w in @($script:Workers)) {
+        foreach ($w in (Copy-WorkerList)) {
             try {
                 if ($w.Proc -and -not $w.Proc.HasExited -and $w.Proc.Id -ne $PID) { $w.Proc.Kill() }
             } catch { Write-UiLog $_.Exception.Message 'ERROR' }
@@ -2044,7 +2073,7 @@ function Show-AdComputerAuditGui {
     $timer.Interval = 400
     $timer.Add_Tick({
         try {
-            foreach ($w in @($script:Workers)) {
+            foreach ($w in (Copy-WorkerList)) {
                 try { Drain-WorkerLog $w } catch { }
                 if ($w.Proc -and $w.Proc.HasExited -and -not $w.Finished) {
                     $code = 1
@@ -2135,7 +2164,7 @@ function Show-AdComputerAuditGui {
     $splitTop.Add_SizeChanged({ Set-SplitContainerLayout $splitTop })
     $form.Add_FormClosing({
         $timer.Stop()
-        foreach ($w in @($script:Workers)) {
+        foreach ($w in (Copy-WorkerList)) {
             if ($w.Proc -and -not $w.Proc.HasExited -and $w.Proc.Id -ne $PID) {
                 try { $w.Proc.Kill() } catch { }
             }
@@ -2201,8 +2230,9 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
-    if ($src -notmatch "GuiVersion = '1.2'") { $failures.Add('GUI version is not 1.2') }
+    if ($src -notmatch "GuiVersion = '1.3'") { $failures.Add('GUI version is not 1.3') }
     if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
+    if ($src -match '@\(\$script:Workers\)') { $failures.Add('Workers still enumerated with @()') }
     $argLine = ConvertTo-ProcessArgumentString @('-File', 'C:\Tools\Invoke-ADComputerSecurityAudit.ps1', '-ComputerName', 'APP01$')
     if ($argLine -notmatch '-File' -or $argLine -notmatch 'APP01') { $failures.Add('ConvertTo-ProcessArgumentString array') }
     if ($src -match 'exit \$p\.ExitCode') { $failures.Add('STA relaunch exits the host') }
