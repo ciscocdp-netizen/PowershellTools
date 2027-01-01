@@ -1,0 +1,2449 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Read-only security investigation of a single Active Directory computer account.
+
+.DESCRIPTION
+    Invoke-ADComputerSecurityAudit.ps1 collects and evaluates security-relevant information
+    about one computer account and produces an HTML report, CSV files and a JSON export.
+
+    Assessed areas:
+      - Computer account configuration   (status, UAC flags, risky attributes, OS support, LAPS)
+      - Direct group memberships         (explicit memberOf + primary group)
+      - Nested group memberships         (full recursive path to every group)
+      - Privileged memberships           (Domain/Enterprise/Schema Admins, DnsAdmins, operators, ...)
+      - Active Directory ACLs            (who controls the computer + what the computer controls)
+      - Kerberos delegation              (unconstrained, constrained, protocol transition, RBCD in/out)
+      - gMSA / MSA permissions           (password retrieval rights, linked service accounts)
+      - Password security                (age, PASSWD_NOTREQD, pre-Windows 2000 indicators, flags)
+      - Kerberos encryption              (msDS-SupportedEncryptionTypes, DES / RC4)
+      - Domain trusts                    (SID filtering, TGT delegation, selective auth, RC4)
+      - Machine account quota            (ms-DS-MachineAccountQuota, creator SID, SeMachineAccountPrivilege)
+      - Local group membership           (optional, on servers given in -TargetServers)
+      - Certificate templates            (optional, enrollment/control rights, ESC1/2/3/4/9/15 indicators)
+      - Authentication activity          (optional, DC Security log 4624/4625/4768/4769/4770/4771/4776)
+      - Directory modifications          (replication metadata always; optional 4741/4742/4743/5136/... events)
+
+    The script NEVER modifies Active Directory or any target server.
+
+    If ADWS (the ActiveDirectory module) rejects this logon, the script binds over LDAP/ADSI
+    with the current Windows session and still audits the computer object, its OU ACL, and
+    Kerberos delegation on that object.
+
+.PARAMETER ComputerName
+    Computer to investigate (NAME, NAME$, FQDN or DOMAIN\NAME). Not required with -SelfTest.
+
+.PARAMETER SelfTest
+    Parse and run local helper checks, then exit (no directory query).
+
+.PARAMETER Server
+    Domain controller to query (FQDN preferred, for example AZOMIVP2202.OMI.COM).
+    When omitted, LOGONSERVER / the current domain is used. Never uses only the first
+    character of a DC host name.
+
+.PARAMETER Credential
+    Alternate credential for AD, WinRM and event log queries.
+
+.PARAMETER TargetServers
+    Servers whose local groups (default: Administrators) are checked for the computer account
+    or any of its groups.
+
+.PARAMETER LocalGroups
+    Local groups to inspect on -TargetServers. Default: Administrators.
+
+.PARAMETER IncludeCertificateTemplates
+    Evaluate AD CS certificate template ACLs and ESC indicators.
+
+.PARAMETER IncludeAuthenticationEvents
+    Query the Security log of every DC for authentication events of the account.
+
+.PARAMETER IncludeDirectoryChangeEvents
+    Query the Security log of every DC for directory change events affecting the account.
+
+.PARAMETER EventDays
+    Look-back window for event queries. Default: 7.
+
+.PARAMETER MaxEventsPerDC
+    Maximum events returned per DC and per query. Default: 5000.
+
+.PARAMETER DeepAclScan
+    Default ACL coverage is the computer object, its OU, the domain root, and AdminSDHolder.
+    Add this switch to also scan GPOs, managed service accounts, DC objects, privileged groups,
+    a domain-wide outbound RBCD search, and every OU/container (slow).
+
+.PARAMETER PasswordAgeThresholdDays
+    Machine password age considered stale. Default: 60 (machines rotate every 30 days by default).
+
+.PARAMETER StaleLogonThresholdDays
+    lastLogonTimestamp age considered stale. Default: 90.
+
+.PARAMETER OutputPath
+    Output folder. Default: Desktop\ADComputerAudit_<name>_<timestamp>
+
+.EXAMPLE
+    .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName SRV-APP01
+
+.EXAMPLE
+    .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName MDDFHFM002VPM19 -Server AZOMIVP2202.OMI.COM
+
+.EXAMPLE
+    .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName SRV-APP01 -TargetServers FS01,SQL01 `
+        -IncludeCertificateTemplates -IncludeAuthenticationEvents -IncludeDirectoryChangeEvents -EventDays 14
+
+.NOTES
+    Requirements
+      - Windows PowerShell 5.1
+      - RSAT ActiveDirectory module when ADWS is available; LDAP/ADSI is used when it is not
+      - Read access to AD (any authenticated user is enough for most checks)
+      - Event checks: membership of "Event Log Readers" (or admin) on DCs + RPC access to the event log
+      - Event checks need the matching audit policies (Kerberos Authentication Service, Kerberos
+        Service Ticket Operations, Credential Validation, Logon, Directory Service Changes + SACLs,
+        Computer Account Management, Security Group Management)
+      - Local group checks: WinRM or RPC/ADSI access and local admin on the target servers
+
+    Results are candidate findings for investigation; always validate before acting.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [string]$ComputerName,
+
+    [switch]$SelfTest,
+
+    [string]$Server,
+
+    [System.Management.Automation.PSCredential]$Credential,
+
+    [string[]]$TargetServers,
+
+    [string[]]$LocalGroups = @('Administrators'),
+
+    [switch]$IncludeCertificateTemplates,
+
+    [switch]$IncludeAuthenticationEvents,
+
+    [switch]$IncludeDirectoryChangeEvents,
+
+    [ValidateRange(1, 365)]
+    [int]$EventDays = 7,
+
+    [ValidateRange(1, 100000)]
+    [int]$MaxEventsPerDC = 5000,
+
+    [switch]$DeepAclScan,
+
+    [ValidateRange(1, 3650)]
+    [int]$PasswordAgeThresholdDays = 60,
+
+    [ValidateRange(1, 3650)]
+    [int]$StaleLogonThresholdDays = 90,
+
+    [string]$OutputPath
+)
+
+$ErrorActionPreference = 'Stop'
+$script:HasAdModule = $false
+$script:Ldap = $null
+try {
+    Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
+    $script:HasAdModule = $true
+}
+catch {
+    Write-Warning "ActiveDirectory module not loaded ($($_.Exception.Message)). LDAP/ADSI will be used."
+}
+try { Add-Type -AssemblyName System.DirectoryServices } catch { }
+
+#region ---------------------------------------------------------------- Constants
+
+$SevRank = @{ Critical = 0; High = 1; Medium = 2; Low = 3; Info = 4 }
+
+$R_CreateChild    = 0x1
+$R_Self           = 0x8
+$R_ReadProperty   = 0x10
+$R_WriteProperty  = 0x20
+$R_ExtendedRight  = 0x100
+$R_Delete         = 0x10000
+$R_WriteDacl      = 0x40000
+$R_WriteOwner     = 0x80000
+$R_GenericWrite   = 0x20028
+$R_GenericAll     = 0xF01FF
+
+$GUID_GetChanges     = '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'
+$GUID_GetChangesAll  = '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'
+$GUID_Enroll         = '0e10c968-78fb-11d2-90d4-00c04f79dc55'
+$GUID_AutoEnroll     = 'a05b8cc2-17bc-4802-a710-e7c15ab866a2'
+$EmptyGuid           = '00000000-0000-0000-0000-000000000000'
+
+$UacFlags = [ordered]@{
+    SCRIPT                         = 0x1
+    ACCOUNTDISABLE                 = 0x2
+    HOMEDIR_REQUIRED               = 0x8
+    LOCKOUT                        = 0x10
+    PASSWD_NOTREQD                 = 0x20
+    PASSWD_CANT_CHANGE             = 0x40
+    ENCRYPTED_TEXT_PWD_ALLOWED     = 0x80
+    TEMP_DUPLICATE_ACCOUNT         = 0x100
+    NORMAL_ACCOUNT                 = 0x200
+    INTERDOMAIN_TRUST_ACCOUNT      = 0x800
+    WORKSTATION_TRUST_ACCOUNT      = 0x1000
+    SERVER_TRUST_ACCOUNT           = 0x2000
+    DONT_EXPIRE_PASSWORD           = 0x10000
+    MNS_LOGON_ACCOUNT              = 0x20000
+    SMARTCARD_REQUIRED             = 0x40000
+    TRUSTED_FOR_DELEGATION         = 0x80000
+    NOT_DELEGATED                  = 0x100000
+    USE_DES_KEY_ONLY               = 0x200000
+    DONT_REQ_PREAUTH               = 0x400000
+    PASSWORD_EXPIRED               = 0x800000
+    TRUSTED_TO_AUTH_FOR_DELEGATION = 0x1000000
+    PARTIAL_SECRETS_ACCOUNT        = 0x4000000
+}
+
+$EncTypeFlags = [ordered]@{
+    'DES-CBC-CRC'                 = 0x1
+    'DES-CBC-MD5'                 = 0x2
+    'RC4-HMAC'                    = 0x4
+    'AES128-CTS-HMAC-SHA1-96'     = 0x8
+    'AES256-CTS-HMAC-SHA1-96'     = 0x10
+    'AES256-CTS-HMAC-SHA1-96-SK'  = 0x20
+    'FAST-supported'              = 0x10000
+    'Compound-identity-supported' = 0x20000
+    'Claims-supported'            = 0x40000
+    'Resource-SID-compression-disabled' = 0x80000
+}
+
+$SensitiveWrite = @{
+    'msDS-AllowedToActOnBehalfOfOtherIdentity' = 'High'
+    'msDS-KeyCredentialLink'                   = 'High'
+    'msDS-AllowedToDelegateTo'                 = 'High'
+    'userAccountControl'                       = 'High'
+    'altSecurityIdentities'                    = 'High'
+    'primaryGroupID'                           = 'High'
+    'sIDHistory'                               = 'Critical'
+    'member'                                   = 'High'
+    'gPLink'                                   = 'High'
+    'gPCFileSysPath'                           = 'High'
+    'msDS-GroupMSAMembership'                  = 'High'
+    'msDS-ManagedAccountPrecededByLink'        = 'High'
+    'msDS-DelegatedMSAState'                   = 'High'
+    'Account Restrictions'                     = 'High'
+    'servicePrincipalName'                     = 'Medium'
+    'dNSHostName'                              = 'Medium'
+    'sAMAccountName'                           = 'Medium'
+    'userPrincipalName'                        = 'Medium'
+    'DNS Host Name Attributes'                 = 'Medium'
+    'Public Information'                       = 'Medium'
+    'msPKI-Certificate-Name-Flag'              = 'High'
+    'msPKI-Enrollment-Flag'                    = 'High'
+    'msPKI-RA-Signature'                       = 'High'
+    'pKIExtendedKeyUsage'                      = 'High'
+    'msPKI-Certificate-Application-Policy'     = 'High'
+}
+
+$SensitiveExtended = @{
+    'Reset Password'                                 = 'High'
+    'Replicating Directory Changes'                  = 'Medium'
+    'Replicating Directory Changes All'              = 'High'
+    'Replicating Directory Changes In Filtered Set'  = 'Medium'
+    'Migrate SID History'                            = 'High'
+    'Allowed to Authenticate'                        = 'Low'
+}
+
+$LapsAttributes = @('ms-Mcs-AdmPwd', 'msLAPS-Password', 'msLAPS-EncryptedPassword', 'msLAPS-EncryptedDSRMPassword')
+
+$CreateChildClasses = @('All', 'computer', 'user', 'group', 'groupPolicyContainer',
+    'msDS-GroupManagedServiceAccount', 'msDS-DelegatedManagedServiceAccount')
+
+$BroadSids = @{
+    'S-1-1-0'      = 'Everyone'
+    'S-1-5-11'     = 'Authenticated Users'
+    'S-1-5-15'     = 'This Organization'
+    'S-1-5-32-545' = 'BUILTIN\Users'
+}
+
+$SensitiveReplAttributes = @('msDS-AllowedToActOnBehalfOfOtherIdentity', 'msDS-KeyCredentialLink', 'servicePrincipalName',
+    'userAccountControl', 'nTSecurityDescriptor', 'msDS-AllowedToDelegateTo', 'dNSHostName', 'primaryGroupID',
+    'sIDHistory', 'unicodePwd', 'sAMAccountName', 'altSecurityIdentities', 'msDS-SupportedEncryptionTypes',
+    'userCertificate', 'managedBy')
+
+$EventNames = @{
+    4624 = 'Logon success'; 4625 = 'Logon failure'; 4768 = 'Kerberos TGT request'; 4769 = 'Kerberos service ticket request'
+    4770 = 'Kerberos ticket renewed'; 4771 = 'Kerberos pre-authentication failed'; 4776 = 'NTLM credential validation'
+    4741 = 'Computer account created'; 4742 = 'Computer account changed'; 4743 = 'Computer account deleted'
+    5136 = 'Directory object modified'; 5137 = 'Directory object created'; 5139 = 'Directory object moved'; 5141 = 'Directory object deleted'
+    4728 = 'Added to global group'; 4729 = 'Removed from global group'; 4732 = 'Added to local group'
+    4733 = 'Removed from local group'; 4756 = 'Added to universal group'; 4757 = 'Removed from universal group'
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- Helpers
+
+$script:Findings = New-Object System.Collections.Generic.List[object]
+$script:Data = [ordered]@{}
+$script:SidCache = @{}
+$script:SchemaMap = @{}
+$script:RightsMap = @{}
+
+function Write-Section {
+    param([string]$Text)
+    Write-Host ("[*] {0}" -f $Text) -ForegroundColor Cyan
+}
+
+function Add-Finding {
+    param(
+        [Parameter(Mandatory = $true)][string]$Category,
+        [Parameter(Mandatory = $true)][ValidateSet('Critical', 'High', 'Medium', 'Low', 'Info')][string]$Severity,
+        [Parameter(Mandatory = $true)][string]$Title,
+        [string]$Detail = '',
+        [string]$Recommendation = ''
+    )
+    $script:Findings.Add([pscustomobject]@{
+            Severity       = $Severity
+            Category       = $Category
+            Title          = $Title
+            Detail         = $Detail
+            Recommendation = $Recommendation
+        })
+}
+
+function Invoke-AuditSection {
+    param([string]$Name, [scriptblock]$Body)
+    Write-Section $Name
+    try {
+        & $Body
+    }
+    catch {
+        Write-Warning ("{0}: {1}" -f $Name, $_.Exception.Message)
+        Add-Finding -Category $Name -Severity 'Info' -Title 'Section incomplete' -Detail $_.Exception.Message `
+            -Recommendation 'Check permissions, connectivity and prerequisites, then re-run.'
+    }
+}
+
+function Get-MaxSeverity {
+    param([string]$A, [string]$B)
+    if ($SevRank[$A] -le $SevRank[$B]) { return $A }
+    return $B
+}
+
+function Test-Flag {
+    param([long]$Value, [long]$Flag)
+    return (($Value -band $Flag) -eq $Flag)
+}
+
+function ConvertFrom-FileTime {
+    param($Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    try {
+        if ($Value.PSObject.Properties['HighPart'] -and $Value.PSObject.Properties['LowPart']) {
+            $Value = ([int64][int]$Value.HighPart -shl 32) -bor [uint32][int]$Value.LowPart
+        }
+    } catch { }
+    try { $v = [long]$Value } catch { return $null }
+    if ($v -le 0 -or $v -eq [long]::MaxValue) { return $null }
+    try { return [DateTime]::FromFileTimeUtc($v).ToLocalTime() } catch { return $null }
+}
+
+function Get-FirstTextValue {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [string]) { return $Value }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        foreach ($v in $Value) {
+            $s = Get-FirstTextValue $v
+            if (-not [string]::IsNullOrWhiteSpace($s)) { return $s }
+        }
+        return ''
+    }
+    return [string]$Value
+}
+function ConvertTo-ByteArray {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [byte[]]) { return $Value }
+    if ($Value -is [string]) { return $null }
+    if ($Value.PSObject.Properties['Value'] -and $null -ne $Value.Value -and -not [object]::ReferenceEquals($Value, $Value.Value)) {
+        $inner = ConvertTo-ByteArray $Value.Value
+        if ($inner) { return $inner }
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $tmp = New-Object 'System.Collections.Generic.List[byte]'
+        foreach ($item in $Value) {
+            if ($item -is [byte[]]) { return $item }
+            try { $tmp.Add([byte]$item) } catch { return $null }
+        }
+        if ($tmp.Count -eq 0) { return $null }
+        return [byte[]]$tmp.ToArray()
+    }
+    try { return [byte[]]$Value } catch { return $null }
+}
+function Get-SidString {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Security.Principal.SecurityIdentifier]) { return $Value.Value }
+    if ($Value -is [string] -and $Value -match '^S-\d(-\d+)+$') { return $Value }
+    $bytes = ConvertTo-ByteArray $Value
+    if ($bytes -and $bytes.Length -ge 8) {
+        try { return (New-Object System.Security.Principal.SecurityIdentifier($bytes, 0)).Value } catch { }
+    }
+    $s = [string]$Value
+    if ($s -match '^S-\d(-\d+)+$') { return $s }
+    return $null
+}
+
+function Resolve-Sid {
+    param([string]$Sid)
+    if ([string]::IsNullOrEmpty($Sid)) { return $Sid }
+    if ($script:SidCache.ContainsKey($Sid)) { return $script:SidCache[$Sid] }
+    $name = $null
+    try {
+        $name = (New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value
+    }
+    catch { }
+    if (-not $name) {
+        try {
+            $o = $null
+            if ($script:Ldap) {
+                try { $g = Get-LdapGroup $Sid; if ($g) { $name = $g.SamAccountName; if (-not $name) { $name = $g.Name } } } catch { }
+            }
+            if (-not $name -and -not $script:Ldap) {
+                $o = Get-ADObject -LDAPFilter "(objectSid=$Sid)" -Properties sAMAccountName @AD | Select-Object -First 1
+            }
+            if ($o) {
+                if ($o.sAMAccountName) { $name = $o.sAMAccountName } else { $name = $o.Name }
+            }
+        }
+        catch { }
+    }
+    if (-not $name) { $name = $Sid }
+    $script:SidCache[$Sid] = $name
+    return $name
+}
+
+function ConvertTo-LdapFilterValue {
+    param([string]$Value)
+    return ($Value -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29')
+}
+
+function Get-RdnValue {
+    param([string]$DistinguishedName)
+    if ($DistinguishedName -match '^[A-Za-z]+=((?:\\,|[^,])+)') { return ($Matches[1] -replace '\\,', ',') }
+    return $DistinguishedName
+}
+
+function ConvertTo-ADSecurity {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.DirectoryServices.ActiveDirectorySecurity]) { return $Value }
+    $bytes = ConvertTo-ByteArray $Value
+    if ($bytes -and $bytes.Length -ge 20) {
+        try {
+            $sd = New-Object System.DirectoryServices.ActiveDirectorySecurity
+            $sd.SetSecurityDescriptorBinaryForm($bytes)
+            return $sd
+        }
+        catch { }
+    }
+    if (($Value -is [System.Collections.IEnumerable]) -and -not ($Value -is [string]) -and -not ($Value -is [byte[]])) {
+        foreach ($item in $Value) {
+            $sd = ConvertTo-ADSecurity $item
+            if ($sd) { return $sd }
+        }
+    }
+    return $null
+}
+
+function New-LdapEntry {
+    param([string]$Path)
+    $e = New-Object System.DirectoryServices.DirectoryEntry($Path)
+    [void]$e.NativeObject
+    return $e
+}
+function Search-Ldap {
+    param([string]$Base, [string]$Filter, [string[]]$Properties, [int]$Limit = 0, [string]$Scope = 'Subtree')
+    if (-not $script:Ldap) { throw 'LDAP session is not connected.' }
+    if ([string]::IsNullOrWhiteSpace($Base)) { $Base = $script:Ldap.RootDn }
+    $root = New-Object System.DirectoryServices.DirectoryEntry($script:Ldap.Prefix + $Base)
+    $ds = New-Object System.DirectoryServices.DirectorySearcher($root, $Filter)
+    $ds.PageSize = 200
+    if ($Scope -ieq 'Base') { $ds.SearchScope = [System.DirectoryServices.SearchScope]::Base }
+    else { $ds.SearchScope = [System.DirectoryServices.SearchScope]::Subtree }
+    if ($Limit -gt 0) { $ds.SizeLimit = $Limit }
+    foreach ($p in @($Properties)) { if ($p) { [void]$ds.PropertiesToLoad.Add($p) } }
+    $needSd = $false
+    foreach ($p in @($Properties)) { if ($p -and ($p -ieq 'nTSecurityDescriptor')) { $needSd = $true } }
+    if ($needSd) {
+        $ds.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl -bor [System.DirectoryServices.SecurityMasks]::Owner -bor [System.DirectoryServices.SecurityMasks]::Group
+    }
+    $col = $null
+    $out = New-Object System.Collections.Generic.List[object]
+    try {
+        $col = $ds.FindAll()
+        foreach ($item in $col) {
+            $h = @{}
+            foreach ($name in $item.Properties.PropertyNames) {
+                $c = $item.Properties[$name]
+                if ($null -eq $c -or $c.Count -eq 0) { continue }
+                if ($c.Count -eq 1) { $h[[string]$name] = $c[0] }
+                else {
+                    $arr = New-Object object[] $c.Count
+                    $c.CopyTo($arr, 0)
+                    $h[[string]$name] = $arr
+                }
+            }
+            $out.Add($h)
+        }
+    }
+    finally {
+        try { if ($col) { $col.Dispose() } } catch { }
+        try { $root.Dispose() } catch { }
+        try { $ds.Dispose() } catch { }
+    }
+    if ($out.Count -eq 0) { return [object[]]@() }
+    return $out.ToArray()
+}
+function Get-LdapHash {
+    param($Hash, [string]$Name)
+    if ($null -eq $Hash) { return $null }
+    if ($Hash.ContainsKey($Name)) { return $Hash[$Name] }
+    foreach ($k in @($Hash.Keys)) {
+        if ([string]$k -ieq $Name) { return $Hash[$k] }
+    }
+    return $null
+}
+function Get-LdapValueList {
+    param($Value)
+    $list = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Value) { return @() }
+    if ($Value -is [string] -or $Value -is [byte[]] -or $Value -is [datetime]) {
+        $list.Add($Value)
+        return $list.ToArray()
+    }
+    if (($Value -is [System.Collections.IEnumerable]) -and -not ($Value -is [string])) {
+        foreach ($item in $Value) {
+            if ($null -ne $item) { $list.Add($item) }
+        }
+        return $list.ToArray()
+    }
+    $list.Add($Value)
+    return $list.ToArray()
+}
+function Get-LdapGroup {
+    param([string]$Identity)
+    $de = $null
+    try {
+        if ($Identity -match '^S-\d-') {
+            $de = New-LdapEntry ($script:Ldap.Prefix + '<SID=' + $Identity + '>')
+        }
+        elseif ($Identity -match '^[A-Za-z]{1,4}=.+,') {
+            $de = New-LdapEntry ($script:Ldap.Prefix + $Identity)
+        }
+        else {
+            $esc = ($Identity -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29')
+            $rows = @(Search-Ldap $script:Ldap.RootDn "(&(objectClass=group)(|(sAMAccountName=$esc)(cn=$esc)))" @('name','sAMAccountName','objectSid','distinguishedName','memberOf','adminCount','groupType') 3)
+            if ($rows.Count -eq 0) { throw "Group not found: $Identity" }
+            $h = $rows[0]
+            $sid = Get-SidString (Get-LdapHash $h 'objectSid')
+            return [pscustomobject]@{
+                Name = [string](Get-LdapHash $h 'name')
+                SamAccountName = [string](Get-LdapHash $h 'sAMAccountName')
+                SID = (New-Object System.Security.Principal.SecurityIdentifier $sid)
+                DistinguishedName = [string](Get-LdapHash $h 'distinguishedName')
+                memberOf = @(Get-LdapValueList (Get-LdapHash $h 'memberOf'))
+                adminCount = (Get-LdapHash $h 'adminCount')
+                GroupScope = 'Unknown'
+                GroupCategory = 'Security'
+            }
+        }
+        $sid = Get-SidString $de.Properties['objectSid'].Value
+        if (-not $sid) { try { $sid = Get-SidString $de.Properties['objectSid'][0] } catch { } }
+        $mo = @()
+        try { $mo = @(Get-LdapValueList $de.Properties['memberOf'].Value) } catch { }
+        $ac = $null
+        try { $ac = $de.Properties['adminCount'][0] } catch { }
+        return [pscustomobject]@{
+            Name = [string]$de.Properties['name'][0]
+            SamAccountName = [string]$de.Properties['sAMAccountName'][0]
+            SID = (New-Object System.Security.Principal.SecurityIdentifier $sid)
+            DistinguishedName = [string]$de.Properties['distinguishedName'][0]
+            memberOf = $mo
+            adminCount = $ac
+            GroupScope = 'Unknown'
+            GroupCategory = 'Security'
+        }
+    }
+    finally { try { if ($de) { $de.Dispose() } } catch { } }
+}
+function Get-AuditGroup {
+    param([string]$Identity, [string[]]$Properties = @())
+    if ($script:Ldap) { return (Get-LdapGroup $Identity) }
+    $p = @{ Identity = $Identity; ErrorAction = 'Stop' }
+    if ($Properties.Count) { $p['Properties'] = $Properties }
+    return (Get-ADGroup @p @AD)
+}
+function Get-AuditAdObject {
+    param([string]$Identity, [string[]]$Properties = @('nTSecurityDescriptor','distinguishedName','name','objectClass'))
+    if ($script:Ldap) {
+        $rows = @(Search-Ldap $Identity '(objectClass=*)' $Properties 1 'Base')
+        if ($rows.Count -eq 0) { throw "LDAP object not found: $Identity" }
+        $h = $rows[0]
+        $o = [ordered]@{
+            DistinguishedName = [string](Get-LdapHash $h 'distinguishedName')
+            Name = [string](Get-LdapHash $h 'name')
+            ObjectClass = (Get-LdapHash $h 'objectClass')
+            nTSecurityDescriptor = (ConvertTo-ADSecurity (Get-LdapHash $h 'nTSecurityDescriptor'))
+        }
+        foreach ($p in $Properties) {
+            if (-not $p -or $o.Contains($p)) { continue }
+            $o[$p] = Get-LdapHash $h $p
+        }
+        return [pscustomobject]$o
+    }
+    return (Get-ADObject -Identity $Identity -Properties $Properties -ErrorAction Stop @AD)
+}
+function Resolve-AuditServer {
+    param([string]$Specified)
+    $specified = [string]$Specified
+    if ($specified) { return $specified.Trim().TrimStart('\') }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $ls = ([string]$env:LOGONSERVER).TrimStart('\')
+    $dns = [string]$env:USERDNSDOMAIN
+    if ($ls) { $candidates.Add($ls) }
+    if ($ls -and $dns -and ($ls -notmatch '\.')) { $candidates.Add("$ls.$dns") }
+    if ($dns) { $candidates.Add($dns) }
+    try {
+        $cur = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+        if ($cur.PdcRoleOwner -and $cur.PdcRoleOwner.Name) { $candidates.Add([string]$cur.PdcRoleOwner.Name) }
+        if ($cur.Name) { $candidates.Add([string]$cur.Name) }
+    }
+    catch { }
+    if ($script:HasAdModule) {
+        try {
+            $dc = Get-ADDomainController -Discover -ErrorAction Stop
+            $n = Get-FirstTextValue $dc.HostName
+            if (-not $n) { $n = Get-FirstTextValue $dc.Name }
+            if ($n) { $candidates.Add($n) }
+        }
+        catch { }
+    }
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c)) { return $c }
+    }
+    return ''
+}
+function Connect-LdapAudit {
+    param([string]$ServerHint)
+    $hosts = New-Object System.Collections.Generic.List[string]
+    if ($ServerHint) { $hosts.Add($ServerHint) }
+    $ls = ([string]$env:LOGONSERVER).TrimStart('\')
+    $dns = [string]$env:USERDNSDOMAIN
+    if ($ls) { $hosts.Add($ls) }
+    if ($ls -and $dns -and ($ls -notmatch '\.')) { $hosts.Add("$ls.$dns") }
+    if ($dns) { $hosts.Add($dns) }
+    try {
+        $cur = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+        if ($cur.PdcRoleOwner -and $cur.PdcRoleOwner.Name) { $hosts.Add([string]$cur.PdcRoleOwner.Name) }
+        if ($cur.Name) { $hosts.Add([string]$cur.Name) }
+    }
+    catch { }
+    $hosts.Add('')
+    $seen = @{}
+    foreach ($h in $hosts) {
+        $name = [string]$h
+        $key = $name.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $rootPath = if ($name) { "LDAP://$name/RootDSE" } else { 'LDAP://RootDSE' }
+        Write-Host ("    LDAP $rootPath") -ForegroundColor DarkGray
+        try {
+            $r = New-LdapEntry $rootPath
+            $dn = [string]$r.Properties['defaultNamingContext'][0]
+            $dnsHost = ''
+            $forestDn = ''
+            $config = ''
+            $schema = ''
+            try { $dnsHost = [string]$r.Properties['dnsHostName'][0] } catch { }
+            try { $forestDn = [string]$r.Properties['rootDomainNamingContext'][0] } catch { }
+            try { $config = [string]$r.Properties['configurationNamingContext'][0] } catch { }
+            try { $schema = [string]$r.Properties['schemaNamingContext'][0] } catch { }
+            try { $r.Dispose() } catch { }
+            if ([string]::IsNullOrWhiteSpace($dn)) { throw 'RootDSE defaultNamingContext was empty.' }
+            $ldapHost = $name
+            if ([string]::IsNullOrWhiteSpace($ldapHost)) { $ldapHost = $dnsHost }
+            $prefix = "LDAP://$ldapHost/"
+            $de = New-LdapEntry ($prefix + $dn)
+            $sid = Get-SidString $de.Properties['objectSid'].Value
+            if (-not $sid) { $sid = Get-SidString $de.Properties['objectSid'][0] }
+            try { $de.Dispose() } catch { }
+            if (-not $sid) { throw 'Domain objectSid was not returned over LDAP.' }
+            $dnsRoot = (($dn -split ',') | Where-Object { $_ -match '^DC=' } | ForEach-Object { $_.Substring(3) }) -join '.'
+            $forestDns = $dnsRoot
+            if ($forestDn) { $forestDns = (($forestDn -split ',') | Where-Object { $_ -match '^DC=' } | ForEach-Object { $_.Substring(3) }) -join '.' }
+            $script:Ldap = @{ Server = $ldapHost; Prefix = $prefix; RootDn = $dn }
+            $domainObj = [pscustomobject]@{
+                DNSRoot = $dnsRoot
+                NetBIOSName = [string]$env:USERDOMAIN
+                DistinguishedName = $dn
+                DomainSID = (New-Object System.Security.Principal.SecurityIdentifier $sid)
+                DomainMode = 'Unknown (LDAP)'
+                DomainControllersContainer = "OU=Domain Controllers,$dn"
+            }
+            $forestObj = [pscustomobject]@{
+                RootDomain = $forestDns
+                Name = $forestDns
+                GlobalCatalogs = @($ldapHost)
+            }
+            $rootDseObj = [pscustomobject]@{
+                schemaNamingContext = $schema
+                configurationNamingContext = $config
+                defaultNamingContext = $dn
+            }
+            Write-Host ("    LDAP bind succeeded on $ldapHost ($dnsRoot)") -ForegroundColor DarkGray
+            return [pscustomobject]@{ Domain = $domainObj; Forest = $forestObj; RootDSE = $rootDseObj; Server = $ldapHost }
+        }
+        catch {
+            Write-Warning ("LDAP $rootPath failed: $($_.Exception.Message)")
+        }
+    }
+    return $null
+}
+function Get-LdapComputer {
+    param([string]$Name)
+    $short = $Name.Trim().TrimEnd('$')
+    if ($short -match '\\') { $short = $short.Split('\')[-1] }
+    if ($short -match '\.' -and $short -notmatch '^S-') { $short = $short.Split('.')[0] }
+    $esc = ($short -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29')
+    $filter = "(&(objectClass=computer)(|(sAMAccountName=$esc$)(name=$esc)(dNSHostName=$esc)(dNSHostName=$esc*)))"
+    $props = @('sAMAccountName','distinguishedName','objectSid','dNSHostName','operatingSystem','operatingSystemVersion','pwdLastSet','lastLogonTimestamp','whenCreated','whenChanged','userAccountControl','primaryGroupID','servicePrincipalName','msDS-AllowedToDelegateTo','msDS-AllowedToActOnBehalfOfOtherIdentity','msDS-SupportedEncryptionTypes','sIDHistory','description','msDS-KeyCredentialLink','cn','name','objectClass','nTSecurityDescriptor','memberOf','adminCount','managedBy','mS-DS-CreatorSID','ms-Mcs-AdmPwdExpirationTime','msLAPS-PasswordExpirationTime','msDS-HostServiceAccount','logonCount','userCertificate','altSecurityIdentities','userPrincipalName','isCriticalSystemObject')
+    $rows = @(Search-Ldap $script:Ldap.RootDn $filter $props 5)
+    if ($rows.Count -eq 0) { throw "Computer '$Name' not found over LDAP." }
+    $h = $rows[0]
+    $sid = Get-SidString (Get-LdapHash $h 'objectSid')
+    $dn = [string](Get-LdapHash $h 'distinguishedName')
+    if (-not $sid -and $dn) {
+        $de = $null
+        try {
+            $de = New-LdapEntry ($script:Ldap.Prefix + $dn)
+            $sid = Get-SidString $de.Properties['objectSid'].Value
+            if (-not $sid) { $sid = Get-SidString $de.Properties['objectSid'][0] }
+        }
+        finally { try { if ($de) { $de.Dispose() } } catch { } }
+    }
+    if (-not $sid) { throw "Computer '$Name' was found but objectSid was empty." }
+    $uac = 0
+    try { $uac = [int](Get-LdapHash $h 'userAccountControl') } catch { }
+    $sd = ConvertTo-ADSecurity (Get-LdapHash $h 'nTSecurityDescriptor')
+    $sidObj = New-Object System.Security.Principal.SecurityIdentifier $sid
+    return [pscustomobject]@{
+        Name = [string](Get-LdapHash $h 'name')
+        SamAccountName = [string](Get-LdapHash $h 'sAMAccountName')
+        DistinguishedName = $dn
+        SID = $sidObj
+        Enabled = (($uac -band 0x2) -eq 0)
+        dNSHostName = [string](Get-LdapHash $h 'dNSHostName')
+        operatingSystem = [string](Get-LdapHash $h 'operatingSystem')
+        operatingSystemVersion = [string](Get-LdapHash $h 'operatingSystemVersion')
+        whenCreated = (Get-LdapHash $h 'whenCreated')
+        whenChanged = (Get-LdapHash $h 'whenChanged')
+        pwdLastSet = (Get-LdapHash $h 'pwdLastSet')
+        lastLogonTimestamp = (Get-LdapHash $h 'lastLogonTimestamp')
+        userAccountControl = $uac
+        primaryGroupID = (Get-LdapHash $h 'primaryGroupID')
+        servicePrincipalName = @(Get-LdapValueList (Get-LdapHash $h 'servicePrincipalName'))
+        'msDS-AllowedToDelegateTo' = @(Get-LdapValueList (Get-LdapHash $h 'msDS-AllowedToDelegateTo'))
+        'msDS-AllowedToActOnBehalfOfOtherIdentity' = (Get-LdapHash $h 'msDS-AllowedToActOnBehalfOfOtherIdentity')
+        'msDS-SupportedEncryptionTypes' = (Get-LdapHash $h 'msDS-SupportedEncryptionTypes')
+        sIDHistory = @(Get-LdapValueList (Get-LdapHash $h 'sIDHistory'))
+        adminCount = (Get-LdapHash $h 'adminCount')
+        managedBy = (Get-LdapHash $h 'managedBy')
+        description = (Get-LdapHash $h 'description')
+        'msDS-KeyCredentialLink' = (Get-LdapHash $h 'msDS-KeyCredentialLink')
+        'mS-DS-CreatorSID' = (Get-LdapHash $h 'mS-DS-CreatorSID')
+        'ms-Mcs-AdmPwdExpirationTime' = (Get-LdapHash $h 'ms-Mcs-AdmPwdExpirationTime')
+        'msLAPS-PasswordExpirationTime' = (Get-LdapHash $h 'msLAPS-PasswordExpirationTime')
+        'msDS-HostServiceAccount' = (Get-LdapHash $h 'msDS-HostServiceAccount')
+        nTSecurityDescriptor = $sd
+        logonCount = (Get-LdapHash $h 'logonCount')
+        objectSid = $sidObj
+        userCertificate = (Get-LdapHash $h 'userCertificate')
+        altSecurityIdentities = @(Get-LdapValueList (Get-LdapHash $h 'altSecurityIdentities'))
+        userPrincipalName = (Get-LdapHash $h 'userPrincipalName')
+        isCriticalSystemObject = (Get-LdapHash $h 'isCriticalSystemObject')
+        memberOf = @(Get-LdapValueList (Get-LdapHash $h 'memberOf'))
+    }
+}
+
+function Get-AceList {
+    param($SecurityDescriptor)
+    if (-not $SecurityDescriptor) { return @() }
+    return @($SecurityDescriptor.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+}
+
+function Get-GuidName {
+    param([guid]$Guid, [switch]$PreferRights)
+    $g = $Guid.ToString()
+    if ($g -eq $EmptyGuid) { return 'All' }
+    if ($PreferRights) {
+        if ($script:RightsMap.ContainsKey($g)) { return $script:RightsMap[$g] }
+        if ($script:SchemaMap.ContainsKey($g)) { return $script:SchemaMap[$g] }
+    }
+    else {
+        if ($script:SchemaMap.ContainsKey($g)) { return $script:SchemaMap[$g] }
+        if ($script:RightsMap.ContainsKey($g)) { return $script:RightsMap[$g] }
+    }
+    return $g
+}
+
+function Get-AceRisk {
+    <# Returns the security-relevant rights granted by an ACE, or $null. #>
+    param(
+        [Parameter(Mandatory = $true)]$Rule,
+        [string]$Context = 'Generic'
+    )
+    if ([string]$Rule.AccessControlType -ne 'Allow') { return $null }
+    $inheritOnly = (([int]$Rule.PropagationFlags -band 2) -ne 0)
+    if ($inheritOnly -and $Context -ne 'Container' -and $Context -ne 'Domain') { return $null }
+
+    $r = [long]$Rule.ActiveDirectoryRights
+    $allObj = ($Rule.ObjectType.ToString() -eq $EmptyGuid)
+    $attrName = Get-GuidName -Guid $Rule.ObjectType
+    $rightName = Get-GuidName -Guid $Rule.ObjectType -PreferRights
+    $items = New-Object System.Collections.Generic.List[string]
+    $sev = 'Info'
+
+    if (Test-Flag $r $R_GenericAll) {
+        $items.Add('GenericAll'); $sev = 'High'
+    }
+    else {
+        $isGenericWrite = (Test-Flag $r $R_GenericWrite) -and $allObj
+        if (Test-Flag $r $R_WriteDacl) { $items.Add('WriteDacl'); $sev = Get-MaxSeverity $sev 'High' }
+        if (Test-Flag $r $R_WriteOwner) { $items.Add('WriteOwner'); $sev = Get-MaxSeverity $sev 'High' }
+        if ($isGenericWrite) { $items.Add('GenericWrite'); $sev = Get-MaxSeverity $sev 'High' }
+
+        if ((Test-Flag $r $R_WriteProperty) -and -not $isGenericWrite) {
+            if ($allObj) {
+                $items.Add('WriteProperty (all attributes)'); $sev = Get-MaxSeverity $sev 'High'
+            }
+            elseif ($SensitiveWrite.ContainsKey($attrName)) {
+                $s = $SensitiveWrite[$attrName]
+                if ($attrName -eq 'member' -and $Context -ne 'PrivilegedGroup') { $s = 'Medium' }
+                $items.Add("WriteProperty: $attrName"); $sev = Get-MaxSeverity $sev $s
+            }
+        }
+
+        if (Test-Flag $r $R_ExtendedRight) {
+            if ($allObj) {
+                $items.Add('AllExtendedRights'); $sev = Get-MaxSeverity $sev 'High'
+            }
+            elseif ($SensitiveExtended.ContainsKey($rightName)) {
+                $items.Add("ExtendedRight: $rightName"); $sev = Get-MaxSeverity $sev $SensitiveExtended[$rightName]
+            }
+            elseif ($LapsAttributes -contains $attrName) {
+                $items.Add("Read LAPS password ($attrName)"); $sev = Get-MaxSeverity $sev 'High'
+            }
+        }
+
+        if ((Test-Flag $r $R_ReadProperty) -and -not $allObj -and ($LapsAttributes -contains $attrName)) {
+            $items.Add("Read LAPS password ($attrName)"); $sev = Get-MaxSeverity $sev 'High'
+        }
+
+        if ((Test-Flag $r $R_Self) -and -not $isGenericWrite) {
+            if ($allObj) {
+                $s = 'Medium'; if ($Context -eq 'PrivilegedGroup') { $s = 'High' }
+                $items.Add('All validated writes'); $sev = Get-MaxSeverity $sev $s
+            }
+            elseif ($rightName -eq 'Add/Remove self as member') {
+                $s = 'Medium'; if ($Context -eq 'PrivilegedGroup') { $s = 'High' }
+                $items.Add('Validated write: add/remove self as member'); $sev = Get-MaxSeverity $sev $s
+            }
+        }
+
+        if (($Context -eq 'Container' -or $Context -eq 'Domain') -and (Test-Flag $r $R_CreateChild)) {
+            if ($CreateChildClasses -contains $attrName) {
+                $items.Add("CreateChild: $attrName"); $sev = Get-MaxSeverity $sev 'Medium'
+            }
+        }
+    }
+
+    if ($items.Count -eq 0) { return $null }
+    $scope = 'This object'
+    if ($inheritOnly) { $scope = 'Descendants only' }
+    elseif (([int]$Rule.InheritanceFlags) -ne 0) { $scope = 'This object and descendants' }
+    if ($Rule.InheritedObjectType.ToString() -ne $EmptyGuid) {
+        $scope = "$scope (class: $(Get-GuidName -Guid $Rule.InheritedObjectType))"
+    }
+    return [pscustomobject]@{
+        Rights    = (@($items | Select-Object -Unique) -join ', ')
+        Severity  = $sev
+        Scope     = $scope
+        Inherited = $Rule.IsInherited
+    }
+}
+
+function Get-ViaLabel {
+    param([string]$Sid)
+    if ($Sid -eq $CompSid) { return 'Computer account (direct)' }
+    if ($BroadSids.ContainsKey($Sid)) { return "Broad principal: $($BroadSids[$Sid])" }
+    $g = @($Ctx.Groups | Where-Object { $_.SID -eq $Sid }) | Select-Object -First 1
+    if ($g) { return "Group: $($g.Name) [$($g.Path)]" }
+    if (@($Ctx.SidHistory) -contains $Sid) { return "sIDHistory: $Sid" }
+    return (Resolve-Sid $Sid)
+}
+
+function Test-ForeignSid {
+    param([string]$Sid)
+    return (($Sid -like 'S-1-5-21-*') -and -not $Sid.StartsWith("$DomainSid-") -and -not $Sid.StartsWith("$RootDomainSid-"))
+}
+
+function Get-DcEvents {
+    param([string]$Dc, [string]$XPath, [int]$Max)
+    $p = @{ ComputerName = $Dc; LogName = 'Security'; FilterXPath = $XPath; MaxEvents = $Max; ErrorAction = 'Stop' }
+    if ($Credential) { $p['Credential'] = $Credential }
+    try {
+        return @(Get-WinEvent @p)
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound' -or $_.Exception.Message -match 'No events were found') {
+            return @()
+        }
+        throw
+    }
+}
+
+function ConvertFrom-EventRecord {
+    param($EventRecord)
+    $x = [xml]$EventRecord.ToXml()
+    $h = [ordered]@{ TimeCreated = $EventRecord.TimeCreated; EventId = $EventRecord.Id; DC = $EventRecord.MachineName }
+    foreach ($d in @($x.Event.EventData.Data)) {
+        if ($d -and $d.Name) { $h[$d.Name] = $d.'#text' }
+    }
+    return [pscustomobject]$h
+}
+
+function Get-EvField {
+    param($Ev, [string]$Name)
+    if ($Ev.PSObject.Properties[$Name]) { return [string]$Ev.$Name }
+    return ''
+}
+
+function ConvertTo-FlatObject {
+    param($InputObject)
+    foreach ($o in @($InputObject)) {
+        if ($null -eq $o) { continue }
+        $h = [ordered]@{}
+        foreach ($p in $o.PSObject.Properties) {
+            $v = $p.Value
+            if ($null -eq $v) { $h[$p.Name] = '' }
+            elseif ($v -is [string]) { $h[$p.Name] = $v }
+            elseif ($v -is [DateTime]) { $h[$p.Name] = $v.ToString('yyyy-MM-dd HH:mm:ss') }
+            elseif ($v -is [System.Collections.IEnumerable]) { $h[$p.Name] = (@($v) | ForEach-Object { [string]$_ }) -join '; ' }
+            else { $h[$p.Name] = [string]$v }
+        }
+        [pscustomobject]$h
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- Bootstrap
+
+if ($SelfTest) {
+    $failures = New-Object System.Collections.Generic.List[string]
+    if ((Get-FirstTextValue 'AZOMIVP2202') -ne 'AZOMIVP2202') { $failures.Add('Get-FirstTextValue string') }
+    if ((Get-FirstTextValue @('AZOMIVP2202.OMI.COM', 'other')) -ne 'AZOMIVP2202.OMI.COM') { $failures.Add('Get-FirstTextValue array') }
+    $wrong = [string]('AZOMIVP2202'[0])
+    if ($wrong -ne 'A') { $failures.Add('character-index pitfall changed') }
+    try {
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+        $sidBytes = New-Object byte[] $sidObj.BinaryLength
+        $sidObj.GetBinaryForm($sidBytes, 0)
+        if ((Get-SidString $sidBytes) -ne 'S-1-5-32-544') { $failures.Add('Get-SidString byte[]') }
+        $asObjects = New-Object object[] $sidBytes.Length
+        for ($i = 0; $i -lt $sidBytes.Length; $i++) { $asObjects[$i] = $sidBytes[$i] }
+        if ((Get-SidString $asObjects) -ne 'S-1-5-32-544') { $failures.Add('Get-SidString object[]') }
+        if ((Get-SidString 'S-1-5-32-544') -ne 'S-1-5-32-544') { $failures.Add('Get-SidString string') }
+    }
+    catch {
+        if ("$($_.Exception.Message)$($_.Exception.InnerException.Message)" -notmatch 'not supported on this platform') {
+            $failures.Add("Get-SidString: $($_.Exception.Message)")
+        }
+    }
+    $one = @(Get-LdapValueList 'CN=Test,DC=x')
+    if ($one.Count -ne 1 -or $one[0] -ne 'CN=Test,DC=x') { $failures.Add('Get-LdapValueList string') }
+    $src = Get-Content -LiteralPath $PSCommandPath -Raw
+    if ($src -match '\.HostName\[0\]') { $failures.Add('DC HostName indexed as a character') }
+    if ($failures.Count) { throw ("Self-test failed:`n - " + ($failures -join "`n - ")) }
+    Write-Host 'Self-test passed' -ForegroundColor Green
+    return
+}
+
+if ([string]::IsNullOrWhiteSpace($ComputerName)) {
+    throw 'ComputerName is required (NAME, NAME$, FQDN or DOMAIN\NAME). Use -SelfTest for a local parser check.'
+}
+
+$Identity = $ComputerName.Trim()
+if ($Identity -match '\\') { $Identity = $Identity.Split('\')[-1] }
+if ($Identity -match '\.' -and $Identity -notmatch '^S-') { $Identity = $Identity.Split('.')[0] }
+$Identity = $Identity.TrimEnd('$')
+
+if (-not $OutputPath) {
+    $base = ''
+    try { $base = [Environment]::GetFolderPath('Desktop') } catch { }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [string]$env:TEMP }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = (Get-Location).Path }
+    $OutputPath = Join-Path -Path $base -ChildPath ("ADComputerAudit_{0}_{1}" -f $Identity, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+}
+
+$AD = @{}
+if ($Credential) { $AD['Credential'] = $Credential }
+$Server = Resolve-AuditServer $Server
+if (-not $Server) {
+    throw 'Could not discover a domain controller. Specify -Server with a DC FQDN (for example AZOMIVP2202.OMI.COM).'
+}
+$AD['Server'] = $Server
+
+Write-Host ''
+Write-Host "AD Computer Security Audit - $Identity (DC: $Server)" -ForegroundColor White
+Write-Host ('-' * 70)
+
+$Domain = $null
+$Forest = $null
+$RootDSE = $null
+if ($script:HasAdModule) {
+    try {
+        $Domain = Get-ADDomain @AD
+        $Forest = Get-ADForest @AD
+        $RootDSE = Get-ADRootDSE @AD
+    }
+    catch {
+        Write-Warning "ADWS via $Server failed: $($_.Exception.Message)"
+        Write-Host '[*] ADWS rejected this logon. Binding with LDAP/ADSI...' -ForegroundColor Cyan
+    }
+}
+else {
+    Write-Host '[*] Binding with LDAP/ADSI...' -ForegroundColor Cyan
+}
+if (-not $Domain) {
+    $ldapConn = Connect-LdapAudit $Server
+    if (-not $ldapConn) { throw "Unable to query Active Directory via $Server (ADWS and LDAP both failed)." }
+    $Domain = $ldapConn.Domain
+    $Forest = $ldapConn.Forest
+    $RootDSE = $ldapConn.RootDSE
+    $Server = $ldapConn.Server
+    $AD['Server'] = $Server
+}
+
+$DomainSid = Get-SidString $Domain.DomainSID
+if (-not $DomainSid) { $DomainSid = [string]$Domain.DomainSID }
+$RootDomainSid = $DomainSid
+if ($Forest.RootDomain -ne $Domain.DNSRoot) {
+    try {
+        $rdParams = @{ Identity = $Forest.RootDomain; Server = $Forest.RootDomain }
+        if ($Credential) { $rdParams['Credential'] = $Credential }
+        $RootDomainSid = (Get-ADDomain @rdParams).DomainSID.Value
+    }
+    catch { Write-Warning "Could not resolve forest root domain SID; Enterprise-level groups will be matched by name only." }
+}
+
+Write-Section 'Loading schema and extended-rights GUID map'
+$SchemaAttributes = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+$script:SchemaMap['5b47d60f-6090-40b2-9f37-2a4de88f3063'] = 'msDS-KeyCredentialLink'
+$script:SchemaMap['3f78c3e5-f79a-46bd-a0b8-9d18116ddc79'] = 'msDS-AllowedToActOnBehalfOfOtherIdentity'
+$script:SchemaMap['bf967a68-0de6-11d0-a285-00aa003049e2'] = 'userAccountControl'
+$script:SchemaMap['f3a64788-5306-11d1-a9c5-0000f80367c1'] = 'servicePrincipalName'
+$script:RightsMap['00299570-246d-11d0-a768-00aa006e0529'] = 'Reset Password'
+$script:RightsMap['1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'] = 'Replicating Directory Changes'
+$script:RightsMap['1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'] = 'Replicating Directory Changes All'
+try {
+    if (-not $script:Ldap -and $RootDSE.schemaNamingContext) {
+        Get-ADObject -SearchBase $RootDSE.schemaNamingContext -LDAPFilter '(schemaIDGUID=*)' -Properties lDAPDisplayName, schemaIDGUID -ResultPageSize 1000 @AD |
+            ForEach-Object {
+                $script:SchemaMap[([guid]$_.schemaIDGUID).ToString()] = $_.lDAPDisplayName
+                [void]$SchemaAttributes.Add($_.lDAPDisplayName)
+            }
+        Get-ADObject -SearchBase ("CN=Extended-Rights," + $RootDSE.configurationNamingContext) -LDAPFilter '(objectClass=controlAccessRight)' -Properties displayName, rightsGuid -ResultPageSize 1000 @AD |
+            ForEach-Object { $script:RightsMap[([guid]$_.rightsGuid).ToString()] = $_.displayName }
+    }
+}
+catch { Write-Warning "Schema GUID map was not loaded: $($_.Exception.Message). Well-known GUIDs are still used." }
+
+$wantedProps = @('userAccountControl', 'pwdLastSet', 'lastLogonTimestamp', 'whenCreated', 'whenChanged', 'operatingSystem',
+    'operatingSystemVersion', 'dNSHostName', 'servicePrincipalName', 'msDS-AllowedToDelegateTo',
+    'msDS-AllowedToActOnBehalfOfOtherIdentity', 'msDS-SupportedEncryptionTypes', 'mS-DS-CreatorSID', 'memberOf',
+    'primaryGroupID', 'sIDHistory', 'adminCount', 'managedBy', 'description', 'msDS-KeyCredentialLink',
+    'ms-Mcs-AdmPwdExpirationTime', 'msLAPS-PasswordExpirationTime', 'msDS-HostServiceAccount', 'nTSecurityDescriptor',
+    'logonCount', 'objectSid', 'userCertificate', 'altSecurityIdentities', 'userPrincipalName', 'isCriticalSystemObject')
+if ($SchemaAttributes.Count -eq 0) {
+    foreach ($p in $wantedProps) { [void]$SchemaAttributes.Add($p) }
+}
+$computerProps = @($wantedProps | Where-Object { $SchemaAttributes.Contains($_) })
+if ($computerProps.Count -eq 0) { $computerProps = $wantedProps }
+
+if ($script:Ldap) {
+    $Computer = Get-LdapComputer $Identity
+}
+else {
+    try { $Computer = Get-ADComputer -Identity $Identity -Properties $computerProps @AD }
+    catch { throw "Computer '$Identity' not found in $($Domain.DNSRoot): $($_.Exception.Message)" }
+}
+
+$Sam = $Computer.SamAccountName
+$DN = $Computer.DistinguishedName
+$CompSid = Get-SidString $Computer.SID
+if (-not $CompSid) { $CompSid = Get-SidString $Computer.objectSid }
+if (-not $CompSid) { throw "Computer '$Identity' was found but objectSid was empty." }
+
+$DCs = @()
+try {
+    if (-not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
+}
+catch { Write-Warning "Could not enumerate domain controllers: $($_.Exception.Message)" }
+if ($DCs.Count -eq 0) {
+    $shortDc = ($Server -split '\.')[0]
+    $DCs = @([pscustomobject]@{ HostName = $Server; Name = $shortDc; ComputerObjectDN = ''; IsReadOnly = $false })
+}
+$DcHostNames = @($DCs | ForEach-Object { Get-FirstTextValue $_.HostName })
+$DcNameSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($d in $DCs) {
+    [void]$DcNameSet.Add((Get-FirstTextValue $d.HostName))
+    [void]$DcNameSet.Add((Get-FirstTextValue $d.Name))
+}
+
+$Ctx = @{
+    IsDC       = [bool](@($DCs | Where-Object { $_.ComputerObjectDN -eq $DN }).Count)
+    IsRODC     = [bool](@($DCs | Where-Object { $_.ComputerObjectDN -eq $DN -and $_.IsReadOnly }).Count)
+    Groups     = New-Object System.Collections.Generic.List[object]
+    TokenSids  = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+    EffectiveSids = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+    SidHistory = @()
+}
+[void]$Ctx.TokenSids.Add($CompSid)
+[void]$Ctx.EffectiveSids.Add($CompSid)
+foreach ($b in $BroadSids.Keys) { [void]$Ctx.EffectiveSids.Add($b) }
+
+$PrivilegedSids = @{
+    "$DomainSid-512"     = @('Domain Admins', 'Critical')
+    "$RootDomainSid-519" = @('Enterprise Admins', 'Critical')
+    "$RootDomainSid-518" = @('Schema Admins', 'Critical')
+    'S-1-5-32-544'       = @('Administrators (BUILTIN)', 'Critical')
+    "$DomainSid-516"     = @('Domain Controllers', 'Critical')
+    "$DomainSid-521"     = @('Read-only Domain Controllers', 'High')
+    "$RootDomainSid-498" = @('Enterprise Read-only Domain Controllers', 'High')
+    "$DomainSid-526"     = @('Key Admins', 'High')
+    "$RootDomainSid-527" = @('Enterprise Key Admins', 'High')
+    "$DomainSid-520"     = @('Group Policy Creator Owners', 'High')
+    "$DomainSid-517"     = @('Cert Publishers', 'Medium')
+    'S-1-5-32-548'       = @('Account Operators', 'High')
+    'S-1-5-32-549'       = @('Server Operators', 'High')
+    'S-1-5-32-550'       = @('Print Operators', 'High')
+    'S-1-5-32-551'       = @('Backup Operators', 'High')
+    'S-1-5-32-552'       = @('Replicator', 'Medium')
+    'S-1-5-32-557'       = @('Incoming Forest Trust Builders', 'Medium')
+    'S-1-5-32-578'       = @('Hyper-V Administrators', 'Medium')
+    'S-1-5-32-582'       = @('Storage Replica Administrators', 'Medium')
+    'S-1-5-32-569'       = @('Cryptographic Operators', 'Low')
+    'S-1-5-32-573'       = @('Event Log Readers', 'Low')
+}
+$PrivilegedNames = @{
+    'DnsAdmins'                    = 'High'
+    'DnsUpdateProxy'               = 'Medium'
+    'Exchange Windows Permissions' = 'Critical'
+    'Exchange Trusted Subsystem'   = 'High'
+    'Organization Management'      = 'High'
+}
+$DcExpectedGroupSids = @("$DomainSid-516", "$DomainSid-521", "$RootDomainSid-498", 'S-1-5-32-544')
+
+$ExpectedAdminSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-9', 'S-1-3-0', 'S-1-5-32-560', 'S-1-5-32-561',
+    "$DomainSid-512", "$RootDomainSid-519", "$DomainSid-516", "$DomainSid-521", "$RootDomainSid-498",
+    "$DomainSid-526", "$RootDomainSid-527", "$DomainSid-517")
+$DefaultNotableSids = @{ 'S-1-5-32-548' = 'Account Operators'; 'S-1-5-32-550' = 'Print Operators' }
+$HighRiskTrustees = @('S-1-1-0', 'S-1-5-11', 'S-1-5-15', 'S-1-5-7', 'S-1-5-32-545', 'S-1-5-32-554',
+    "$DomainSid-513", "$DomainSid-514", "$DomainSid-515")
+
+#endregion
+
+#region ---------------------------------------------------------------- 1. Computer account configuration
+
+Invoke-AuditSection 'Computer account configuration' {
+    $cat = 'Computer account configuration'
+    $uac = [long]$Computer.userAccountControl
+    $flagNames = @($UacFlags.Keys | Where-Object { Test-Flag $uac $UacFlags[$_] })
+    $pwdSet = ConvertFrom-FileTime $Computer.pwdLastSet
+    $lastLogon = ConvertFrom-FileTime $Computer.lastLogonTimestamp
+    $sidHistory = @(@($Computer.sIDHistory) | Where-Object { $_ } | ForEach-Object { Get-SidString $_ })
+    $creatorSid = Get-SidString $Computer.'mS-DS-CreatorSID'
+    $creatorName = ''
+    if ($creatorSid) { $creatorName = "$(Resolve-Sid $creatorSid) ($creatorSid)" }
+    $lapsLegacy = ConvertFrom-FileTime $Computer.'ms-Mcs-AdmPwdExpirationTime'
+    $lapsWindows = ConvertFrom-FileTime $Computer.'msLAPS-PasswordExpirationTime'
+    $keyCreds = @($Computer.'msDS-KeyCredentialLink' | Where-Object { $_ }).Count
+    $altSec = @($Computer.altSecurityIdentities | Where-Object { $_ })
+
+    $Ctx.UacFlagNames = $flagNames
+    $Ctx.PwdLastSet = $pwdSet
+    $Ctx.LastLogon = $lastLogon
+    $Ctx.SidHistory = $sidHistory
+    $Ctx.CreatorSid = $creatorSid
+    $Ctx.LapsLegacyExpiry = $lapsLegacy
+    $Ctx.LapsWindowsExpiry = $lapsWindows
+    foreach ($s in $sidHistory) { [void]$Ctx.TokenSids.Add($s); [void]$Ctx.EffectiveSids.Add($s) }
+
+    $script:Data['Computer configuration'] = [pscustomobject][ordered]@{
+        Name                   = $Computer.Name
+        SamAccountName         = $Sam
+        DistinguishedName      = $DN
+        SID                    = $CompSid
+        Enabled                = $Computer.Enabled
+        IsDomainController     = $Ctx.IsDC
+        IsReadOnlyDC           = $Ctx.IsRODC
+        DNSHostName            = $Computer.dNSHostName
+        OperatingSystem        = ("{0} {1}" -f $Computer.operatingSystem, $Computer.operatingSystemVersion).Trim()
+        Created                = $Computer.whenCreated
+        Modified               = $Computer.whenChanged
+        LastLogonTimestamp     = $lastLogon
+        PasswordLastSet        = $pwdSet
+        LogonCount             = $Computer.logonCount
+        UserAccountControl     = ("{0} ({1})" -f $uac, ($flagNames -join ', '))
+        PrimaryGroupID         = $Computer.primaryGroupID
+        AdminCount             = $Computer.adminCount
+        ManagedBy              = $Computer.managedBy
+        Creator                = $creatorName
+        SIDHistory             = ($sidHistory -join '; ')
+        ServicePrincipalNames  = (@($Computer.servicePrincipalName) -join '; ')
+        KeyCredentialLinkCount = $keyCreds
+        AltSecurityIdentities  = ($altSec -join '; ')
+        UserCertificateCount   = @($Computer.userCertificate | Where-Object { $_ }).Count
+        LegacyLapsExpiry       = $lapsLegacy
+        WindowsLapsExpiry      = $lapsWindows
+        Description            = $Computer.description
+    }
+
+    if (-not $Computer.Enabled) {
+        Add-Finding $cat 'Info' 'Account is disabled' 'Disabled accounts cannot authenticate, but their ACLs, delegation and group memberships remain and could be re-enabled.' 'Delete the account if the device is decommissioned.'
+    }
+    if ($Computer.Enabled -and $lastLogon -and ((Get-Date) - $lastLogon).TotalDays -gt $StaleLogonThresholdDays) {
+        Add-Finding $cat 'Medium' "Stale enabled account (last logon $([int]((Get-Date) - $lastLogon).TotalDays) days ago)" "lastLogonTimestamp: $lastLogon" 'Disable and later remove stale computer accounts; stale accounts are attractive for takeover.'
+    }
+    if ($Computer.Enabled -and -not $lastLogon -and $Computer.whenCreated -and ((Get-Date) - $Computer.whenCreated).TotalDays -gt 14) {
+        Add-Finding $cat 'Medium' 'Enabled account has never logged on' "Created $($Computer.whenCreated)." 'Verify the device exists. Pre-staged accounts that were never joined may have predictable passwords.'
+    }
+    if (-not $Ctx.IsDC -and ($Computer.primaryGroupID -eq 516 -or $Computer.primaryGroupID -eq 521)) {
+        Add-Finding $cat 'Critical' "Non-DC account has domain controller primary group ($($Computer.primaryGroupID))" 'A primaryGroupID of 516/521 grants DC-level rights (e.g. replication) and is a known persistence technique.' 'Reset primaryGroupID to 515 (Domain Computers) and investigate who changed it.'
+    }
+    if (-not $Ctx.IsDC -and (Test-Flag $uac $UacFlags.SERVER_TRUST_ACCOUNT)) {
+        Add-Finding $cat 'Critical' 'SERVER_TRUST_ACCOUNT flag on non-DC account' 'The account is flagged as a domain controller in userAccountControl.' 'Investigate immediately and set the WORKSTATION_TRUST_ACCOUNT flag.'
+    }
+    if (-not $Ctx.IsRODC -and (Test-Flag $uac $UacFlags.PARTIAL_SECRETS_ACCOUNT)) {
+        Add-Finding $cat 'Critical' 'PARTIAL_SECRETS_ACCOUNT (RODC) flag on non-RODC account' 'The account is flagged as a read-only DC.' 'Investigate immediately.'
+    }
+    if ($sidHistory.Count -gt 0) {
+        $sev = 'High'
+        foreach ($s in $sidHistory) {
+            if ($s -match '-(512|516|518|519|498|521)$' -or $s -eq 'S-1-5-32-544') { $sev = 'Critical' }
+        }
+        $names = ($sidHistory | ForEach-Object { "$(Resolve-Sid $_) ($_)" }) -join '; '
+        Add-Finding $cat $sev 'sIDHistory is populated' $names 'Remove sIDHistory once migration is complete; privileged SIDs in sIDHistory grant those privileges.'
+    }
+    if ($Computer.adminCount -eq 1) {
+        Add-Finding $cat 'Medium' 'adminCount = 1 (AdminSDHolder protected now or in the past)' 'The account is or was a member of a protected group; its ACL is managed by SDProp.' 'Confirm whether the privileged membership is still required; clear adminCount and restore inheritance if not.'
+    }
+    if ($keyCreds -gt 0) {
+        Add-Finding $cat 'Low' "msDS-KeyCredentialLink contains $keyCreds value(s)" 'Key credentials can be legitimate (Windows Hello / device registration) but are also used for Shadow Credentials attacks.' 'Verify each key credential maps to a known device registration.'
+    }
+    if ($altSec.Count -gt 0) {
+        Add-Finding $cat 'Medium' 'altSecurityIdentities explicit certificate mapping present' ($altSec -join '; ') 'Weak mappings (Issuer/Subject, Subject only, RFC822) enable certificate impersonation (ESC14). Prefer strong mappings (X509IssuerSerialNumber / SKI / SHA1-PUKEY).'
+    }
+    $os = [string]$Computer.operatingSystem
+    if ($os -match 'Windows (XP|Vista|7|8)\b|Windows Server (2000|2003|2008|2012)|Windows 2000') {
+        Add-Finding $cat 'High' "Unsupported operating system: $os" 'No security updates are available.' 'Upgrade or isolate the host.'
+    }
+    elseif ($os -match 'Windows 10') {
+        Add-Finding $cat 'Medium' "Operating system past end of support: $os" 'Windows 10 support ended October 2025 unless enrolled in Extended Security Updates.' 'Confirm ESU enrollment or upgrade.'
+    }
+    if ($Computer.managedBy) {
+        Add-Finding $cat 'Info' "managedBy is set: $($Computer.managedBy)" 'The managing principal often holds delegated write permissions (see ACL section).' 'Confirm the owner is still appropriate.'
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 2/3. Direct and nested group memberships
+
+Invoke-AuditSection 'Group memberships' {
+    $cat = 'Group memberships'
+    $visited = @{}
+    $queue = New-Object System.Collections.Queue
+    $gcServer = $null
+    try { $gcServer = "$([string]@($Forest.GlobalCatalogs)[0]):3268" } catch { }
+
+    foreach ($dn in @($Computer.memberOf)) {
+        $queue.Enqueue([pscustomobject]@{ DN = $dn; Depth = 1; Parent = $Computer.Name; Note = 'memberOf' })
+    }
+    $pgSid = "$DomainSid-$($Computer.primaryGroupID)"
+    try {
+        $pg = Get-AuditGroup -Identity $pgSid
+        $queue.Enqueue([pscustomobject]@{ DN = $pg.DistinguishedName; Depth = 1; Parent = $Computer.Name; Note = 'primary group' })
+    }
+    catch { Write-Verbose "Primary group $pgSid not resolved." }
+
+    while ($queue.Count -gt 0) {
+        $item = $queue.Dequeue()
+        if ($visited.ContainsKey($item.DN)) { continue }
+        $visited[$item.DN] = $true
+
+        $g = $null
+        try { $g = Get-AuditGroup -Identity $item.DN -Properties @('memberOf', 'adminCount') }
+        catch {
+            if ($gcServer -and -not $script:Ldap) {
+                try {
+                    $gcParams = @{ Identity = $item.DN; Server = $gcServer; Properties = @('memberOf', 'adminCount') }
+                    if ($Credential) { $gcParams['Credential'] = $Credential }
+                    $g = Get-ADGroup @gcParams
+                }
+                catch { }
+            }
+        }
+        $path = "$($item.Parent) > $(Get-RdnValue $item.DN)"
+        if (-not $g) {
+            $Ctx.Groups.Add([pscustomobject]@{
+                    Name = (Get-RdnValue $item.DN); SID = ''; Scope = ''; Category = ''; Depth = $item.Depth
+                    Membership = 'Unresolved'; Via = $item.Note; Path = $path; AdminCount = ''; DistinguishedName = $item.DN
+                })
+            continue
+        }
+        $membership = 'Nested'
+        if ($item.Depth -eq 1) { $membership = 'Direct' }
+        $gsid = Get-SidString $g.SID
+        $Ctx.Groups.Add([pscustomobject]@{
+                Name              = $g.Name
+                SID               = $gsid
+                Scope             = [string]$g.GroupScope
+                Category          = [string]$g.GroupCategory
+                Depth             = $item.Depth
+                Membership        = $membership
+                Via               = $item.Note
+                Path              = $path
+                AdminCount        = $g.adminCount
+                DistinguishedName = $g.DistinguishedName
+            })
+        if ($gsid) {
+            [void]$Ctx.TokenSids.Add($gsid)
+            [void]$Ctx.EffectiveSids.Add($gsid)
+        }
+        foreach ($p in @(Get-LdapValueList $g.memberOf)) {
+            if ($p -and -not $visited.ContainsKey($p)) {
+                $queue.Enqueue([pscustomobject]@{ DN = $p; Depth = $item.Depth + 1; Parent = $path; Note = 'nested' })
+            }
+        }
+    }
+
+    # Cross-check with the in-chain matching rule (catches anything the walk missed).
+    try {
+        if ($script:Ldap) { throw 'skip-in-chain-adws' }
+        $chain = @(Get-ADGroup -LDAPFilter "(member:1.2.840.113556.1.4.1941:=$(ConvertTo-LdapFilterValue $DN))" @AD)
+        foreach ($cg in $chain) {
+            if (-not $Ctx.TokenSids.Contains($cg.SID.Value)) {
+                $Ctx.Groups.Add([pscustomobject]@{
+                        Name = $cg.Name; SID = $cg.SID.Value; Scope = [string]$cg.GroupScope; Category = [string]$cg.GroupCategory
+                        Depth = ''; Membership = 'Nested'; Via = 'in-chain query'; Path = '(found via LDAP_MATCHING_RULE_IN_CHAIN)'
+                        AdminCount = ''; DistinguishedName = $cg.DistinguishedName
+                    })
+                [void]$Ctx.TokenSids.Add($cg.SID.Value)
+                [void]$Ctx.EffectiveSids.Add($cg.SID.Value)
+            }
+        }
+    }
+    catch { Write-Verbose "In-chain query failed: $($_.Exception.Message)" }
+
+    $script:Data['Group memberships'] = $Ctx.Groups
+    $direct = @($Ctx.Groups | Where-Object { $_.Membership -eq 'Direct' }).Count
+    $nested = @($Ctx.Groups | Where-Object { $_.Membership -eq 'Nested' }).Count
+    Add-Finding $cat 'Info' "$direct direct and $nested nested group memberships" 'Memberships in other domains reached only through foreign security principals are not enumerated.' ''
+
+    $unresolved = @($Ctx.Groups | Where-Object { $_.Membership -eq 'Unresolved' })
+    if ($unresolved.Count -gt 0) {
+        Add-Finding $cat 'Low' "$($unresolved.Count) group(s) could not be resolved" (($unresolved | ForEach-Object { $_.DistinguishedName }) -join '; ') 'Re-run against a Global Catalog or the owning domain.'
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 4. Privileged memberships
+
+Invoke-AuditSection 'Privileged memberships' {
+    $cat = 'Privileged memberships'
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($g in $Ctx.Groups) {
+        if (-not $g.SID) { continue }
+        $label = $null; $sev = $null
+        if ($PrivilegedSids.ContainsKey($g.SID)) { $label = $PrivilegedSids[$g.SID][0]; $sev = $PrivilegedSids[$g.SID][1] }
+        elseif ($PrivilegedNames.ContainsKey($g.Name)) { $label = $g.Name; $sev = $PrivilegedNames[$g.Name] }
+        elseif ($g.AdminCount -eq 1) { $label = "$($g.Name) (AdminSDHolder-protected)"; $sev = 'Medium' }
+        elseif ($g.SID -eq "$DomainSid-525") {
+            Add-Finding $cat 'Info' 'Member of Protected Users' 'Protected Users is designed for user accounts; for computers it can break authentication.' 'Verify this membership is intentional.'
+            continue
+        }
+        if (-not $label) { continue }
+        if ($Ctx.IsDC -and ($DcExpectedGroupSids -contains $g.SID)) { $sev = 'Info'; $label = "$label (expected for a domain controller)" }
+
+        $rows.Add([pscustomobject]@{ PrivilegedGroup = $label; Severity = $sev; Membership = $g.Membership; Path = $g.Path; SID = $g.SID })
+        Add-Finding $cat $sev "Member of $label ($($g.Membership.ToLower()))" "Path: $($g.Path)" 'Compromise of this computer (local SYSTEM) yields the privileges of this group. Remove the membership or treat the host as Tier 0.'
+    }
+    $script:Data['Privileged memberships'] = $rows
+    if ($rows.Count -eq 0) { Add-Finding $cat 'Info' 'No privileged group memberships found' '' '' }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 5a. ACLs on the computer object
+
+Invoke-AuditSection 'ACLs on the computer object' {
+    $cat = 'Active Directory ACLs'
+    $rows = New-Object System.Collections.Generic.List[object]
+    $sd = ConvertTo-ADSecurity $Computer.nTSecurityDescriptor
+    if (-not $sd) { throw 'nTSecurityDescriptor could not be read.' }
+
+    $ownerSid = $sd.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $ownerName = Resolve-Sid $ownerSid
+    $okOwners = @('S-1-5-18', 'S-1-5-32-544', "$DomainSid-512", "$RootDomainSid-519")
+    if ($okOwners -notcontains $ownerSid) {
+        $sev = 'Medium'
+        if ($HighRiskTrustees -contains $ownerSid) { $sev = 'Critical' }
+        Add-Finding $cat $sev "Non-default owner: $ownerName" "Owner SID $ownerSid has implicit WriteDacl/ReadControl on the computer object." 'Set the owner to Domain Admins.'
+    }
+    $rows.Add([pscustomobject]@{ Trustee = $ownerName; SID = $ownerSid; Rights = 'Owner (implicit WriteDacl)'; Severity = 'Info'; Scope = 'This object'; Inherited = $false; Note = '' })
+
+    $applicableClasses = @('All', 'computer', 'user', 'organizationalPerson', 'person', 'top')
+    foreach ($rule in Get-AceList $sd) {
+        if ((([int]$rule.PropagationFlags) -band 2) -ne 0) { continue }
+        $ioName = Get-GuidName -Guid $rule.InheritedObjectType
+        if ($applicableClasses -notcontains $ioName) { continue }
+        $sid = $rule.IdentityReference.Value
+        if ($ExpectedAdminSids -contains $sid) { continue }
+
+        $risk = Get-AceRisk -Rule $rule -Context 'Computer'
+        if (-not $risk) { continue }
+        if ($sid -eq 'S-1-5-10' -and $risk.Rights -notmatch 'GenericAll|WriteDacl|WriteOwner') { continue }
+
+        $sev = $risk.Severity
+        $note = ''
+        if ($DefaultNotableSids.ContainsKey($sid)) { $sev = 'Low'; $note = 'Default permission for this built-in group (still abusable)' }
+        if ($HighRiskTrustees -contains $sid) { $sev = 'Critical'; $note = 'Broad principal: every account in scope holds this right' }
+        if (Test-ForeignSid $sid) { $sev = Get-MaxSeverity $sev 'High'; $note = 'Principal from another domain' }
+        if ($Ctx.CreatorSid -and $sid -eq $Ctx.CreatorSid) { $note = 'Creator of the computer account (MachineAccountQuota)' }
+        if ($Ctx.IsDC -and $sev -eq 'High') { $sev = 'Critical'; $note = ("$note Tier 0 object (domain controller)").Trim() }
+
+        $trustee = Resolve-Sid $sid
+        $rows.Add([pscustomobject]@{ Trustee = $trustee; SID = $sid; Rights = $risk.Rights; Severity = $sev; Scope = $risk.Scope; Inherited = $risk.Inherited; Note = $note })
+        Add-Finding $cat $sev "$trustee can control the computer object: $($risk.Rights)" "Inherited: $($risk.Inherited). $note" 'Remove unnecessary delegations. Write access to RBCD, KeyCredentialLink, SPN or UAC allows takeover of the computer (and of the services it hosts).'
+    }
+    $comma = $DN.IndexOf(',')
+    if ($comma -gt 0) {
+        $parentDn = $DN.Substring($comma + 1)
+        try {
+            $ou = Get-AuditAdObject -Identity $parentDn -Properties @('nTSecurityDescriptor', 'objectClass', 'distinguishedName', 'name')
+            $osd = ConvertTo-ADSecurity $ou.nTSecurityDescriptor
+            if ($osd) {
+                foreach ($rule in Get-AceList $osd) {
+                    $sid = $rule.IdentityReference.Value
+                    if ($ExpectedAdminSids -contains $sid) { continue }
+                    $risk = Get-AceRisk -Rule $rule -Context 'Container'
+                    if (-not $risk) { continue }
+                    if ($sid -eq 'S-1-5-10' -and $risk.Rights -notmatch 'GenericAll|WriteDacl|WriteOwner') { continue }
+                    $sev = $risk.Severity
+                    $note = 'OU / container of the computer'
+                    if ($DefaultNotableSids.ContainsKey($sid)) { $sev = 'Low'; $note = 'Default permission for this built-in group (still abusable)' }
+                    if ($HighRiskTrustees -contains $sid) { $sev = 'Critical'; $note = 'Broad principal on the computer OU' }
+                    if (Test-ForeignSid $sid) { $sev = Get-MaxSeverity $sev 'High'; $note = 'Principal from another domain' }
+                    $trustee = Resolve-Sid $sid
+                    $rows.Add([pscustomobject]@{ Trustee = $trustee; SID = $sid; Rights = $risk.Rights; Severity = $sev; Scope = $risk.Scope; Inherited = $risk.Inherited; Note = $note })
+                    Add-Finding $cat $sev "$trustee can control the computer OU: $($risk.Rights)" "OU: $parentDn. Inherited: $($risk.Inherited). $note" 'Delegated OU rights can change this computer object (reset password, write SPN, RBCD, KeyCredentialLink).'
+                }
+            }
+        }
+        catch { Write-Warning "Computer OU ACL was not read: $($_.Exception.Message)" }
+    }
+    $script:Data['ACL - who controls the computer'] = $rows
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 5b. Rights held by the computer
+
+function Test-OutboundAcl {
+    param($Object, [string]$Context, [string]$Label, [switch]$Tier0, $Rows)
+    $sd = ConvertTo-ADSecurity $Object.nTSecurityDescriptor
+    if (-not $sd) { return }
+
+    $ownerSid = $sd.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($Ctx.EffectiveSids.Contains($ownerSid) -and -not $PrivilegedSids.ContainsKey($ownerSid)) {
+        $sev = 'High'; if ($Tier0) { $sev = 'Critical' }
+        $Rows.Add([pscustomobject]@{ Target = $Label; TargetDN = $Object.DistinguishedName; Via = (Get-ViaLabel $ownerSid); Rights = 'Owner (implicit WriteDacl)'; Severity = $sev; Scope = 'This object' })
+    }
+
+    $hasGet = $false; $hasAll = $false; $dcsVia = New-Object System.Collections.Generic.List[string]
+    foreach ($rule in Get-AceList $sd) {
+        $sid = $rule.IdentityReference.Value
+        if (-not $Ctx.EffectiveSids.Contains($sid)) { continue }
+        if ($PrivilegedSids.ContainsKey($sid) -or $ExpectedAdminSids -contains $sid) { continue }
+        if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+
+        if ($Context -eq 'Domain') {
+            $r = [long]$rule.ActiveDirectoryRights
+            $og = $rule.ObjectType.ToString()
+            if ((Test-Flag $r $R_GenericAll) -or ((Test-Flag $r $R_ExtendedRight) -and $og -eq $EmptyGuid)) { $hasGet = $true; $hasAll = $true; $dcsVia.Add((Get-ViaLabel $sid)) }
+            elseif (Test-Flag $r $R_ExtendedRight) {
+                if ($og -eq $GUID_GetChanges) { $hasGet = $true; $dcsVia.Add((Get-ViaLabel $sid)) }
+                if ($og -eq $GUID_GetChangesAll) { $hasAll = $true; $dcsVia.Add((Get-ViaLabel $sid)) }
+            }
+        }
+
+        $risk = Get-AceRisk -Rule $rule -Context $Context
+        if (-not $risk) { continue }
+        $sev = $risk.Severity
+        if ($Tier0 -and $sev -eq 'High') { $sev = 'Critical' }
+        $Rows.Add([pscustomobject]@{ Target = $Label; TargetDN = $Object.DistinguishedName; Via = (Get-ViaLabel $sid); Rights = $risk.Rights; Severity = $sev; Scope = $risk.Scope })
+    }
+    if ($Context -eq 'Domain' -and $hasGet -and $hasAll) {
+        $Rows.Add([pscustomobject]@{ Target = $Label; TargetDN = $Object.DistinguishedName; Via = (@($dcsVia | Select-Object -Unique) -join '; '); Rights = 'DCSync (Replicating Directory Changes + All)'; Severity = 'Critical'; Scope = 'Domain' })
+    }
+}
+
+Invoke-AuditSection 'Rights held by the computer (candidate delegated permissions)' {
+    $cat = 'Active Directory ACLs'
+    $rows = New-Object System.Collections.Generic.List[object]
+    $done = @{}
+    $domainDN = $Domain.DistinguishedName
+
+    $targets = New-Object System.Collections.Generic.List[object]
+    $targets.Add([pscustomobject]@{ DN = $domainDN; Context = 'Domain'; Label = "Domain root ($($Domain.DNSRoot))"; Tier0 = $true })
+    $targets.Add([pscustomobject]@{ DN = "CN=AdminSDHolder,CN=System,$domainDN"; Context = 'Generic'; Label = 'AdminSDHolder'; Tier0 = $true })
+    $comma = $DN.IndexOf(',')
+    if ($comma -gt 0) {
+        $targets.Add([pscustomobject]@{ DN = $DN.Substring($comma + 1); Context = 'Container'; Label = 'Computer OU / container'; Tier0 = $false })
+    }
+    if ($DeepAclScan) {
+        $targets.Add([pscustomobject]@{ DN = $Domain.DomainControllersContainer; Context = 'Container'; Label = 'Domain Controllers OU'; Tier0 = $true })
+        foreach ($dc in $DCs) {
+            if ($dc.ComputerObjectDN -and $dc.ComputerObjectDN -ne $DN) {
+                $targets.Add([pscustomobject]@{ DN = $dc.ComputerObjectDN; Context = 'Computer'; Label = "DC computer object $($dc.Name)"; Tier0 = $true })
+            }
+        }
+        foreach ($ps in $PrivilegedSids.Keys) {
+            if ($ps.StartsWith("$DomainSid-") -or $ps.StartsWith('S-1-5-32-')) {
+                try {
+                    $pg = Get-AuditGroup -Identity $ps
+                    $targets.Add([pscustomobject]@{ DN = $pg.DistinguishedName; Context = 'PrivilegedGroup'; Label = "Group $($pg.Name)"; Tier0 = ($PrivilegedSids[$ps][1] -eq 'Critical') })
+                }
+                catch { }
+            }
+        }
+        foreach ($pn in $PrivilegedNames.Keys) {
+            try {
+                if (-not $script:Ldap) {
+                    $pg = Get-ADGroup -Filter "Name -eq '$pn'" @AD | Select-Object -First 1
+                    if ($pg) { $targets.Add([pscustomobject]@{ DN = $pg.DistinguishedName; Context = 'PrivilegedGroup'; Label = "Group $($pg.Name)"; Tier0 = ($PrivilegedNames[$pn] -eq 'Critical') }) }
+                }
+            }
+            catch { }
+        }
+        $tier0Gpos = @{}
+        foreach ($linkDN in @($domainDN, $Domain.DomainControllersContainer)) {
+            try {
+                $gl = (Get-AuditAdObject -Identity $linkDN -Properties @('gPLink')).gPLink
+                foreach ($m in [regex]::Matches([string]$gl, 'cn=(\{[0-9A-Fa-f\-]+\})', 'IgnoreCase')) { $tier0Gpos[$m.Groups[1].Value.ToUpper()] = $true }
+            }
+            catch { }
+        }
+        try {
+            if (-not $script:Ldap) {
+                Get-ADObject -SearchBase "CN=Policies,CN=System,$domainDN" -LDAPFilter '(objectClass=groupPolicyContainer)' -Properties displayName @AD |
+                    ForEach-Object {
+                        $targets.Add([pscustomobject]@{ DN = $_.DistinguishedName; Context = 'Generic'; Label = "GPO $($_.displayName)"; Tier0 = $tier0Gpos.ContainsKey(([string]$_.Name).ToUpper()) })
+                    }
+            }
+        }
+        catch { }
+        try {
+            if (-not $script:Ldap) {
+                Get-ADObject -LDAPFilter '(|(objectClass=msDS-GroupManagedServiceAccount)(objectClass=msDS-ManagedServiceAccount))' @AD |
+                    ForEach-Object { $targets.Add([pscustomobject]@{ DN = $_.DistinguishedName; Context = 'ServiceAccount'; Label = "Service account $($_.Name)"; Tier0 = $false }) }
+            }
+        }
+        catch { }
+    }
+
+    foreach ($t in $targets) {
+        if (-not $t.DN -or $done.ContainsKey($t.DN)) { continue }
+        $done[$t.DN] = $true
+        try {
+            $obj = Get-AuditAdObject -Identity $t.DN -Properties @('nTSecurityDescriptor', 'distinguishedName', 'name', 'objectClass')
+            Test-OutboundAcl -Object $obj -Context $t.Context -Label $t.Label -Tier0:([bool]$t.Tier0) -Rows $rows
+        }
+        catch { Write-Verbose "ACL read failed for $($t.DN): $($_.Exception.Message)" }
+    }
+
+    if ($DeepAclScan -and -not $script:Ldap) {
+        Write-Host '    Deep ACL scan: OUs, containers, GPOs and adminCount=1 objects (may take a while)...' -ForegroundColor DarkGray
+        $deep = Get-ADObject -LDAPFilter '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=groupPolicyContainer)(adminCount=1))' -Properties nTSecurityDescriptor, objectClass, adminCount -ResultPageSize 500 @AD
+        foreach ($o in $deep) {
+            if ($done.ContainsKey($o.DistinguishedName)) { continue }
+            $done[$o.DistinguishedName] = $true
+            $cls = [string]$o.ObjectClass
+            $context = 'Generic'
+            if ($cls -eq 'organizationalUnit' -or $cls -eq 'container') { $context = 'Container' }
+            elseif ($cls -eq 'group' -and $o.adminCount -eq 1) { $context = 'PrivilegedGroup' }
+            elseif ($cls -eq 'computer') { $context = 'Computer' }
+            Test-OutboundAcl -Object $o -Context $context -Label "$cls $($o.Name)" -Tier0:($o.adminCount -eq 1) -Rows $rows
+        }
+    }
+
+    $script:Data['ACL - rights held by the computer'] = $rows
+    foreach ($row in $rows) {
+        Add-Finding $cat $row.Severity "Computer holds '$($row.Rights)' on $($row.Target)" "Via: $($row.Via). Scope: $($row.Scope). DN: $($row.TargetDN)" 'Anyone with SYSTEM on this computer inherits these rights. Remove the delegation or treat the computer at the same tier as the target.'
+    }
+    if ($rows.Count -eq 0) {
+        $scope = 'Tier 0 objects, GPOs and service accounts'
+        if ($DeepAclScan) { $scope = "$scope plus all OUs, containers and adminCount=1 objects" }
+        Add-Finding $cat 'Info' 'No dangerous outbound permissions found' "Scanned: $scope." 'Use -DeepAclScan for broader coverage.'
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 6. Kerberos delegation
+
+Invoke-AuditSection 'Kerberos delegation' {
+    $cat = 'Kerberos delegation'
+    $rows = New-Object System.Collections.Generic.List[object]
+    $uac = [long]$Computer.userAccountControl
+    $unconstrained = Test-Flag $uac $UacFlags.TRUSTED_FOR_DELEGATION
+    $protocolTransition = Test-Flag $uac $UacFlags.TRUSTED_TO_AUTH_FOR_DELEGATION
+    $a2d = @($Computer.'msDS-AllowedToDelegateTo' | Where-Object { $_ })
+
+    if ($unconstrained) {
+        $rows.Add([pscustomobject]@{ Direction = 'Outbound'; Type = 'Unconstrained'; Principal = $Sam; Target = 'Any service'; Detail = 'TRUSTED_FOR_DELEGATION' })
+        if ($Ctx.IsDC) {
+            Add-Finding $cat 'Info' 'Unconstrained delegation (expected on domain controllers)' '' ''
+        }
+        else {
+            Add-Finding $cat 'Critical' 'Unconstrained delegation enabled' 'TGTs of every account that authenticates to this host are cached in LSASS. Combined with authentication coercion this allows capture of a DC TGT.' 'Replace with constrained or resource-based delegation; mark privileged accounts as sensitive / add them to Protected Users.'
+        }
+    }
+
+    if ($a2d.Count -gt 0) {
+        $toDc = $false
+        foreach ($spn in $a2d) {
+            $hostPart = (($spn -split '/')[1] -split ':')[0]
+            $isDcTarget = $DcNameSet.Contains($hostPart)
+            if ($isDcTarget) { $toDc = $true }
+            $mode = 'Kerberos only'
+            if ($protocolTransition) { $mode = 'Any protocol (protocol transition)' }
+            $rows.Add([pscustomobject]@{ Direction = 'Outbound'; Type = 'Constrained'; Principal = $Sam; Target = $spn; Detail = "$mode; target is DC: $isDcTarget" })
+        }
+        $sev = 'Medium'; $mode = 'Kerberos only'
+        if ($protocolTransition) { $sev = 'High'; $mode = 'with protocol transition (S4U2Self to any user)' }
+        if ($toDc) { $sev = 'Critical' }
+        Add-Finding $cat $sev "Constrained delegation configured ($mode)" ($a2d -join '; ') 'The computer can impersonate users to the listed services; the service class in the SPN is not enforced, so any service on those hosts is reachable. Limit targets and avoid DC targets.'
+    }
+    elseif ($protocolTransition) {
+        Add-Finding $cat 'Medium' 'TRUSTED_TO_AUTH_FOR_DELEGATION set without delegation targets' 'Protocol transition is enabled but msDS-AllowedToDelegateTo is empty; combined with RBCD on other hosts this enables S4U abuse.' 'Clear the flag if unused.'
+    }
+
+    # Inbound RBCD: principals allowed to impersonate users to THIS computer
+    $rbcd = ConvertTo-ADSecurity $Computer.'msDS-AllowedToActOnBehalfOfOtherIdentity'
+    if ($rbcd) {
+        $principals = New-Object System.Collections.Generic.List[string]
+        $sev = 'High'
+        foreach ($rule in Get-AceList $rbcd) {
+            $sid = $rule.IdentityReference.Value
+            $name = Resolve-Sid $sid
+            $principals.Add("$name ($sid)")
+            if ($HighRiskTrustees -contains $sid) { $sev = 'Critical' }
+            $rows.Add([pscustomobject]@{ Direction = 'Inbound'; Type = 'Resource-based'; Principal = $name; Target = $Sam; Detail = 'Listed in msDS-AllowedToActOnBehalfOfOtherIdentity' })
+        }
+        if ($Ctx.IsDC) { $sev = 'Critical' }
+        Add-Finding $cat $sev 'Resource-based constrained delegation configured on this computer' ($principals -join '; ') 'Each listed principal can obtain service tickets to this computer as any user (including administrators). Verify every entry; unexpected entries are a common takeover technique.'
+    }
+
+    # Outbound RBCD: other objects that trust THIS computer (domain-wide; optional)
+    try {
+        if (-not $DeepAclScan -or $script:Ldap) { throw 'skip-outbound-rbcd' }
+        $rbcdTargets = @(Get-ADObject -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -Properties 'msDS-AllowedToActOnBehalfOfOtherIdentity', dNSHostName @AD)
+        foreach ($t in $rbcdTargets) {
+            if ($t.DistinguishedName -eq $DN) { continue }
+            $tsd = ConvertTo-ADSecurity $t.'msDS-AllowedToActOnBehalfOfOtherIdentity'
+            foreach ($rule in Get-AceList $tsd) {
+                $sid = $rule.IdentityReference.Value
+                if (-not $Ctx.EffectiveSids.Contains($sid)) { continue }
+                $isDc = [bool](@($DCs | Where-Object { $_.ComputerObjectDN -eq $t.DistinguishedName }).Count)
+                $rows.Add([pscustomobject]@{ Direction = 'Outbound'; Type = 'Resource-based'; Principal = $Sam; Target = $t.Name; Detail = "Via $(Get-ViaLabel $sid)" })
+                $sev = 'High'; if ($isDc) { $sev = 'Critical' }
+                Add-Finding $cat $sev "This computer can impersonate any user to $($t.Name) (RBCD)" "Via $(Get-ViaLabel $sid). Target DN: $($t.DistinguishedName)" 'Remove the entry if not required.'
+            }
+        }
+    }
+    catch { Write-Verbose "RBCD outbound scan failed: $($_.Exception.Message)" }
+
+    # Inbound constrained: accounts allowed to delegate to services on THIS host
+    try {
+        if ($script:Ldap) { throw 'skip-inbound-constrained-adws' }
+        $short = ConvertTo-LdapFilterValue $Computer.Name
+        $filter = "(msDS-AllowedToDelegateTo=*/$short*)"
+        if ($Computer.dNSHostName) { $filter = "(|$filter(msDS-AllowedToDelegateTo=*/$(ConvertTo-LdapFilterValue $Computer.dNSHostName)*))" }
+        $inbound = @(Get-ADObject -LDAPFilter $filter -Properties 'msDS-AllowedToDelegateTo', userAccountControl, sAMAccountName @AD)
+        foreach ($o in $inbound) {
+            $matched = @($o.'msDS-AllowedToDelegateTo' | Where-Object {
+                    $h = ((($_ -split '/')[1]) -split ':')[0]
+                    $h -ieq $Computer.Name -or $h -ieq $Computer.dNSHostName
+                })
+            if ($matched.Count -eq 0) { continue }
+            $pt = Test-Flag ([long]$o.userAccountControl) $UacFlags.TRUSTED_TO_AUTH_FOR_DELEGATION
+            $rows.Add([pscustomobject]@{ Direction = 'Inbound'; Type = 'Constrained'; Principal = $o.sAMAccountName; Target = ($matched -join '; '); Detail = "Protocol transition: $pt" })
+            $sev = 'Low'; if ($pt) { $sev = 'Medium' }
+            Add-Finding $cat $sev "$($o.sAMAccountName) can delegate to services on this computer" "SPNs: $($matched -join '; '). Protocol transition: $pt" 'Compromise of that account allows impersonating users to this host. Confirm the delegation is required.'
+        }
+    }
+    catch { Write-Verbose "Inbound constrained delegation scan failed: $($_.Exception.Message)" }
+
+    $script:Data['Kerberos delegation'] = $rows
+    if ($rows.Count -eq 0) { Add-Finding $cat 'Info' 'No Kerberos delegation configured to or from this computer' '' '' }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 7. gMSA / MSA permissions
+
+Invoke-AuditSection 'Managed service account permissions' {
+    $cat = 'gMSA permissions'
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($script:Ldap) {
+        Add-Finding $cat 'Info' 'gMSA scan skipped (LDAP mode; domain-wide ADWS query not used)' 'Re-run with a working ADWS session or -DeepAclScan from a host that can use the ActiveDirectory module.' ''
+        return
+    }
+    $classes = @('msDS-GroupManagedServiceAccount', 'msDS-ManagedServiceAccount', 'msDS-DelegatedManagedServiceAccount') |
+        Where-Object { $SchemaAttributes.Contains($_) }
+    if (@($classes).Count -eq 0) { Add-Finding $cat 'Info' 'Managed service account classes not present in schema' '' ''; return }
+    $filter = '(|' + ((@($classes) | ForEach-Object { "(objectClass=$_)" }) -join '') + ')'
+    $props = @('msDS-GroupMSAMembership', 'msDS-HostServiceAccountBL', 'adminCount', 'memberOf', 'servicePrincipalName') |
+        Where-Object { $SchemaAttributes.Contains($_) }
+    $accounts = @(Get-ADObject -LDAPFilter $filter -Properties $props @AD)
+
+    foreach ($sa in $accounts) {
+        $cls = @($sa.ObjectClass)[-1]
+        $allowed = New-Object System.Collections.Generic.List[string]
+        $viaList = New-Object System.Collections.Generic.List[string]
+        $msd = ConvertTo-ADSecurity $sa.'msDS-GroupMSAMembership'
+        foreach ($rule in Get-AceList $msd) {
+            if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+            $sid = $rule.IdentityReference.Value
+            $allowed.Add((Resolve-Sid $sid))
+            if ($Ctx.EffectiveSids.Contains($sid)) { $viaList.Add((Get-ViaLabel $sid)) }
+        }
+        $hosts = @($sa.'msDS-HostServiceAccountBL' | Where-Object { $_ })
+        $linkedHere = $hosts -contains $DN
+        $privileged = ($sa.adminCount -eq 1)
+        foreach ($m in @($sa.memberOf)) {
+            foreach ($pv in $PrivilegedSids.Values) { if ((Get-RdnValue $m) -eq $pv[0]) { $privileged = $true } }
+        }
+        $canRetrieve = $viaList.Count -gt 0
+        if (-not $canRetrieve -and -not $linkedHere) { continue }
+
+        $rows.Add([pscustomobject]@{
+                Account            = $sa.Name
+                Type               = $cls
+                ComputerCanRetrieve = $canRetrieve
+                Via                = ($viaList -join '; ')
+                LinkedToComputer   = $linkedHere
+                AllowedPrincipals  = ($allowed -join '; ')
+                PrivilegedAccount  = $privileged
+            })
+
+        if ($canRetrieve) {
+            $sev = 'Info'
+            $viaText = $viaList -join '; '
+            if ($viaText -notmatch 'Computer account \(direct\)') { $sev = 'Medium' }
+            if ($viaText -match 'Broad principal|Domain Computers') { $sev = 'High' }
+            if ($privileged) { $sev = 'Critical' }
+            Add-Finding $cat $sev "Computer can retrieve the password of $($sa.Name)" "Via: $viaText. Privileged service account: $privileged" 'Restrict PrincipalsAllowedToRetrieveManagedPassword to the specific hosts that run the service. Never grant broad groups.'
+        }
+        elseif ($linkedHere) {
+            Add-Finding $cat 'Info' "Standalone MSA $($sa.Name) is linked to this computer" '' ''
+        }
+    }
+    $script:Data['Managed service accounts'] = $rows
+    if ($rows.Count -eq 0) { Add-Finding $cat 'Info' "No managed service account passwords are retrievable by this computer ($($accounts.Count) accounts checked)" '' '' }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 8. Password security
+
+Invoke-AuditSection 'Password security' {
+    $cat = 'Password security'
+    $uac = [long]$Computer.userAccountControl
+    $pwdSet = $Ctx.PwdLastSet
+    $age = $null
+    if ($pwdSet) { $age = [int]((Get-Date) - $pwdSet).TotalDays }
+    $lastLogon = $Ctx.LastLogon
+    $pwdAtCreate = $false
+    if ($pwdSet -and $Computer.whenCreated) { $pwdAtCreate = ([math]::Abs(($pwdSet - $Computer.whenCreated).TotalMinutes) -lt 2) }
+
+    $script:Data['Password security'] = [pscustomobject][ordered]@{
+        PasswordLastSet          = $pwdSet
+        PasswordAgeDays          = $age
+        PasswordSetAtCreation    = $pwdAtCreate
+        PASSWD_NOTREQD           = (Test-Flag $uac $UacFlags.PASSWD_NOTREQD)
+        DONT_EXPIRE_PASSWORD     = (Test-Flag $uac $UacFlags.DONT_EXPIRE_PASSWORD)
+        ENCRYPTED_TEXT_PWD_ALLOWED = (Test-Flag $uac $UacFlags.ENCRYPTED_TEXT_PWD_ALLOWED)
+        DONT_REQ_PREAUTH         = (Test-Flag $uac $UacFlags.DONT_REQ_PREAUTH)
+        USE_DES_KEY_ONLY         = (Test-Flag $uac $UacFlags.USE_DES_KEY_ONLY)
+        PASSWORD_EXPIRED         = (Test-Flag $uac $UacFlags.PASSWORD_EXPIRED)
+        LegacyLapsExpiry         = $Ctx.LapsLegacyExpiry
+        WindowsLapsExpiry        = $Ctx.LapsWindowsExpiry
+    }
+
+    if (-not $pwdSet) {
+        Add-Finding $cat 'High' 'Machine password has never been set (pwdLastSet = 0)' '' 'Reset the computer account or rejoin the device.'
+    }
+    elseif ($Computer.Enabled -and $age -gt $PasswordAgeThresholdDays) {
+        Add-Finding $cat 'Medium' "Machine password not rotated for $age days" 'Default rotation is 30 days. Old passwords suggest an offline/stale device, DisablePasswordChange, or a cloned/restored image.' 'Verify the device; enforce machine password rotation.'
+    }
+    if (Test-Flag $uac $UacFlags.PASSWD_NOTREQD) {
+        Add-Finding $cat 'High' 'PASSWD_NOTREQD flag set' 'The account may have an empty password.' 'Clear the flag and reset the password.'
+    }
+    if (-not $lastLogon -and ((Test-Flag $uac $UacFlags.PASSWD_NOTREQD) -or $pwdAtCreate)) {
+        Add-Finding $cat 'High' 'Possible pre-created / pre-Windows 2000 computer account' 'Never logged on and password set at creation; pre-Windows 2000 compatible accounts use the lowercase computer name as password.' 'Reset the password or delete the account if unused.'
+    }
+    if (Test-Flag $uac $UacFlags.DONT_EXPIRE_PASSWORD) {
+        Add-Finding $cat 'Low' 'DONT_EXPIRE_PASSWORD flag set' 'Unusual for computer accounts; usually set manually.' 'Clear the flag.'
+    }
+    if (Test-Flag $uac $UacFlags.ENCRYPTED_TEXT_PWD_ALLOWED) {
+        Add-Finding $cat 'High' 'Reversible password encryption allowed' 'The password is stored using reversible encryption at the next change.' 'Clear the flag and reset the password.'
+    }
+    if (Test-Flag $uac $UacFlags.DONT_REQ_PREAUTH) {
+        Add-Finding $cat 'High' 'Kerberos pre-authentication not required' 'Enables AS-REP roasting of the account.' 'Clear DONT_REQ_PREAUTH.'
+    }
+    if (Test-Flag $uac $UacFlags.USE_DES_KEY_ONLY) {
+        Add-Finding $cat 'High' 'USE_DES_KEY_ONLY flag set' 'Forces DES Kerberos keys.' 'Clear the flag.'
+    }
+    if (-not $Ctx.IsDC -and -not $Ctx.LapsLegacyExpiry -and -not $Ctx.LapsWindowsExpiry) {
+        Add-Finding $cat 'Medium' 'No LAPS password detected' 'Neither legacy LAPS nor Windows LAPS expiration attributes are populated.' 'Deploy Windows LAPS so the local Administrator password is unique and rotated.'
+    }
+    else {
+        foreach ($exp in @($Ctx.LapsLegacyExpiry, $Ctx.LapsWindowsExpiry)) {
+            if ($exp -and $exp -lt (Get-Date).AddDays(-7)) {
+                Add-Finding $cat 'Low' "LAPS password expired on $exp and has not rotated" '' 'Check the LAPS client/policy on the device.'
+            }
+        }
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 9. Kerberos encryption
+
+Invoke-AuditSection 'Kerberos encryption' {
+    $cat = 'Kerberos encryption'
+    $raw = $Computer.'msDS-SupportedEncryptionTypes'
+    $value = 0
+    if ($null -ne $raw -and "$raw" -ne '') { $value = [long]$raw }
+    $names = @($EncTypeFlags.Keys | Where-Object { Test-Flag $value $EncTypeFlags[$_] })
+    $des = ($value -band 0x3) -ne 0
+    $rc4 = ($value -band 0x4) -ne 0
+    $aes = ($value -band 0x18) -ne 0
+    $display = 'Not set'
+    if ($value) { $display = ('{0} (0x{0:X})' -f $value) }
+
+    $script:Data['Kerberos encryption'] = [pscustomobject][ordered]@{
+        'msDS-SupportedEncryptionTypes' = $display
+        DecodedTypes                    = ($names -join ', ')
+        DES                             = $des
+        RC4                             = $rc4
+        AES                             = $aes
+        DomainFunctionalLevel           = [string]$Domain.DomainMode
+    }
+
+    if ($value -eq 0) {
+        Add-Finding $cat 'Medium' 'msDS-SupportedEncryptionTypes not set' 'The KDC falls back to DefaultDomainSupportedEncTypes, which may still include RC4.' 'Set the "Network security: Configure encryption types allowed for Kerberos" policy to AES only on the device.'
+    }
+    else {
+        if ($des) { Add-Finding $cat 'High' 'DES Kerberos encryption enabled' ($names -join ', ') 'Remove DES; it is broken and disabled by default since Windows 7 / 2008 R2.' }
+        if ($rc4) { Add-Finding $cat 'Medium' 'RC4-HMAC Kerberos encryption enabled' ($names -join ', ') 'Remove RC4 (Microsoft is phasing out RC4 in Kerberos); allow AES128/AES256 only.' }
+        if (-not $aes) { Add-Finding $cat 'High' 'AES Kerberos encryption not enabled' ($names -join ', ') 'Enable AES128/AES256.' }
+        if ($aes -and -not $rc4 -and -not $des) { Add-Finding $cat 'Info' 'AES-only Kerberos encryption configured' ($names -join ', ') '' }
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 10. Domain trusts
+
+Invoke-AuditSection 'Domain trusts' {
+    $cat = 'Domain trusts'
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($script:Ldap) {
+        Add-Finding $cat 'Info' 'Trust scan skipped (LDAP mode)' 'Get-ADTrust needs the ActiveDirectory module and ADWS.' ''
+        return
+    }
+    $trusts = @(Get-ADTrust -Filter * @AD)
+    $unconstrained = Test-Flag ([long]$Computer.userAccountControl) $UacFlags.TRUSTED_FOR_DELEGATION
+
+    foreach ($t in $trusts) {
+        $attr = [long]$t.TrustAttributes
+        $withinForest = Test-Flag $attr 0x20
+        $forestTrust = Test-Flag $attr 0x8
+        $quarantined = Test-Flag $attr 0x4
+        $selectiveAuth = Test-Flag $attr 0x10
+        $treatAsExternal = Test-Flag $attr 0x40
+        $rc4Only = Test-Flag $attr 0x80
+        $tgtDelegation = Test-Flag $attr 0x800
+        $direction = [string]$t.Direction
+        $foreignCanAccess = ($direction -eq 'Outbound' -or $direction -eq 'BiDirectional')
+        $kind = 'External'
+        if ($withinForest) { $kind = 'Within forest' } elseif ($forestTrust) { $kind = 'Forest' }
+
+        $rows.Add([pscustomobject]@{
+                Trust = $t.Name; Direction = $direction; Kind = $kind; TrustAttributes = ('0x{0:X}' -f $attr)
+                SIDFiltering = ($quarantined -or ($forestTrust -and -not $treatAsExternal)); SelectiveAuthentication = $selectiveAuth
+                TGTDelegation = $tgtDelegation; RC4Only = $rc4Only
+            })
+
+        if ($withinForest) { continue }
+        if ($kind -eq 'External' -and -not $quarantined -and $foreignCanAccess) {
+            Add-Finding $cat 'High' "SID filtering disabled on external trust $($t.Name)" 'Principals from the trusted domain can inject arbitrary SIDs (e.g. via sIDHistory).' 'Enable SID filtering (netdom trust /quarantine:yes).'
+        }
+        if ($forestTrust -and $treatAsExternal) {
+            Add-Finding $cat 'High' "SID history enabled on forest trust $($t.Name)" 'TREAT_AS_EXTERNAL relaxes SID filtering across the forest boundary.' 'Disable SID history on the trust unless a migration requires it.'
+        }
+        if ($tgtDelegation) {
+            $sev = 'High'; if ($unconstrained -and -not $Ctx.IsDC) { $sev = 'Critical' }
+            Add-Finding $cat $sev "TGT delegation enabled across trust $($t.Name)" "Unconstrained-delegation hosts may receive TGTs from the trusted forest. This computer has unconstrained delegation: $unconstrained." 'Disable TGT delegation across forest trusts.'
+        }
+        if ($foreignCanAccess -and -not $selectiveAuth) {
+            Add-Finding $cat 'Low' "Trust $($t.Name) uses forest/domain-wide authentication" 'All authenticated users from the trusted side can authenticate to this computer (subject to its ACLs).' 'Consider selective authentication and grant "Allowed to Authenticate" only where needed.'
+        }
+        if ($rc4Only) {
+            Add-Finding $cat 'Medium' "Trust $($t.Name) uses RC4 encryption" '' 'Enable AES for the trust.'
+        }
+    }
+    $script:Data['Domain trusts'] = $rows
+    if ($trusts.Count -eq 0) { Add-Finding $cat 'Info' 'No trusts configured for this domain' '' '' }
+
+    $foreign = @($Ctx.SidHistory | Where-Object { Test-ForeignSid $_ })
+    if ($foreign.Count -gt 0) {
+        Add-Finding $cat 'Critical' 'sIDHistory contains SIDs from other domains' ($foreign -join '; ') 'Remove the SIDs unless an active migration requires them.'
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 11. Machine account quota
+
+Invoke-AuditSection 'Machine account quota' {
+    $cat = 'Machine account quota'
+    $maq = 10
+    try {
+        $domObj = Get-AuditAdObject -Identity $Domain.DistinguishedName -Properties @('ms-DS-MachineAccountQuota', 'distinguishedName', 'name')
+        if ($null -ne $domObj.'ms-DS-MachineAccountQuota' -and "$($domObj.'ms-DS-MachineAccountQuota')" -ne '') {
+            $maq = [int]$domObj.'ms-DS-MachineAccountQuota'
+        }
+    }
+    catch { Write-Verbose "Machine account quota was not read: $($_.Exception.Message)" }
+    $creatorSid = $Ctx.CreatorSid
+    $creatorName = ''; $createdBySame = 0
+    if ($creatorSid) {
+        $creatorName = Resolve-Sid $creatorSid
+        try {
+            if (-not $script:Ldap) { $createdBySame = @(Get-ADComputer -LDAPFilter "(mS-DS-CreatorSID=$creatorSid)" @AD).Count }
+        }
+        catch { }
+    }
+
+    $privHolders = ''
+    try {
+        $inf = "\\$($Domain.DNSRoot)\SYSVOL\$($Domain.DNSRoot)\Policies\{6AC1786C-016F-11D2-945F-00C04fB984F9}\MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
+        $line = Get-Content -Path $inf | Where-Object { $_ -match '^\s*SeMachineAccountPrivilege\s*=' } | Select-Object -First 1
+        if ($line) {
+            $privHolders = ((($line -split '=', 2)[1]).Split(',') | ForEach-Object {
+                    $v = $_.Trim().TrimStart('*')
+                    if ($v -like 'S-1-*') { Resolve-Sid $v } else { $v }
+                }) -join '; '
+        }
+    }
+    catch { $privHolders = 'Unable to read Default Domain Controllers Policy' }
+
+    $script:Data['Machine account quota'] = [pscustomobject][ordered]@{
+        MachineAccountQuota             = $maq
+        SeMachineAccountPrivilege       = $privHolders
+        ComputerCreatedByNonAdmin       = [bool]$creatorSid
+        CreatorPrincipal                = $creatorName
+        ComputersCreatedBySameCreator   = $createdBySame
+    }
+
+    if ($maq -gt 0) {
+        Add-Finding $cat 'Medium' "ms-DS-MachineAccountQuota = $maq" "Holders of SeMachineAccountPrivilege ($privHolders) can each create up to $maq computer accounts, a common foothold for RBCD and relay attacks." 'Set the quota to 0 and delegate computer creation to dedicated groups on specific OUs.'
+    }
+    if ($creatorSid) {
+        Add-Finding $cat 'Medium' "Computer was created via MachineAccountQuota by $creatorName" "$createdBySame computer account(s) created by this principal. The creator keeps write permissions on the object." 'Verify the creator is expected; transfer ownership to a managed group.'
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 12. Local group membership on target servers
+
+if ($TargetServers) {
+    Invoke-AuditSection 'Local group membership on target servers' {
+        $cat = 'Local administrators'
+        $rows = New-Object System.Collections.Generic.List[object]
+        $collector = {
+            param($Target, $Groups)
+            if (-not $Target) { $Target = $env:COMPUTERNAME }
+            foreach ($lg in $Groups) {
+                try {
+                    $g = [ADSI]"WinNT://$Target/$lg,group"
+                    foreach ($m in @($g.Invoke('Members'))) {
+                        $sidBytes = $m.GetType().InvokeMember('objectSid', 'GetProperty', $null, $m, $null)
+                        $path = $m.GetType().InvokeMember('ADsPath', 'GetProperty', $null, $m, $null)
+                        $cls = $m.GetType().InvokeMember('Class', 'GetProperty', $null, $m, $null)
+                        [pscustomobject]@{ Group = $lg; Member = $path; Class = $cls; Sid = (New-Object System.Security.Principal.SecurityIdentifier($sidBytes, 0)).Value; Error = '' }
+                    }
+                }
+                catch {
+                    [pscustomobject]@{ Group = $lg; Member = ''; Class = ''; Sid = ''; Error = $_.Exception.Message }
+                }
+            }
+        }
+
+        foreach ($srv in $TargetServers) {
+            $members = $null; $method = ''
+            try {
+                $icm = @{ ComputerName = $srv; ScriptBlock = $collector; ArgumentList = @('', $LocalGroups); ErrorAction = 'Stop' }
+                if ($Credential) { $icm['Credential'] = $Credential }
+                $members = @(Invoke-Command @icm); $method = 'WinRM'
+            }
+            catch {
+                try { $members = @(& $collector $srv $LocalGroups); $method = 'ADSI' }
+                catch { $members = $null }
+            }
+            if ($null -eq $members) {
+                Add-Finding $cat 'Info' "Could not enumerate local groups on $srv" 'WinRM and ADSI/RPC both failed.' 'Verify connectivity and permissions.'
+                continue
+            }
+            foreach ($m in $members) {
+                if ($m.Error) {
+                    $rows.Add([pscustomobject]@{ Server = $srv; Group = $m.Group; Member = "ERROR: $($m.Error)"; SID = ''; MatchesComputer = $false; Via = ''; Method = $method })
+                    continue
+                }
+                $match = $Ctx.EffectiveSids.Contains([string]$m.Sid)
+                $via = ''
+                if ($match) { $via = Get-ViaLabel $m.Sid }
+                $rows.Add([pscustomobject]@{ Server = $srv; Group = $m.Group; Member = ($m.Member -replace '^WinNT://', ''); SID = $m.Sid; MatchesComputer = $match; Via = $via; Method = $method })
+                if ($match) {
+                    $sev = 'Medium'
+                    if ($m.Group -eq 'Administrators') { $sev = 'High' }
+                    if ($BroadSids.ContainsKey([string]$m.Sid)) { $sev = 'Critical' }
+                    Add-Finding $cat $sev "Computer has '$($m.Group)' membership on $srv" "Via: $via" 'SYSTEM on this computer grants admin on the target via network logon as the machine account. Remove unless required (e.g. cluster or backup roles).'
+                }
+            }
+        }
+        $script:Data['Local group membership'] = $rows
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 13. Certificate templates
+
+if ($IncludeCertificateTemplates) {
+    Invoke-AuditSection 'Certificate templates' {
+        $cat = 'Certificate templates'
+        $rows = New-Object System.Collections.Generic.List[object]
+        if ($script:Ldap) {
+            Add-Finding $cat 'Info' 'Certificate template scan skipped (LDAP mode)' 'Use ADWS / the ActiveDirectory module for this optional check.' ''
+            return
+        }
+        $pks = "CN=Public Key Services,CN=Services,$($RootDSE.configurationNamingContext)"
+        $published = @{}
+        try {
+            Get-ADObject -SearchBase "CN=Enrollment Services,$pks" -LDAPFilter '(objectClass=pKIEnrollmentService)' -Properties certificateTemplates @AD |
+                ForEach-Object {
+                    $ca = $_.Name
+                    foreach ($tn in @($_.certificateTemplates)) {
+                        if (-not $published.ContainsKey($tn)) { $published[$tn] = New-Object System.Collections.Generic.List[string] }
+                        $published[$tn].Add($ca)
+                    }
+                }
+        }
+        catch { Write-Verbose 'No enterprise CA found.' }
+
+        $tplProps = @('displayName', 'nTSecurityDescriptor', 'msPKI-Certificate-Name-Flag', 'msPKI-Enrollment-Flag', 'msPKI-RA-Signature',
+            'pKIExtendedKeyUsage', 'msPKI-Certificate-Application-Policy', 'msPKI-Template-Schema-Version') | Where-Object { $SchemaAttributes.Contains($_) }
+        $templates = @(Get-ADObject -SearchBase "CN=Certificate Templates,$pks" -LDAPFilter '(objectClass=pKICertificateTemplate)' -Properties $tplProps @AD)
+        $authEkus = @('1.3.6.1.5.5.7.3.2', '1.3.6.1.5.2.3.4', '1.3.6.1.4.1.311.20.2.2', '2.5.29.37.0')
+
+        foreach ($tpl in $templates) {
+            $enrollVia = New-Object System.Collections.Generic.List[string]
+            $controlVia = New-Object System.Collections.Generic.List[string]
+            $ownerSid = $tpl.nTSecurityDescriptor.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            if ($Ctx.EffectiveSids.Contains($ownerSid) -and -not $PrivilegedSids.ContainsKey($ownerSid)) { $controlVia.Add("Owner via $(Get-ViaLabel $ownerSid)") }
+
+            foreach ($rule in Get-AceList $tpl.nTSecurityDescriptor) {
+                $sid = $rule.IdentityReference.Value
+                if (-not $Ctx.EffectiveSids.Contains($sid)) { continue }
+                if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+                $r = [long]$rule.ActiveDirectoryRights
+                $og = $rule.ObjectType.ToString()
+                $via = Get-ViaLabel $sid
+                if (Test-Flag $r $R_GenericAll) { $enrollVia.Add("GenericAll via $via"); $controlVia.Add("GenericAll via $via"); continue }
+                if ((Test-Flag $r $R_ExtendedRight) -and ($og -eq $EmptyGuid -or $og -eq $GUID_Enroll -or $og -eq $GUID_AutoEnroll)) {
+                    $right = 'Enroll'; if ($og -eq $GUID_AutoEnroll) { $right = 'AutoEnroll' } elseif ($og -eq $EmptyGuid) { $right = 'AllExtendedRights' }
+                    $enrollVia.Add("$right via $via")
+                }
+                if ($PrivilegedSids.ContainsKey($sid) -or $ExpectedAdminSids -contains $sid) { continue }
+                $risk = Get-AceRisk -Rule $rule -Context 'Template'
+                if ($risk -and $risk.Rights -match 'WriteDacl|WriteOwner|GenericWrite|WriteProperty') { $controlVia.Add("$($risk.Rights) via $via") }
+            }
+            if ($enrollVia.Count -eq 0 -and $controlVia.Count -eq 0) { continue }
+
+            $ekus = @($tpl.pKIExtendedKeyUsage) + @($tpl.'msPKI-Certificate-Application-Policy') | Where-Object { $_ } | Select-Object -Unique
+            $noEku = (@($ekus).Count -eq 0)
+            $authCapable = $noEku -or (@($ekus | Where-Object { $authEkus -contains $_ }).Count -gt 0)
+            $nameFlag = [long]$tpl.'msPKI-Certificate-Name-Flag'
+            $enrollFlag = [long]$tpl.'msPKI-Enrollment-Flag'
+            $suppliesSubject = Test-Flag $nameFlag 0x1
+            $managerApproval = Test-Flag $enrollFlag 0x2
+            $raSignatures = [int]$tpl.'msPKI-RA-Signature'
+            $noSecurityExt = Test-Flag $enrollFlag 0x80000
+            $schemaVersion = [int]$tpl.'msPKI-Template-Schema-Version'
+            $isPublished = $published.ContainsKey($tpl.Name)
+            $canEnroll = $enrollVia.Count -gt 0
+            $noIssuanceGate = (-not $managerApproval) -and ($raSignatures -eq 0)
+
+            $esc = New-Object System.Collections.Generic.List[string]
+            if ($canEnroll -and $noIssuanceGate -and $suppliesSubject -and $authCapable) { $esc.Add('ESC1') }
+            if ($canEnroll -and $noIssuanceGate -and ($noEku -or (@($ekus) -contains '2.5.29.37.0'))) { $esc.Add('ESC2') }
+            if ($canEnroll -and $noIssuanceGate -and (@($ekus) -contains '1.3.6.1.4.1.311.20.2.1')) { $esc.Add('ESC3') }
+            if ($controlVia.Count -gt 0) { $esc.Add('ESC4') }
+            if ($canEnroll -and $noSecurityExt -and $authCapable) { $esc.Add('ESC9') }
+            if ($canEnroll -and $noIssuanceGate -and $suppliesSubject -and $schemaVersion -eq 1) { $esc.Add('ESC15') }
+
+            $sev = 'Info'
+            if ($esc -contains 'ESC9') { $sev = Get-MaxSeverity $sev 'Medium' }
+            if ($esc -contains 'ESC2' -or $esc -contains 'ESC3' -or $esc -contains 'ESC15') { $sev = Get-MaxSeverity $sev 'High' }
+            if ($esc -contains 'ESC4') { $sev = Get-MaxSeverity $sev 'High' }
+            if ($esc -contains 'ESC1') { $sev = Get-MaxSeverity $sev 'Critical' }
+            if ($isPublished -and $esc -contains 'ESC4') { $sev = 'Critical' }
+            if (-not $isPublished -and $sev -ne 'Info' -and $esc -notcontains 'ESC4') { $sev = 'Low' }
+
+            $caList = ''
+            if ($isPublished) { $caList = ($published[$tpl.Name] -join ', ') }
+            $rows.Add([pscustomobject]@{
+                    Template = $tpl.displayName; CN = $tpl.Name; PublishedOn = $caList; Severity = $sev
+                    Indicators = ($esc -join ', '); EnrollmentRights = ($enrollVia -join '; '); ControlRights = ($controlVia -join '; ')
+                    EKUs = (@($ekus) -join '; '); EnrolleeSuppliesSubject = $suppliesSubject; ManagerApproval = $managerApproval
+                    RASignatures = $raSignatures; SchemaVersion = $schemaVersion
+                })
+            if ($sev -ne 'Info') {
+                Add-Finding $cat $sev "Template '$($tpl.displayName)': $($esc -join ', ')" "Published: $isPublished $caList. Enroll: $($enrollVia -join '; '). Control: $($controlVia -join '; ')" 'Remove enrollment/control rights for this computer (and its groups), require manager approval, or disable "Supply in the request".'
+            }
+        }
+        $script:Data['Certificate templates'] = $rows
+        Add-Finding $cat 'Info' "Computer can enroll in or control $($rows.Count) of $($templates.Count) templates" 'CA-level checks (ESC6/7/8/11) are not covered.' ''
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 14. Authentication activity
+
+if ($IncludeAuthenticationEvents) {
+    Invoke-AuditSection 'Authentication activity' {
+        $cat = 'Authentication activity'
+        $rows = New-Object System.Collections.Generic.List[object]
+        $ms = [long]$EventDays * 86400000
+        $time = "TimeCreated[timediff(@SystemTime) <= $ms]"
+        $upn = "$Sam@$($Domain.DNSRoot.ToUpper())"
+        $queries = @(
+            @{ Role = 'Client'; X = "*[System[(EventID=4624 or EventID=4625 or EventID=4768 or EventID=4769 or EventID=4770 or EventID=4771 or EventID=4776) and $time]] and *[EventData[Data[@Name='TargetUserName']='$Sam' or Data[@Name='TargetUserName']='$upn']]" },
+            @{ Role = 'Service'; X = "*[System[(EventID=4769) and $time]] and *[EventData[Data[@Name='ServiceName']='$Sam']]" }
+        )
+
+        foreach ($dc in $DcHostNames) {
+            foreach ($q in $queries) {
+                try {
+                    $evs = @(Get-DcEvents -Dc $dc -XPath $q.X -Max $MaxEventsPerDC)
+                    if ($evs.Count -ge $MaxEventsPerDC) { Write-Warning "$dc ($($q.Role)): result truncated at $MaxEventsPerDC events." }
+                    foreach ($e in $evs) {
+                        $p = ConvertFrom-EventRecord $e
+                        $status = Get-EvField $p 'Status'
+                        $sub = Get-EvField $p 'SubStatus'
+                        if ($sub -and $sub -ne '0x0') { $status = "$status / $sub" }
+                        $result = 'Success'
+                        if ($p.EventId -eq 4625 -or $p.EventId -eq 4771) { $result = 'Failure' }
+                        elseif ($p.EventId -ne 4624 -and $status -and $status -notmatch '^0x0') { $result = 'Failure' }
+                        $ws = Get-EvField $p 'WorkstationName'; if (-not $ws) { $ws = Get-EvField $p 'Workstation' }
+                        $pkg = Get-EvField $p 'AuthenticationPackageName'; if (-not $pkg) { $pkg = Get-EvField $p 'PackageName' }
+                        $rows.Add([pscustomobject]@{
+                                Time = $p.TimeCreated; DC = $p.DC; EventId = $p.EventId; Event = $EventNames[[int]$p.EventId]; Role = $q.Role
+                                Result = $result; Account = (Get-EvField $p 'TargetUserName'); Service = (Get-EvField $p 'ServiceName')
+                                SourceIP = ((Get-EvField $p 'IpAddress') -replace '^::ffff:', ''); Workstation = $ws; Status = $status
+                                LogonType = (Get-EvField $p 'LogonType'); TicketEncryption = (Get-EvField $p 'TicketEncryptionType'); AuthPackage = $pkg
+                            })
+                    }
+                }
+                catch {
+                    Add-Finding $cat 'Info' "Could not read the Security log on $dc" $_.Exception.Message 'Requires Event Log Readers membership and the Remote Event Log Management firewall rule.'
+                    break
+                }
+            }
+        }
+        $script:Data['Authentication events'] = $rows
+        $script:Data['Authentication summary'] = @($rows | Group-Object Role, Event, Result | Sort-Object Count -Descending |
+                ForEach-Object { [pscustomobject]@{ RoleEventResult = $_.Name; Count = $_.Count } })
+
+        $client = @($rows | Where-Object { $_.Role -eq 'Client' })
+        $fail = @($client | Where-Object { $_.Result -eq 'Failure' })
+        Add-Finding $cat 'Info' "$($client.Count) client and $(@($rows).Count - $client.Count) service authentication events in $EventDays day(s)" "$($fail.Count) failures." ''
+        if ($fail.Count -ge 10) {
+            $codes = ($fail | Group-Object Status | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+            $ips = ($fail | Group-Object SourceIP | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+            Add-Finding $cat 'Medium' "$($fail.Count) failed authentications for the computer account" "Status codes: $codes. Sources: $ips" 'Failures for a machine account typically indicate a broken secure channel or someone guessing / replaying its credentials.'
+        }
+
+        $hostIps = @()
+        if ($Computer.dNSHostName) { try { $hostIps = @([System.Net.Dns]::GetHostAddresses($Computer.dNSHostName) | ForEach-Object { $_.IPAddressToString }) } catch { } }
+        $ignore = @('', '-', '::1', '127.0.0.1')
+        $srcIps = @($client | Where-Object { $ignore -notcontains $_.SourceIP } | Select-Object -ExpandProperty SourceIP -Unique)
+        $unexpected = @($srcIps | Where-Object { $hostIps -notcontains $_ })
+        if (-not $Ctx.IsDC -and $hostIps.Count -gt 0 -and $unexpected.Count -gt 0) {
+            Add-Finding $cat 'Medium' 'Computer account authenticated from unexpected IP addresses' "Seen: $($unexpected -join ', '). DNS: $($hostIps -join ', ')" 'Machine accounts should authenticate only from their own host. Rule out DHCP changes, multi-homing and clusters, then investigate possible credential misuse (e.g. stolen machine hash / ticket).'
+        }
+
+        $weak = @($rows | Where-Object { $_.TicketEncryption -in @('0x17', '0x18', '0x1', '0x3') })
+        if ($weak.Count -gt 0) {
+            $byType = ($weak | Group-Object TicketEncryption | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', '
+            $sev = 'Medium'; if (@($weak | Where-Object { $_.TicketEncryption -in @('0x1', '0x3') }).Count -gt 0) { $sev = 'High' }
+            Add-Finding $cat $sev 'Kerberos tickets issued with legacy encryption' "Types: $byType (0x17/0x18 = RC4, 0x1/0x3 = DES)" 'Move the account and its clients to AES-only Kerberos.'
+        }
+        $ntlm = @($client | Where-Object { $_.EventId -eq 4776 -or $_.AuthPackage -match 'NTLM' })
+        if ($ntlm.Count -gt 0) {
+            Add-Finding $cat 'Low' "$($ntlm.Count) NTLM authentications by the computer account" (($ntlm | Group-Object Workstation | Select-Object -First 5 | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ') 'Machine-account NTLM can indicate relay / coercion activity. Restrict NTLM where possible.'
+        }
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- 15. Directory modifications
+
+Invoke-AuditSection 'Directory modifications (replication metadata)' {
+    $cat = 'Directory modifications'
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($script:Ldap) {
+        Add-Finding $cat 'Info' 'Replication metadata skipped (LDAP mode)' 'Get-ADReplicationAttributeMetadata needs the ActiveDirectory module and ADWS.' ''
+        return
+    }
+    $attrs = @($SensitiveReplAttributes | Where-Object { $SchemaAttributes.Contains($_) })
+    $recentWindow = [math]::Max(30, $EventDays)
+    $md = @(Get-ADReplicationAttributeMetadata -Object $DN -Properties $attrs @AD)
+    foreach ($m in $md) {
+        $rows.Add([pscustomobject]@{
+                Object = $Computer.Name; Attribute = $m.AttributeName; LastChange = $m.LastOriginatingChangeTime
+                OriginatingDC = $m.LastOriginatingChangeDirectoryServerIdentity; Version = $m.Version
+            })
+        if ($m.AttributeName -in @('unicodePwd', 'dNSHostName', 'servicePrincipalName', 'userCertificate')) { continue }
+        if ($m.Version -gt 1 -and $m.LastOriginatingChangeTime -and $m.LastOriginatingChangeTime -gt (Get-Date).AddDays(-$recentWindow)) {
+            $sev = 'Low'
+            if ($m.AttributeName -in @('msDS-AllowedToActOnBehalfOfOtherIdentity', 'msDS-KeyCredentialLink', 'sIDHistory', 'primaryGroupID', 'msDS-AllowedToDelegateTo', 'altSecurityIdentities')) { $sev = 'High' }
+            elseif ($m.AttributeName -in @('nTSecurityDescriptor', 'userAccountControl', 'sAMAccountName')) { $sev = 'Medium' }
+            Add-Finding $cat $sev "$($m.AttributeName) changed on $($m.LastOriginatingChangeTime)" "Originating DC: $($m.LastOriginatingChangeDirectoryServerIdentity). Version: $($m.Version)" 'Confirm the change was authorized (enable Directory Service Changes auditing to see who made it).'
+        }
+    }
+
+    # When was the computer added to each direct group (linked-value metadata)
+    foreach ($g in @($Ctx.Groups | Where-Object { $_.Membership -eq 'Direct' -and $_.Via -ne 'primary group' -and $_.SID })) {
+        try {
+            $lv = @(Get-ADReplicationAttributeMetadata -Object $g.DistinguishedName -Properties member -ShowAllLinkedValues @AD | Where-Object { $_.AttributeValue -eq $DN })
+            foreach ($v in $lv) {
+                $rows.Add([pscustomobject]@{
+                        Object = "Group $($g.Name)"; Attribute = 'member (this computer)'; LastChange = $v.LastOriginatingChangeTime
+                        OriginatingDC = $v.LastOriginatingChangeDirectoryServerIdentity; Version = $v.Version
+                    })
+                $isPriv = $PrivilegedSids.ContainsKey($g.SID) -or $PrivilegedNames.ContainsKey($g.Name)
+                if ($isPriv -and $v.FirstOriginatingCreateTime -gt (Get-Date).AddDays(-$recentWindow)) {
+                    Add-Finding $cat 'High' "Recently added to privileged group $($g.Name)" "Added: $($v.FirstOriginatingCreateTime) on $($v.LastOriginatingChangeDirectoryServerIdentity)" 'Verify the change was authorized.'
+                }
+            }
+        }
+        catch { Write-Verbose "Linked-value metadata failed for $($g.Name)" }
+    }
+    $script:Data['Directory changes (replication metadata)'] = $rows
+}
+
+if ($IncludeDirectoryChangeEvents) {
+    Invoke-AuditSection 'Directory change events' {
+        $cat = 'Directory modifications'
+        $rows = New-Object System.Collections.Generic.List[object]
+        $ms = [long]$EventDays * 86400000
+        $time = "TimeCreated[timediff(@SystemTime) <= $ms]"
+        $queries = New-Object System.Collections.Generic.List[string]
+        $queries.Add("*[System[(EventID=4741 or EventID=4742 or EventID=4743) and $time]] and *[EventData[Data[@Name='TargetUserName']='$Sam']]")
+        if ($DN -notmatch "'") {
+            $queries.Add("*[System[(EventID=5136 or EventID=5137 or EventID=5139 or EventID=5141) and $time]] and *[EventData[Data[@Name='ObjectDN']='$DN']]")
+            $queries.Add("*[System[(EventID=4728 or EventID=4729 or EventID=4732 or EventID=4733 or EventID=4756 or EventID=4757) and $time]] and *[EventData[Data[@Name='MemberName']='$DN']]")
+        }
+        $fields4742 = @('SamAccountName', 'DnsHostName', 'ServicePrincipalNames', 'UserAccountControl', 'AllowedToDelegateTo', 'SidHistory', 'PrimaryGroupId', 'UserPrincipalName', 'OldUacValue', 'NewUacValue')
+        $sensitive5136 = @('msDS-AllowedToActOnBehalfOfOtherIdentity', 'msDS-KeyCredentialLink', 'servicePrincipalName', 'userAccountControl', 'msDS-AllowedToDelegateTo', 'dNSHostName', 'primaryGroupID', 'sIDHistory', 'nTSecurityDescriptor', 'altSecurityIdentities', 'sAMAccountName')
+
+        foreach ($dc in $DcHostNames) {
+            foreach ($x in $queries) {
+                try {
+                    foreach ($e in @(Get-DcEvents -Dc $dc -XPath $x -Max $MaxEventsPerDC)) {
+                        $p = ConvertFrom-EventRecord $e
+                        $by = "$(Get-EvField $p 'SubjectDomainName')\$(Get-EvField $p 'SubjectUserName')"
+                        $attr = ''; $detail = ''
+                        switch ([int]$p.EventId) {
+                            5136 {
+                                $attr = Get-EvField $p 'AttributeLDAPDisplayName'
+                                $op = Get-EvField $p 'OperationType'
+                                if ($op -eq '%%14674') { $op = 'Value added' } elseif ($op -eq '%%14675') { $op = 'Value deleted' }
+                                $val = Get-EvField $p 'AttributeValue'
+                                if ($val.Length -gt 200) { $val = $val.Substring(0, 200) + '...' }
+                                $detail = "$op : $val"
+                            }
+                            4742 {
+                                $changed = @($fields4742 | Where-Object { $v = Get-EvField $p $_; $v -and $v -ne '-' } | ForEach-Object { "$_=$(Get-EvField $p $_)" })
+                                $detail = $changed -join '; '
+                            }
+                            { $_ -in @(4728, 4729, 4732, 4733, 4756, 4757) } { $detail = "Group: $(Get-EvField $p 'TargetDomainName')\$(Get-EvField $p 'TargetUserName')" }
+                            default { $detail = Get-EvField $p 'ObjectDN' }
+                        }
+                        $row = [pscustomobject]@{ Time = $p.TimeCreated; DC = $p.DC; EventId = $p.EventId; Event = $EventNames[[int]$p.EventId]; ChangedBy = $by; Attribute = $attr; Detail = $detail }
+                        $rows.Add($row)
+
+                        $isSelf = ((Get-EvField $p 'SubjectUserName') -eq $Sam)
+                        if ($p.EventId -eq 5136 -and $sensitive5136 -contains $attr -and -not $isSelf) {
+                            Add-Finding $cat 'High' "$attr modified by $by" "$($p.TimeCreated) on $($p.DC): $detail" 'Confirm the change was authorized.'
+                        }
+                        if ($p.EventId -eq 4742 -and -not $isSelf -and $detail -match 'AllowedToDelegateTo|SidHistory|UserAccountControl|PrimaryGroupId|ServicePrincipalNames') {
+                            Add-Finding $cat 'Medium' "Computer account changed by $by" "$($p.TimeCreated): $detail" 'Confirm the change was authorized.'
+                        }
+                        if ($p.EventId -in @(4728, 4732, 4756)) {
+                            $tsid = Get-EvField $p 'TargetSid'
+                            if ($PrivilegedSids.ContainsKey($tsid) -or $PrivilegedNames.ContainsKey((Get-EvField $p 'TargetUserName'))) {
+                                Add-Finding $cat 'High' "Computer added to privileged group by $by" "$($p.TimeCreated): $detail" 'Verify the change was authorized.'
+                            }
+                        }
+                    }
+                }
+                catch {
+                    Add-Finding $cat 'Info' "Could not read directory change events on $dc" $_.Exception.Message 'Requires Event Log Readers membership; 5136 also requires Directory Service Changes auditing and a SACL.'
+                    break
+                }
+            }
+        }
+        $script:Data['Directory change events'] = $rows
+        Add-Finding $cat 'Info' "$($rows.Count) directory change events in $EventDays day(s)" '' ''
+    }
+}
+
+#endregion
+
+#region ---------------------------------------------------------------- Reporting
+
+Write-Section 'Writing report'
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+
+$sortedFindings = @($script:Findings | Sort-Object @{ Expression = { $SevRank[$_.Severity] } }, Category, Title)
+$counts = [ordered]@{}
+foreach ($s in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $counts[$s] = @($sortedFindings | Where-Object { $_.Severity -eq $s }).Count }
+
+$sortedFindings | Export-Csv -Path (Join-Path $OutputPath 'Findings.csv') -NoTypeInformation -Encoding UTF8
+foreach ($key in $script:Data.Keys) {
+    $safe = ($key -replace '[^\w]+', '_').Trim('_')
+    @(ConvertTo-FlatObject $script:Data[$key]) | Export-Csv -Path (Join-Path $OutputPath "$safe.csv") -NoTypeInformation -Encoding UTF8
+}
+
+$meta = [ordered]@{
+    Computer       = $Computer.Name
+    DistinguishedName = $DN
+    Domain         = $Domain.DNSRoot
+    DomainController = $Server
+    GeneratedAt    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    RunAs          = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    Options        = ("EventDays={0}; CertTemplates={1}; AuthEvents={2}; ChangeEvents={3}; DeepAclScan={4}; TargetServers={5}" -f $EventDays, [bool]$IncludeCertificateTemplates, [bool]$IncludeAuthenticationEvents, [bool]$IncludeDirectoryChangeEvents, [bool]$DeepAclScan, (@($TargetServers) -join ','))
+}
+
+$json = [ordered]@{ Metadata = $meta; Summary = $counts; Findings = $sortedFindings; Sections = [ordered]@{} }
+foreach ($key in $script:Data.Keys) { $json.Sections[$key] = @(ConvertTo-FlatObject $script:Data[$key]) }
+$json | ConvertTo-Json -Depth 5 | Out-File -FilePath (Join-Path $OutputPath 'Audit.json') -Encoding UTF8
+
+$css = @'
+<style>
+body{font-family:"Segoe UI",Arial,sans-serif;margin:24px;color:#1b2430;background:#f4f6f8;line-height:1.45}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:16px;margin:28px 0 6px;padding-bottom:4px;border-bottom:2px solid #1f4e79;color:#1f4e79}
+.meta{font-size:12px;color:#4a5563}
+table{border-collapse:collapse;width:100%;font-size:12px;background:#fff;margin-top:6px}
+th{background:#1f4e79;color:#fff;text-align:left;padding:6px 8px;font-weight:600}
+td{border-bottom:1px solid #dde3ea;padding:5px 8px;vertical-align:top;word-break:break-word}
+.summary{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+.pill{padding:8px 14px;border-radius:6px;font-weight:600;font-size:13px}
+.sev{font-weight:600;white-space:nowrap}
+.sev-Critical{background:#8b1a1a;color:#fff}.sev-High{background:#d9480f;color:#fff}
+.sev-Medium{background:#f2c94c;color:#1b2430}.sev-Low{background:#cfe3f5;color:#1b2430}.sev-Info{background:#e6e9ee;color:#1b2430}
+.muted{color:#6b7280;font-size:12px}
+</style>
+'@
+
+$enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>AD computer audit - $(& $enc $Computer.Name)</title>$css</head><body>")
+[void]$sb.Append("<h1>AD computer security audit: $(& $enc $Computer.Name)</h1>")
+[void]$sb.Append("<div class='meta'>")
+foreach ($k in $meta.Keys) { [void]$sb.Append("<div><b>$(& $enc $k):</b> $(& $enc $meta[$k])</div>") }
+[void]$sb.Append("</div><div class='summary'>")
+foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
+[void]$sb.Append('</div>')
+
+[void]$sb.Append('<h2>Findings</h2>')
+$frag = ($sortedFindings | ConvertTo-Html -Fragment) -join "`n"
+[void]$sb.Append(($frag -replace '<td>(Critical|High|Medium|Low|Info)</td>', '<td class="sev sev-$1">$1</td>'))
+
+foreach ($key in $script:Data.Keys) {
+    $flat = @(ConvertTo-FlatObject $script:Data[$key])
+    [void]$sb.Append("<h2>$(& $enc $key)</h2>")
+    if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
+    if ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 6) { $frag = ($flat | ConvertTo-Html -Fragment -As List) -join "`n" }
+    else { $frag = ($flat | ConvertTo-Html -Fragment) -join "`n" }
+    [void]$sb.Append(($frag -replace '<td>(Critical|High|Medium|Low|Info)</td>', '<td class="sev sev-$1">$1</td>'))
+}
+[void]$sb.Append("<p class='muted'>Read-only assessment. Findings are candidates for investigation and should be validated before remediation.</p></body></html>")
+$reportPath = Join-Path $OutputPath 'Report.html'
+$sb.ToString() | Out-File -FilePath $reportPath -Encoding UTF8
+
+Write-Host ''
+Write-Host ('-' * 70)
+Write-Host ("Findings  Critical: {0}  High: {1}  Medium: {2}  Low: {3}  Info: {4}" -f $counts.Critical, $counts.High, $counts.Medium, $counts.Low, $counts.Info)
+$top = @($sortedFindings | Where-Object { $_.Severity -in @('Critical', 'High') })
+foreach ($f in $top) {
+    $color = 'Yellow'; if ($f.Severity -eq 'Critical') { $color = 'Red' }
+    Write-Host ("  [{0}] {1}: {2}" -f $f.Severity, $f.Category, $f.Title) -ForegroundColor $color
+}
+Write-Host "Report: $reportPath" -ForegroundColor Green
+
+[pscustomobject]@{
+    Computer   = $Computer.Name
+    Critical   = $counts.Critical
+    High       = $counts.High
+    Medium     = $counts.Medium
+    Low        = $counts.Low
+    Info       = $counts.Info
+    ReportPath = $reportPath
+    OutputPath = $OutputPath
+}
+
+#endregion
