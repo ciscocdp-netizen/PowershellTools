@@ -180,7 +180,7 @@ $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
 $script:AuditComputer = ''
-$script:GuiVersion = '1.5'
+$script:GuiVersion = '1.6'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -1120,31 +1120,65 @@ function Add-ComputerColumn {
         [void]$Target.Add([pscustomobject]$h)
     }
 }
+function Import-CsvRowsInto {
+    param([string]$Path, $Target)
+    if ($null -eq $Target) { return }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $rows = $null
+    try { $rows = Import-Csv -LiteralPath $Path } catch { return }
+    if ($null -eq $rows) { return }
+    if ($rows -is [System.Array]) {
+        foreach ($r in $rows) { if ($null -ne $r) { [void]$Target.Add($r) } }
+    } else { [void]$Target.Add($rows) }
+}
+function Add-PathList {
+    param($Value, $Target)
+    if ($null -eq $Value -or $null -eq $Target) { return }
+    if ($Value -is [string]) {
+        if ($Value) { [void]$Target.Add($Value) }
+        return
+    }
+    foreach ($v in $Value) {
+        if ($null -ne $v -and [string]$v) { [void]$Target.Add([string]$v) }
+    }
+}
 function New-CumulativeAuditReport {
-    param([string]$OutputPath, [string[]]$JsonFile)
+    param([string]$OutputPath, $JsonFile, $WorkDir)
     if ([string]::IsNullOrWhiteSpace($OutputPath)) { throw 'OutputPath is required.' }
     if (-not (Test-Path -LiteralPath $OutputPath)) { [void](New-Item -Path $OutputPath -ItemType Directory -Force) }
     $findings = New-Object System.Collections.ArrayList
     $computers = New-Object System.Collections.ArrayList
     $sections = @{}
-    foreach ($path in $JsonFile) {
-        if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
-        $j = $null
-        try { $j = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { continue }
-        if ($null -eq $j) { continue }
-        $name = ''
-        try { $name = [string]$j.Metadata.Computer } catch { }
-        if (-not $name) {
-            try { $name = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($path)) } catch { $name = 'Unknown' }
-        }
+    $workDirs = New-Object System.Collections.ArrayList
+    $jsonFiles = New-Object System.Collections.ArrayList
+    Add-PathList $WorkDir $workDirs
+    Add-PathList $JsonFile $jsonFiles
+    $usedCsv = $false
+    $wdCount = [int]$workDirs.Count
+    for ($wi = 0; $wi -lt $wdCount; $wi++) {
+        $dir = [string]$workDirs[$wi]
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $usedCsv = $true
+        $name = [System.IO.Path]::GetFileName($dir.TrimEnd('\', '/'))
         $sum = @{ Critical = 0; High = 0; Medium = 0; Low = 0; Info = 0 }
-        try {
-            $sum.Critical = [int]$j.Summary.Critical
-            $sum.High = [int]$j.Summary.High
-            $sum.Medium = [int]$j.Summary.Medium
-            $sum.Low = [int]$j.Summary.Low
-            $sum.Info = [int]$j.Summary.Info
-        } catch { }
+        $findPath = Join-Path $dir 'Findings.csv'
+        $localFindings = New-Object System.Collections.ArrayList
+        Import-CsvRowsInto $findPath $localFindings
+        foreach ($r in $localFindings) {
+            Add-ComputerColumn $r $name $findings
+            $sev = [string]$r.Severity
+            if ($sum.ContainsKey($sev)) { $sum[$sev] = [int]$sum[$sev] + 1 }
+        }
+        $cfgPath = Join-Path $dir 'Computer_configuration.csv'
+        $domain = ''
+        $dc = ''
+        if (Test-Path -LiteralPath $cfgPath) {
+            $cfgRows = New-Object System.Collections.ArrayList
+            Import-CsvRowsInto $cfgPath $cfgRows
+            if ($cfgRows.Count -gt 0) {
+                try { $domain = [string]$cfgRows[0].DNSHostName } catch { }
+            }
+        }
         [void]$computers.Add([pscustomobject]@{
                 Computer = $name
                 Critical = $sum.Critical
@@ -1152,18 +1186,65 @@ function New-CumulativeAuditReport {
                 Medium   = $sum.Medium
                 Low      = $sum.Low
                 Info     = $sum.Info
-                Domain   = [string]$j.Metadata.Domain
-                DC       = [string]$j.Metadata.DomainController
-                Json     = $path
+                Domain   = $domain
+                DC       = $dc
+                Folder   = $dir
             })
-        foreach ($f in $j.Findings) { Add-ComputerColumn $f $name $findings }
-        $sec = $null
-        try { $sec = $j.Sections } catch { }
-        if ($sec) {
-            foreach ($p in $sec.PSObject.Properties) {
-                $key = [string]$p.Name
+        try {
+            foreach ($csv in [System.IO.Directory]::GetFiles($dir, '*.csv')) {
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($csv)
+                if ($base -eq 'Findings' -or $base -eq 'Computers') { continue }
+                $key = ($base -replace '_', ' ')
                 if (-not $sections.ContainsKey($key)) { $sections[$key] = New-Object System.Collections.ArrayList }
-                Add-ComputerColumn $p.Value $name $sections[$key]
+                $secRows = New-Object System.Collections.ArrayList
+                Import-CsvRowsInto $csv $secRows
+                foreach ($r in $secRows) { Add-ComputerColumn $r $name $sections[$key] }
+            }
+        } catch { }
+    }
+    if (-not $usedCsv) {
+        $jfCount = [int]$jsonFiles.Count
+        for ($ji = 0; $ji -lt $jfCount; $ji++) {
+            $path = [string]$jsonFiles[$ji]
+            if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
+            $j = $null
+            try { $j = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { continue }
+            if ($null -eq $j) { continue }
+            $name = ''
+            try { $name = [string]$j.Metadata.Computer } catch { }
+            if (-not $name) {
+                try { $name = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($path)) } catch { $name = 'Unknown' }
+            }
+            $sum = @{ Critical = 0; High = 0; Medium = 0; Low = 0; Info = 0 }
+            try {
+                $sum.Critical = [int]$j.Summary.Critical
+                $sum.High = [int]$j.Summary.High
+                $sum.Medium = [int]$j.Summary.Medium
+                $sum.Low = [int]$j.Summary.Low
+                $sum.Info = [int]$j.Summary.Info
+            } catch { }
+            [void]$computers.Add([pscustomobject]@{
+                    Computer = $name
+                    Critical = $sum.Critical
+                    High     = $sum.High
+                    Medium   = $sum.Medium
+                    Low      = $sum.Low
+                    Info     = $sum.Info
+                    Domain   = [string]$j.Metadata.Domain
+                    DC       = [string]$j.Metadata.DomainController
+                    Json     = $path
+                })
+            if ($j.Findings -is [System.Array]) {
+                foreach ($f in $j.Findings) { Add-ComputerColumn $f $name $findings }
+            } elseif ($j.Findings) { Add-ComputerColumn $j.Findings $name $findings }
+            $sec = $null
+            try { $sec = $j.Sections } catch { }
+            if ($sec) {
+                foreach ($p in $sec.PSObject.Properties) {
+                    $key = [string]$p.Name
+                    if (-not $sections.ContainsKey($key)) { $sections[$key] = New-Object System.Collections.ArrayList }
+                    Add-ComputerColumn $p.Value $name $sections[$key]
+                }
             }
         }
     }
@@ -1206,9 +1287,10 @@ function New-CumulativeAuditReport {
     if ($findCsv.Count -gt 0) {
         $findCsv | Export-Csv -Path (Join-Path $OutputPath 'Findings.csv') -NoTypeInformation -Encoding UTF8
     }
-    $compCsv = @(ConvertTo-FlatObject $computers)
-    if ($compCsv.Count -gt 0) {
-        $compCsv | Export-Csv -Path (Join-Path $OutputPath 'Computers.csv') -NoTypeInformation -Encoding UTF8
+    $compCsvList = New-Object System.Collections.ArrayList
+    foreach ($c in $computers) { [void]$compCsvList.Add($c) }
+    if ($compCsvList.Count -gt 0) {
+        @(ConvertTo-FlatObject $compCsvList) | Export-Csv -Path (Join-Path $OutputPath 'Computers.csv') -NoTypeInformation -Encoding UTF8
     }
     foreach ($key in $secKeys) {
         $safe = (($key -replace '[^\w]+', '_').Trim('_'))
@@ -1871,37 +1953,49 @@ function Show-AdComputerAuditGui {
         } catch { }
         return $false
     }
-    function Get-QueueJsonFiles {
-        $files = New-Object System.Collections.Generic.List[string]
+    function Collect-QueueWorkDirs {
+        param($Target)
+        if ($null -eq $Target) { return }
         $seen = @{}
         foreach ($q in $script:Queue) {
             $dir = [string]$q.WorkDir
             if (-not $dir) { continue }
-            $json = Join-Path $dir 'Audit.json'
-            $key = $json.ToLowerInvariant()
-            if ((Test-Path -LiteralPath $json) -and -not $seen.ContainsKey($key)) { $files.Add($json); $seen[$key] = $true }
+            $key = $dir.ToLowerInvariant()
+            if ((Test-Path -LiteralPath $dir) -and -not $seen.ContainsKey($key)) {
+                [void]$Target.Add($dir)
+                $seen[$key] = $true
+            }
         }
         if ($script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
             try {
-                foreach ($f in [System.IO.Directory]::GetFiles($script:WorkFolder, 'Audit.json', [System.IO.SearchOption]::AllDirectories)) {
-                    $key = ([string]$f).ToLowerInvariant()
-                    if (-not $seen.ContainsKey($key)) { $files.Add([string]$f); $seen[$key] = $true }
+                foreach ($d in [System.IO.Directory]::GetDirectories($script:WorkFolder)) {
+                    $key = ([string]$d).ToLowerInvariant()
+                    if (-not $seen.ContainsKey($key)) { [void]$Target.Add([string]$d); $seen[$key] = $true }
                 }
             } catch { }
         }
-        return ,$files
     }
     function Write-CumulativeQueueReport {
         if (-not $script:RunFolder) { return }
-        $jsons = @(Get-QueueJsonFiles)
-        if ($jsons.Count -lt 1) { return }
+        $dirs = New-Object System.Collections.ArrayList
+        Collect-QueueWorkDirs $dirs
+        $n = 0
+        try { $n = [int]$dirs.Count } catch { $n = 0 }
+        if ($n -lt 1) {
+            Write-UiLog 'No per-computer export folders to combine yet.' 'WARN'
+            return
+        }
+        Write-UiLog ("Combining {0} computer export folder(s)..." -f $n)
         try {
-            $report = New-CumulativeAuditReport -OutputPath $script:RunFolder -JsonFile $jsons
+            $report = New-CumulativeAuditReport -OutputPath $script:RunFolder -WorkDir $dirs
             $script:LastReport = $report
             $script:LastFolder = $script:RunFolder
             foreach ($q in $script:Queue) {
                 if ([string]$q.Status -eq 'Done' -or [string]$q.Status -eq 'Failed') { $q.Report = $report }
             }
+            $csv = Join-Path $script:RunFolder 'Computers.csv'
+            if (Test-Path -LiteralPath $csv) { Write-UiLog ("Combined CSV: {0}" -f $csv) }
+            else { Write-UiLog 'Combined Computers.csv was not written.' 'WARN' }
             Write-UiLog ("Combined report: {0}" -f $report)
         } catch {
             Write-UiLog ("Combined report failed: {0}" -f $_.Exception.Message) 'ERROR'
@@ -1980,9 +2074,12 @@ function Show-AdComputerAuditGui {
                     $item.Critical = $Matches[1]; $item.High = $Matches[2]; $item.Medium = $Matches[3]
                 }
                 if ($line -match '^Report:\s*(.+\.html)\s*$') {
-                    $script:LastReport = $Matches[1].Trim()
-                    $item.Report = $script:LastReport
-                    try { $script:LastFolder = [System.IO.Path]::GetDirectoryName($script:LastReport) } catch { }
+                    $item.Report = $Matches[1].Trim()
+                    if ($script:RunFolder) { $script:LastFolder = $script:RunFolder }
+                    else {
+                        $script:LastReport = $item.Report
+                        try { $script:LastFolder = [System.IO.Path]::GetDirectoryName($item.Report) } catch { }
+                    }
                 }
             }
             Update-QueueGrid
@@ -1997,15 +2094,20 @@ function Show-AdComputerAuditGui {
         $outDir = $Worker.OutDir
         try { [void]$script:Workers.Remove($Worker) } catch { }
         if ($item) {
-            if (-not $item.Report -and $outDir) {
-                $html = Join-Path $outDir 'Report.html'
-                if (Test-Path -LiteralPath $html) {
-                    $item.Report = $html
-                    $script:LastReport = $html
-                    $script:LastFolder = $outDir
+            $hasExport = $false
+            if ($outDir -and (Test-Path -LiteralPath $outDir)) {
+                foreach ($name in @('Report.html', 'Findings.csv', 'Computer_configuration.csv', 'Computers.csv', 'Audit.json')) {
+                    if (Test-Path -LiteralPath (Join-Path $outDir $name)) { $hasExport = $true; break }
                 }
             }
+            if (-not $item.Report -and $outDir) {
+                $html = Join-Path $outDir 'Report.html'
+                if (Test-Path -LiteralPath $html) { $item.Report = $html }
+            }
+            if ($script:RunFolder) { $script:LastFolder = $script:RunFolder }
+            elseif ($outDir) { $script:LastFolder = $outDir }
             if ($script:CancelRequested) { $item.Status = 'Cancelled' }
+            elseif ($hasExport) { $item.Status = 'Done' }
             elseif ($item.Report -and (Test-Path -LiteralPath $item.Report)) { $item.Status = 'Done' }
             elseif ($ExitCode -eq 0) { $item.Status = 'Done' }
             else {
@@ -2147,8 +2249,12 @@ function Show-AdComputerAuditGui {
             $done = @($script:Queue | Where-Object { $_.Status -eq 'Done' }).Count
             $fail = @($script:Queue | Where-Object { $_.Status -eq 'Failed' }).Count
             Write-CumulativeQueueReport
-            if ($script:LastReport -and (Test-Path -LiteralPath $script:LastReport) -and $script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
+            $combinedCsv = ''
+            if ($script:RunFolder) { $combinedCsv = Join-Path $script:RunFolder 'Computers.csv' }
+            if ($combinedCsv -and (Test-Path -LiteralPath $combinedCsv) -and $script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
                 try { Remove-Item -LiteralPath $script:WorkFolder -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            } elseif ($script:WorkFolder -and (Test-Path -LiteralPath $script:WorkFolder)) {
+                Write-UiLog ("Kept per-computer exports in {0} because the combined CSV was not written." -f $script:WorkFolder) 'WARN'
             }
             Set-Status ("Finished. Done: {0}. Failed: {1}." -f $done, $fail)
             Write-UiLog 'Queue complete.' 'SUCCESS'
@@ -2454,12 +2560,15 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
-    if ($src -notmatch "GuiVersion = '1.5'") { $failures.Add('GUI version is not 1.5') }
+    if ($src -notmatch "GuiVersion = '1.6'") { $failures.Add('GUI version is not 1.6') }
     if ($src -match 'GuiDeepAcl -or \$script:GuiFullAudit\) \{ \$max = 1 \}') { $failures.Add('Deep ACL still forces serial workers') }
     if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
     if ($src -match '@\(\$script:Workers\)') { $failures.Add('Workers still enumerated with @()') }
     if ($src -notmatch 'New-CumulativeAuditReport') { $failures.Add('Combined queue report missing') }
     if ($src -notmatch 'GuiDeepAcl') { $failures.Add('Deep ACL snapshot missing') }
+    if ($src -match '\$jsons = @\(Get-QueueJsonFiles\)') { $failures.Add('Combined report still wraps JSON list with @()') }
+    if ($src -notmatch 'Import-CsvRowsInto') { $failures.Add('CSV combine helper missing') }
+    if ($src -notmatch 'combinedCsv') { $failures.Add('Combined CSV gate before deleting _work is missing') }
     $cumulDir = Join-Path ([System.IO.Path]::GetTempPath()) ('adcomp-cumul-' + [guid]::NewGuid().ToString('n'))
     try {
         [void](New-Item -Path $cumulDir -ItemType Directory -Force)
@@ -2484,6 +2593,34 @@ if ($SelfTest) {
         if (-not (Test-Path -LiteralPath (Join-Path $cumulDir 'Computers.csv'))) { $failures.Add('Combined Computers.csv missing') }
         $csv = Get-Content -LiteralPath (Join-Path $cumulDir 'Findings.csv') -Raw
         if ($csv -notmatch 'APP01' -or $csv -notmatch 'APP02') { $failures.Add('Combined Findings.csv missing both computers') }
+        $wroot = Join-Path $cumulDir 'work'
+        $w1 = Join-Path $wroot 'HOST01'
+        $w2 = Join-Path $wroot 'HOST02'
+        $outCsv = Join-Path $cumulDir 'fromcsv'
+        [void](New-Item -Path $w1 -ItemType Directory -Force)
+        [void](New-Item -Path $w2 -ItemType Directory -Force)
+        [void](New-Item -Path $outCsv -ItemType Directory -Force)
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText((Join-Path $w1 'Findings.csv'), "Computer,Severity,Category,Title,Detail,Recommendation`r`nHOST01,Critical,t,one,,`r`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $w2 'Findings.csv'), "Computer,Severity,Category,Title,Detail,Recommendation`r`nHOST02,High,t,two,,`r`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $w1 'Computer_configuration.csv'), "Name,Enabled`r`nHOST01,True`r`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $w2 'Computer_configuration.csv'), "Name,Enabled`r`nHOST02,True`r`n", $utf8)
+        $workList = New-Object System.Collections.ArrayList
+        [void]$workList.Add($w1)
+        [void]$workList.Add($w2)
+        $htmlCsv = New-CumulativeAuditReport -OutputPath $outCsv -WorkDir $workList
+        if (-not (Test-Path -LiteralPath $htmlCsv)) { $failures.Add('CSV combined HTML missing') }
+        if (-not (Test-Path -LiteralPath (Join-Path $outCsv 'Computers.csv'))) { $failures.Add('CSV combined Computers.csv missing') }
+        $compCsv = Get-Content -LiteralPath (Join-Path $outCsv 'Computers.csv') -Raw
+        if ($compCsv -notmatch 'HOST01' -or $compCsv -notmatch 'HOST02') { $failures.Add('CSV combined Computers.csv missing both computers') }
+        $findCsv2 = Get-Content -LiteralPath (Join-Path $outCsv 'Findings.csv') -Raw
+        if ($findCsv2 -notmatch 'HOST01' -or $findCsv2 -notmatch 'HOST02') { $failures.Add('CSV combined Findings.csv missing both computers') }
+        $outOne = Join-Path $cumulDir 'fromone'
+        [void](New-Item -Path $outOne -ItemType Directory -Force)
+        $htmlOne = New-CumulativeAuditReport -OutputPath $outOne -WorkDir $w1
+        if (-not (Test-Path -LiteralPath (Join-Path $outOne 'Computers.csv'))) { $failures.Add('Single WorkDir Computers.csv missing') }
+        $oneCsv = Get-Content -LiteralPath (Join-Path $outOne 'Computers.csv') -Raw
+        if ($oneCsv -notmatch 'HOST01') { $failures.Add('Single WorkDir did not keep the folder path') }
     } catch {
         $failures.Add("Cumulative report: $($_.Exception.Message)")
     } finally {
