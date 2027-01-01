@@ -76,9 +76,16 @@
     Maximum events returned per DC and per query. Default: 5000.
 
 .PARAMETER DeepAclScan
-    Default ACL coverage is the computer object, its OU, the domain root, and AdminSDHolder.
-    Add this switch to also scan GPOs, managed service accounts, DC objects, privileged groups,
-    a domain-wide outbound RBCD search, and every OU/container (slow).
+    Add domain-wide GPO / MSA / DC / privileged-group ACL and outbound RBCD searches (slow).
+
+.PARAMETER FullAudit
+    Also load the full schema GUID map, scan domain-root and AdminSDHolder ACLs, gMSA
+    password rights, trusts, machine-quota fan-out, and replication metadata. Off by
+    default so a normal run stays on the computer object, its OU, memberships, and
+    Kerberos delegation.
+
+.PARAMETER MaxParallel
+    GUI only: how many computer audits to run at once. Default: 4. Range 1-8.
 
 .PARAMETER PasswordAgeThresholdDays
     Machine password age considered stale. Default: 60 (machines rotate every 30 days by default).
@@ -147,6 +154,11 @@ param(
     [int]$MaxEventsPerDC = 5000,
 
     [switch]$DeepAclScan,
+
+    [switch]$FullAudit,
+
+    [ValidateRange(1, 8)]
+    [int]$MaxParallel = 4,
 
     [ValidateRange(1, 3650)]
     [int]$PasswordAgeThresholdDays = 60,
@@ -1396,6 +1408,7 @@ function Show-AdComputerAuditGui {
     $script:fontMono    = New-Object System.Drawing.Font('Consolas', 9)
     $script:Queue = New-GuiList
     $script:Proc = $null
+    $script:Workers = New-GuiList
     $script:LogPath = ''
     $script:LogOffset = 0
     $script:CurrentItem = $null
@@ -1405,6 +1418,7 @@ function Show-AdComputerAuditGui {
     $script:CompletingRun = $false
     $script:SplitLayoutBusy = $false
     $script:CancelRequested = $false
+    $script:RunActive = $false
     $placeholder = 'Computer name (SAM, DNS, DN) - paste several lines'
 
     $form = New-Object System.Windows.Forms.Form
@@ -1564,17 +1578,24 @@ function Show-AdComputerAuditGui {
     $chkDeep = New-Object System.Windows.Forms.CheckBox
     $chkDeep.Text = 'Deep ACL scan (GPOs, MSAs, DC objects; slow)'
     $chkDeep.AutoSize = $true; $chkDeep.ForeColor = $script:colText; $chkDeep.Checked = [bool]$DeepAclScan
+    $chkFull = New-Object System.Windows.Forms.CheckBox
+    $chkFull.Text = 'Full audit (schema, trusts, gMSA, replication; slower)'
+    $chkFull.AutoSize = $true; $chkFull.ForeColor = $script:colText; $chkFull.Checked = [bool]$FullAudit
+    $numParallel = New-Object System.Windows.Forms.NumericUpDown
+    $numParallel.Minimum = 1; $numParallel.Maximum = 8; $numParallel.Value = $MaxParallel; $numParallel.Dock = 'Left'; $numParallel.Width = 90
     $chkOpen = New-Object System.Windows.Forms.CheckBox
     $chkOpen.Text = 'Open HTML report when each account finishes'
-    $chkOpen.AutoSize = $true; $chkOpen.ForeColor = $script:colText; $chkOpen.Checked = $true
-    $lblScope = New-Label 'Default coverage: computer object, its OU ACL, domain root, AdminSDHolder, memberships, and Kerberos delegation on that object. ADWS is tried first; LDAP/ADSI is used if it rejects this logon.' $script:fontSmall $script:colMuted -Auto
+    $chkOpen.AutoSize = $true; $chkOpen.ForeColor = $script:colText; $chkOpen.Checked = $false
+    $lblScope = New-Label 'Default is a fast pass: computer object, OU ACL, group memberships (one LDAP in-chain query), and Kerberos delegation on that object. Several accounts run at once. Check Full audit or Deep ACL only when you need the extra domain-wide work.' $script:fontSmall $script:colMuted -Auto
     $lblScope.MaximumSize = New-Object System.Drawing.Size(440, 0)
     $opt.Controls.Add((Add-OptLabel 'Directory DC'), 0, 1); $opt.Controls.Add($txtServer, 1, 1)
     $opt.Controls.Add((Add-OptLabel 'Output folder'), 0, 2); $opt.Controls.Add($outRow, 1, 2)
     $opt.Controls.Add((Add-OptLabel 'Password-age days'), 0, 3); $opt.Controls.Add($numAge, 1, 3)
-    $opt.SetColumnSpan($chkDeep, 2); $opt.Controls.Add($chkDeep, 0, 4)
-    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 5)
-    $opt.SetColumnSpan($lblScope, 2); $opt.Controls.Add($lblScope, 0, 6)
+    $opt.Controls.Add((Add-OptLabel 'Parallel audits'), 0, 4); $opt.Controls.Add($numParallel, 1, 4)
+    $opt.SetColumnSpan($chkDeep, 2); $opt.Controls.Add($chkDeep, 0, 5)
+    $opt.SetColumnSpan($chkFull, 2); $opt.Controls.Add($chkFull, 0, 6)
+    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 7)
+    $opt.SetColumnSpan($lblScope, 2); $opt.Controls.Add($lblScope, 0, 8)
 
     $action = New-Object System.Windows.Forms.Panel
     $action.Dock = 'Fill'
@@ -1638,8 +1659,15 @@ function Show-AdComputerAuditGui {
         $txtLog.ScrollToCaret()
     }
     function Set-Status([string]$Text) { $statusLabel.Text = $Text }
+    function Get-LiveWorkerCount {
+        $n = 0
+        foreach ($w in @($script:Workers)) {
+            if ($w -and $w.Proc -and -not $w.Proc.HasExited) { $n++ }
+        }
+        return $n
+    }
     function Test-IsRunning {
-        return ($null -ne $script:Proc -and -not $script:Proc.HasExited)
+        return ((Get-LiveWorkerCount) -gt 0)
     }
     function Update-QueueGrid {
         $sel = @($dgv.SelectedRows | ForEach-Object { $_.Index })
@@ -1676,106 +1704,75 @@ function Show-AdComputerAuditGui {
         Write-UiLog ("Added {0} computer(s), skipped {1} duplicate(s)." -f $result.Added, $result.Skipped)
         Set-Status ("Queue: {0} computer(s)." -f $script:Queue.Count)
     }
-    function Drain-AuditLog {
-        if (-not $script:LogPath -or -not (Test-Path -LiteralPath $script:LogPath)) { return }
+    function Drain-WorkerLog {
+        param($Worker)
+        if (-not $Worker -or -not $Worker.LogPath -or -not (Test-Path -LiteralPath $Worker.LogPath)) { return }
         try {
-            $fs = [System.IO.File]::Open($script:LogPath, 'Open', 'Read', 'ReadWrite')
+            $fs = [System.IO.File]::Open($Worker.LogPath, 'Open', 'Read', 'ReadWrite')
             try {
-                [void]$fs.Seek($script:LogOffset, 'Begin')
+                [void]$fs.Seek([int]$Worker.LogOffset, 'Begin')
                 $sr = New-Object System.IO.StreamReader($fs)
                 $chunk = $sr.ReadToEnd()
-                $script:LogOffset = $fs.Position
+                $Worker.LogOffset = $fs.Position
                 $sr.Dispose()
             } finally { $fs.Dispose() }
             if ([string]::IsNullOrWhiteSpace($chunk)) { return }
+            $item = $Worker.Item
             foreach ($line in ($chunk -split "`r`n|`n")) {
                 if (-not $line) { continue }
                 $level = 'INFO'
                 if ($line -match 'WARNING|ERROR|failed|throw') { $level = 'WARN' }
-                Write-UiLog $line $level
+                Write-UiLog ("{0} | {1}" -f $item.Computer, $line) $level
                 if ($line -match '^Findings\s+Critical:\s+(\d+)\s+High:\s+(\d+)\s+Medium:\s+(\d+)\s+Low:\s+(\d+)\s+Info:\s+(\d+)') {
-                    if ($script:CurrentItem) {
-                        $script:CurrentItem.Critical = $Matches[1]
-                        $script:CurrentItem.High = $Matches[2]
-                        $script:CurrentItem.Medium = $Matches[3]
-                    }
+                    $item.Critical = $Matches[1]; $item.High = $Matches[2]; $item.Medium = $Matches[3]
                 }
                 if ($line -match '^Report:\s*(.+\.html)\s*$') {
                     $script:LastReport = $Matches[1].Trim()
-                    if ($script:CurrentItem) { $script:CurrentItem.Report = $script:LastReport }
+                    $item.Report = $script:LastReport
                     try { $script:LastFolder = [System.IO.Path]::GetDirectoryName($script:LastReport) } catch { }
                 }
             }
             Update-QueueGrid
         } catch { }
     }
-    function Complete-CurrentAudit {
-        param([int]$ExitCode)
-        if ($script:CompletingRun) { return }
-        $script:CompletingRun = $true
-        try {
-            Drain-AuditLog
-            $item = $script:CurrentItem
-            $outDir = $script:CurrentOutDir
-            $script:Proc = $null
-            $script:CurrentItem = $null
-            if ($item) {
-                if (-not $item.Report -and $outDir) {
-                    $html = Join-Path $outDir 'Report.html'
-                    if (Test-Path -LiteralPath $html) {
-                        $item.Report = $html
-                        $script:LastReport = $html
-                        $script:LastFolder = $outDir
-                    }
-                }
-                if ($script:CancelRequested) { $item.Status = 'Cancelled' }
-                elseif ($item.Report -and (Test-Path -LiteralPath $item.Report)) { $item.Status = 'Done' }
-                elseif ($ExitCode -eq 0) { $item.Status = 'Done' }
-                else {
-                    $item.Status = 'Failed'
-                    if (-not $item.Message) { $item.Message = "Exit code $ExitCode" }
-                }
-                Update-QueueGrid
-                if ($item.Status -eq 'Done' -and $chkOpen.Checked -and $item.Report -and (Test-Path -LiteralPath $item.Report)) {
-                    try { Start-Process -FilePath $item.Report } catch { }
+    function Complete-Worker {
+        param($Worker, [int]$ExitCode)
+        if (-not $Worker -or $Worker.Finished) { return }
+        $Worker.Finished = $true
+        try { Drain-WorkerLog $Worker } catch { }
+        $item = $Worker.Item
+        $outDir = $Worker.OutDir
+        try { [void]$script:Workers.Remove($Worker) } catch { }
+        if ($item) {
+            if (-not $item.Report -and $outDir) {
+                $html = Join-Path $outDir 'Report.html'
+                if (Test-Path -LiteralPath $html) {
+                    $item.Report = $html
+                    $script:LastReport = $html
+                    $script:LastFolder = $outDir
                 }
             }
-        } finally { $script:CompletingRun = $false }
-        if ($script:CancelRequested) {
-            foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $q.Status = 'Cancelled' } }
+            if ($script:CancelRequested) { $item.Status = 'Cancelled' }
+            elseif ($item.Report -and (Test-Path -LiteralPath $item.Report)) { $item.Status = 'Done' }
+            elseif ($ExitCode -eq 0) { $item.Status = 'Done' }
+            else {
+                $item.Status = 'Failed'
+                if (-not $item.Message) { $item.Message = "Exit code $ExitCode" }
+            }
             Update-QueueGrid
-            $btnRun.Enabled = $true
-            $btnCancel.Enabled = $false
-            $progress.Style = 'Continuous'
-            Set-Status 'Cancelled.'
-            Write-UiLog 'Queue cancelled.' 'WARN'
-            return
+            if ($item.Status -eq 'Done' -and $chkOpen.Checked -and $item.Report -and (Test-Path -LiteralPath $item.Report)) {
+                try { Start-Process -FilePath $item.Report } catch { }
+            }
         }
-        Start-NextQueuedAudit
     }
-    function Start-NextQueuedAudit {
-        if (Test-IsRunning) { return }
-        $next = $null
-        foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $next = $q; break } }
-        if (-not $next) {
-            $btnRun.Enabled = $true
-            $btnCancel.Enabled = $false
-            $progress.Style = 'Continuous'
-            if ($progress.Maximum -lt 1) { $progress.Maximum = 1 }
-            $progress.Value = $progress.Maximum
-            $done = @($script:Queue | Where-Object { $_.Status -eq 'Done' }).Count
-            $fail = @($script:Queue | Where-Object { $_.Status -eq 'Failed' }).Count
-            Set-Status ("Finished. Done: {0}. Failed: {1}." -f $done, $fail)
-            Write-UiLog 'Queue complete.' 'SUCCESS'
-            return
-        }
+    function Start-OneAuditProcess {
+        param($next)
         $self = Get-GuiScriptPath
         $exe = Get-WindowsPowerShellExe
         if (-not $self -or -not $exe) {
             Write-UiLog 'Windows PowerShell 5.1 or this script path was not found.' 'ERROR'
             $next.Status = 'Failed'
             Update-QueueGrid
-            Start-NextQueuedAudit
             return
         }
         $outRoot = $txtOut.Text.Trim()
@@ -1787,11 +1784,7 @@ function Show-AdComputerAuditGui {
         $out = Join-Path $outRoot ("ADComputerAudit_{0}_{1}" -f $short, $stamp)
         $log = Join-Path ([System.IO.Path]::GetTempPath()) ("adcomp-audit-{0}-{1}.log" -f $short, $stamp)
         try { [System.IO.File]::WriteAllText($log, '') } catch { }
-        $script:LogPath = $log
-        $script:LogOffset = 0
-        $script:CurrentOutDir = $out
         $script:LastFolder = $out
-        $script:CurrentItem = $next
         $next.Status = 'Running'
         $next.Message = ''
         Update-QueueGrid
@@ -1803,6 +1796,7 @@ function Show-AdComputerAuditGui {
         $arg.Add('-OutputPath'); $arg.Add($out)
         $arg.Add('-PasswordAgeThresholdDays'); $arg.Add([string][int]$numAge.Value)
         if ($chkDeep.Checked) { $arg.Add('-DeepAclScan') }
+        if ($chkFull.Checked) { $arg.Add('-FullAudit') }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
         $psi.Arguments = (ConvertTo-ProcessArgumentString $arg)
@@ -1814,17 +1808,63 @@ function Show-AdComputerAuditGui {
         try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($self) } catch { }
         try { $psi.EnvironmentVariables['ADCOMP_AUDIT_LOG'] = $log } catch { }
         Write-UiLog ("Starting {0}" -f $next.Computer)
-        Write-UiLog $psi.Arguments
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
         [void]$proc.Start()
-        $script:Proc = $proc
+        $script:Workers.Add([pscustomobject]@{
+                Proc = $proc; Item = $next; LogPath = $log; OutDir = $out; LogOffset = 0; Finished = $false
+            })
+        Write-UiLog ("{0} | Process Id {1}" -f $next.Computer, $proc.Id)
+    }
+    function Start-NextQueuedAudit {
+        if ($script:CancelRequested) {
+            if (-not (Test-IsRunning)) {
+                foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $q.Status = 'Cancelled' } }
+                Update-QueueGrid
+                $script:RunActive = $false
+                $btnRun.Enabled = $true
+                $btnCancel.Enabled = $false
+                $progress.Style = 'Continuous'
+                Set-Status 'Cancelled.'
+                Write-UiLog 'Queue cancelled.' 'WARN'
+            }
+            return
+        }
+        $max = 4
+        try { $max = [int]$numParallel.Value } catch { }
+        if ($max -lt 1) { $max = 1 }
+        if ($max -gt 8) { $max = 8 }
+        while ((Get-LiveWorkerCount) -lt $max) {
+            $next = $null
+            foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $next = $q; break } }
+            if (-not $next) { break }
+            try { Start-OneAuditProcess $next } catch {
+                Write-UiLog $_.Exception.Message 'ERROR'
+                $next.Status = 'Failed'
+                Update-QueueGrid
+            }
+        }
+        $live = Get-LiveWorkerCount
+        $queued = @($script:Queue | Where-Object { $_.Status -eq 'Queued' }).Count
+        $running = @($script:Queue | Where-Object { $_.Status -eq 'Running' }).Count
+        if ($live -eq 0 -and $queued -eq 0) {
+            $script:RunActive = $false
+            $btnRun.Enabled = $true
+            $btnCancel.Enabled = $false
+            $progress.Style = 'Continuous'
+            if ($progress.Maximum -lt 1) { $progress.Maximum = 1 }
+            $progress.Value = $progress.Maximum
+            $done = @($script:Queue | Where-Object { $_.Status -eq 'Done' }).Count
+            $fail = @($script:Queue | Where-Object { $_.Status -eq 'Failed' }).Count
+            Set-Status ("Finished. Done: {0}. Failed: {1}." -f $done, $fail)
+            Write-UiLog 'Queue complete.' 'SUCCESS'
+            return
+        }
         $btnRun.Enabled = $false
         $btnCancel.Enabled = $true
         $progress.Style = 'Marquee'
         $progress.MarqueeAnimationSpeed = 30
-        Set-Status ("Auditing {0} (PID {1})" -f $next.Computer, $proc.Id)
-        Write-UiLog ("Process Id {0}" -f $proc.Id)
+        Set-Status ("Auditing {0} in parallel, {1} queued..." -f $running, $queued)
     }
     function Start-QueuedAudit {
         if (Test-IsRunning) { return }
@@ -1837,6 +1877,8 @@ function Show-AdComputerAuditGui {
             return
         }
         $script:CancelRequested = $false
+        $script:RunActive = $true
+        $script:Workers = New-GuiList
         foreach ($q in $script:Queue) {
             if ($q.Status -ne 'Done') { $q.Status = 'Queued'; $q.Message = '' }
         }
@@ -1846,11 +1888,12 @@ function Show-AdComputerAuditGui {
     function Stop-QueuedAudit {
         $script:CancelRequested = $true
         if (-not (Test-IsRunning)) { return }
-        try {
-            Write-UiLog 'Cancelling current audit process...' 'WARN'
-            if ($script:Proc.Id -ne $PID) { $script:Proc.Kill() }
-            [void]$script:Proc.WaitForExit(8000)
-        } catch { Write-UiLog $_.Exception.Message 'ERROR' }
+        Write-UiLog 'Cancelling running audit process(es)...' 'WARN'
+        foreach ($w in @($script:Workers)) {
+            try {
+                if ($w.Proc -and -not $w.Proc.HasExited -and $w.Proc.Id -ne $PID) { $w.Proc.Kill() }
+            } catch { Write-UiLog $_.Exception.Message 'ERROR' }
+        }
     }
     function Open-SelectedReport {
         $items = Get-SelectedQueueItems
@@ -1925,12 +1968,15 @@ function Show-AdComputerAuditGui {
     $timer.Interval = 400
     $timer.Add_Tick({
         try {
-            Drain-AuditLog
-            if ($script:Proc -and $script:Proc.HasExited -and -not $script:CompletingRun) {
-                $code = 1
-                try { $code = $script:Proc.ExitCode } catch { }
-                Complete-CurrentAudit -ExitCode $code
+            foreach ($w in @($script:Workers)) {
+                try { Drain-WorkerLog $w } catch { }
+                if ($w.Proc -and $w.Proc.HasExited -and -not $w.Finished) {
+                    $code = 1
+                    try { $code = $w.Proc.ExitCode } catch { }
+                    Complete-Worker -Worker $w -ExitCode $code
+                }
             }
+            if ($script:RunActive) { Start-NextQueuedAudit }
         } catch { }
     })
     $timer.Start()
@@ -2005,8 +2051,10 @@ function Show-AdComputerAuditGui {
     $splitTop.Add_SizeChanged({ Set-SplitContainerLayout $splitTop })
     $form.Add_FormClosing({
         $timer.Stop()
-        if (Test-IsRunning -and $script:Proc.Id -ne $PID) {
-            try { $script:Proc.Kill() } catch { }
+        foreach ($w in @($script:Workers)) {
+            if ($w.Proc -and -not $w.Proc.HasExited -and $w.Proc.Id -ne $PID) {
+                try { $w.Proc.Kill() } catch { }
+            }
         }
     })
     $txtAdd.Add_LostFocus({
@@ -2067,6 +2115,7 @@ if ($SelfTest) {
     $src = Get-Content -LiteralPath $PSCommandPath -Raw
     if ($src -match '\.HostName\[0\]') { $failures.Add('DC HostName indexed as a character') }
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
+    if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -match 'exit \$p\.ExitCode') { $failures.Add('STA relaunch exits the host') }
     if ($src -match '\$splitTop\.Panel2MinSize = 220') { $failures.Add('Splitter mins set at construct') }
     $emptyFlat = @(ConvertTo-FlatObject @())
@@ -2168,7 +2217,7 @@ $script:RightsMap['00299570-246d-11d0-a768-00aa006e0529'] = 'Reset Password'
 $script:RightsMap['1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'] = 'Replicating Directory Changes'
 $script:RightsMap['1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'] = 'Replicating Directory Changes All'
 try {
-    if (-not $script:Ldap -and $RootDSE.schemaNamingContext) {
+    if ($FullAudit -and -not $script:Ldap -and $RootDSE.schemaNamingContext) {
         Get-ADObject -SearchBase $RootDSE.schemaNamingContext -LDAPFilter '(schemaIDGUID=*)' -Properties lDAPDisplayName, schemaIDGUID -ResultPageSize 1000 @AD |
             ForEach-Object {
                 $script:SchemaMap[([guid]$_.schemaIDGUID).ToString()] = $_.lDAPDisplayName
@@ -2208,7 +2257,7 @@ if (-not $CompSid) { throw "Computer '$Identity' was found but objectSid was emp
 
 $DCs = @()
 try {
-    if (-not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
+    if ($FullAudit -and -not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
 }
 catch { Write-Warning "Could not enumerate domain controllers: $($_.Exception.Message)" }
 if ($DCs.Count -eq 0) {
@@ -2384,89 +2433,111 @@ Invoke-AuditSection 'Computer account configuration' {
 
 Invoke-AuditSection 'Group memberships' {
     $cat = 'Group memberships'
-    $visited = @{}
-    $queue = New-Object System.Collections.Queue
-    $gcServer = $null
-    try { $gcServer = "$([string]@($Forest.GlobalCatalogs)[0]):3268" } catch { }
-
-    foreach ($dn in @($Computer.memberOf)) {
-        $queue.Enqueue([pscustomobject]@{ DN = $dn; Depth = 1; Parent = $Computer.Name; Note = 'memberOf' })
+    $directDns = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($dn in @(Get-LdapValueList $Computer.memberOf)) {
+        if ($dn) { [void]$directDns.Add([string]$dn) }
     }
     $pgSid = "$DomainSid-$($Computer.primaryGroupID)"
     try {
         $pg = Get-AuditGroup -Identity $pgSid
-        $queue.Enqueue([pscustomobject]@{ DN = $pg.DistinguishedName; Depth = 1; Parent = $Computer.Name; Note = 'primary group' })
+        $gsid = Get-SidString $pg.SID
+        $Ctx.Groups.Add([pscustomobject]@{
+                Name = $pg.Name; SID = $gsid; Scope = [string]$pg.GroupScope; Category = [string]$pg.GroupCategory
+                Depth = 1; Membership = 'Direct'; Via = 'primary group'; Path = "$($Computer.Name) > $($pg.Name)"
+                AdminCount = $pg.adminCount; DistinguishedName = $pg.DistinguishedName
+            })
+        if ($gsid) { [void]$Ctx.TokenSids.Add($gsid); [void]$Ctx.EffectiveSids.Add($gsid) }
+        if ($pg.DistinguishedName) { [void]$directDns.Add([string]$pg.DistinguishedName) }
     }
     catch { Write-Verbose "Primary group $pgSid not resolved." }
 
-    while ($queue.Count -gt 0) {
-        $item = $queue.Dequeue()
-        if ($visited.ContainsKey($item.DN)) { continue }
-        $visited[$item.DN] = $true
-
-        $g = $null
-        try { $g = Get-AuditGroup -Identity $item.DN -Properties @('memberOf', 'adminCount') }
-        catch {
-            if ($gcServer -and -not $script:Ldap) {
-                try {
-                    $gcParams = @{ Identity = $item.DN; Server = $gcServer; Properties = @('memberOf', 'adminCount') }
-                    if ($Credential) { $gcParams['Credential'] = $Credential }
-                    $g = Get-ADGroup @gcParams
-                }
-                catch { }
-            }
-        }
-        $path = "$($item.Parent) > $(Get-RdnValue $item.DN)"
-        if (-not $g) {
-            $Ctx.Groups.Add([pscustomobject]@{
-                    Name = (Get-RdnValue $item.DN); SID = ''; Scope = ''; Category = ''; Depth = $item.Depth
-                    Membership = 'Unresolved'; Via = $item.Note; Path = $path; AdminCount = ''; DistinguishedName = $item.DN
-                })
-            continue
-        }
-        $membership = 'Nested'
-        if ($item.Depth -eq 1) { $membership = 'Direct' }
-        $gsid = Get-SidString $g.SID
-        $Ctx.Groups.Add([pscustomobject]@{
-                Name              = $g.Name
-                SID               = $gsid
-                Scope             = [string]$g.GroupScope
-                Category          = [string]$g.GroupCategory
-                Depth             = $item.Depth
-                Membership        = $membership
-                Via               = $item.Note
-                Path              = $path
-                AdminCount        = $g.adminCount
-                DistinguishedName = $g.DistinguishedName
-            })
-        if ($gsid) {
-            [void]$Ctx.TokenSids.Add($gsid)
-            [void]$Ctx.EffectiveSids.Add($gsid)
-        }
-        foreach ($p in @(Get-LdapValueList $g.memberOf)) {
-            if ($p -and -not $visited.ContainsKey($p)) {
-                $queue.Enqueue([pscustomobject]@{ DN = $p; Depth = $item.Depth + 1; Parent = $path; Note = 'nested' })
-            }
-        }
-    }
-
-    # Cross-check with the in-chain matching rule (catches anything the walk missed).
+    $chainOk = $false
     try {
-        if ($script:Ldap) { throw 'skip-in-chain-adws' }
-        $chain = @(Get-ADGroup -LDAPFilter "(member:1.2.840.113556.1.4.1941:=$(ConvertTo-LdapFilterValue $DN))" @AD)
-        foreach ($cg in $chain) {
-            if (-not $Ctx.TokenSids.Contains($cg.SID.Value)) {
+        $escDn = ConvertTo-LdapFilterValue $DN
+        $chainFilter = "(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=$escDn))"
+        if ($script:Ldap) {
+            $chainRows = @(Search-Ldap $script:Ldap.RootDn $chainFilter @('name', 'sAMAccountName', 'objectSid', 'distinguishedName', 'adminCount', 'groupType') 0)
+            foreach ($h in $chainRows) {
+                $gdn = [string](Get-LdapHash $h 'distinguishedName')
+                $gsid = Get-SidString (Get-LdapHash $h 'objectSid')
+                if ($gsid -and $Ctx.TokenSids.Contains($gsid)) { continue }
+                $membership = 'Nested'
+                $via = 'in-chain query'
+                if ($gdn -and $directDns.Contains($gdn)) { $membership = 'Direct'; $via = 'memberOf' }
+                $gname = [string](Get-LdapHash $h 'name')
                 $Ctx.Groups.Add([pscustomobject]@{
-                        Name = $cg.Name; SID = $cg.SID.Value; Scope = [string]$cg.GroupScope; Category = [string]$cg.GroupCategory
-                        Depth = ''; Membership = 'Nested'; Via = 'in-chain query'; Path = '(found via LDAP_MATCHING_RULE_IN_CHAIN)'
-                        AdminCount = ''; DistinguishedName = $cg.DistinguishedName
+                        Name = $gname; SID = $gsid; Scope = 'Unknown'; Category = 'Security'
+                        Depth = $(if ($membership -eq 'Direct') { 1 } else { '' })
+                        Membership = $membership; Via = $via
+                        Path = $(if ($membership -eq 'Direct') { "$($Computer.Name) > $gname" } else { '(LDAP_MATCHING_RULE_IN_CHAIN)' })
+                        AdminCount = (Get-LdapHash $h 'adminCount'); DistinguishedName = $gdn
                     })
-                [void]$Ctx.TokenSids.Add($cg.SID.Value)
-                [void]$Ctx.EffectiveSids.Add($cg.SID.Value)
+                if ($gsid) { [void]$Ctx.TokenSids.Add($gsid); [void]$Ctx.EffectiveSids.Add($gsid) }
             }
+            $chainOk = $true
+        }
+        else {
+            $chain = @(Get-ADGroup -LDAPFilter $chainFilter -Properties adminCount @AD)
+            foreach ($cg in $chain) {
+                $gsid = Get-SidString $cg.SID
+                if ($gsid -and $Ctx.TokenSids.Contains($gsid)) { continue }
+                $gdn = [string]$cg.DistinguishedName
+                $membership = 'Nested'
+                $via = 'in-chain query'
+                if ($gdn -and $directDns.Contains($gdn)) { $membership = 'Direct'; $via = 'memberOf' }
+                $Ctx.Groups.Add([pscustomobject]@{
+                        Name = $cg.Name; SID = $gsid; Scope = [string]$cg.GroupScope; Category = [string]$cg.GroupCategory
+                        Depth = $(if ($membership -eq 'Direct') { 1 } else { '' })
+                        Membership = $membership; Via = $via
+                        Path = $(if ($membership -eq 'Direct') { "$($Computer.Name) > $($cg.Name)" } else { '(LDAP_MATCHING_RULE_IN_CHAIN)' })
+                        AdminCount = $cg.adminCount; DistinguishedName = $gdn
+                    })
+                if ($gsid) { [void]$Ctx.TokenSids.Add($gsid); [void]$Ctx.EffectiveSids.Add($gsid) }
+            }
+            $chainOk = $true
         }
     }
     catch { Write-Verbose "In-chain query failed: $($_.Exception.Message)" }
+
+    if (-not $chainOk) {
+        $visited = @{}
+        $queue = New-Object System.Collections.Queue
+        foreach ($dn in @($directDns)) {
+            $queue.Enqueue([pscustomobject]@{ DN = $dn; Depth = 1; Parent = $Computer.Name; Note = 'memberOf' })
+        }
+        while ($queue.Count -gt 0) {
+            $item = $queue.Dequeue()
+            if ($visited.ContainsKey($item.DN)) { continue }
+            $visited[$item.DN] = $true
+            $g = $null
+            try { $g = Get-AuditGroup -Identity $item.DN -Properties @('memberOf', 'adminCount') } catch { }
+            $path = "$($item.Parent) > $(Get-RdnValue $item.DN)"
+            if (-not $g) {
+                $Ctx.Groups.Add([pscustomobject]@{
+                        Name = (Get-RdnValue $item.DN); SID = ''; Scope = ''; Category = ''; Depth = $item.Depth
+                        Membership = 'Unresolved'; Via = $item.Note; Path = $path; AdminCount = ''; DistinguishedName = $item.DN
+                    })
+                continue
+            }
+            $gsid = Get-SidString $g.SID
+            if ($gsid -and $Ctx.TokenSids.Contains($gsid)) { continue }
+            $membership = 'Nested'
+            if ($item.Depth -eq 1) { $membership = 'Direct' }
+            $Ctx.Groups.Add([pscustomobject]@{
+                    Name = $g.Name; SID = $gsid; Scope = [string]$g.GroupScope; Category = [string]$g.GroupCategory
+                    Depth = $item.Depth; Membership = $membership; Via = $item.Note; Path = $path
+                    AdminCount = $g.adminCount; DistinguishedName = $g.DistinguishedName
+                })
+            if ($gsid) { [void]$Ctx.TokenSids.Add($gsid); [void]$Ctx.EffectiveSids.Add($gsid) }
+            if ($FullAudit) {
+                foreach ($p in @(Get-LdapValueList $g.memberOf)) {
+                    if ($p -and -not $visited.ContainsKey($p)) {
+                        $queue.Enqueue([pscustomobject]@{ DN = $p; Depth = $item.Depth + 1; Parent = $path; Note = 'nested' })
+                    }
+                }
+            }
+        }
+    }
 
     $script:Data['Group memberships'] = $Ctx.Groups
     $direct = @($Ctx.Groups | Where-Object { $_.Membership -eq 'Direct' }).Count
@@ -2629,8 +2700,10 @@ Invoke-AuditSection 'Rights held by the computer (candidate delegated permission
     $domainDN = $Domain.DistinguishedName
 
     $targets = New-Object System.Collections.Generic.List[object]
-    $targets.Add([pscustomobject]@{ DN = $domainDN; Context = 'Domain'; Label = "Domain root ($($Domain.DNSRoot))"; Tier0 = $true })
-    $targets.Add([pscustomobject]@{ DN = "CN=AdminSDHolder,CN=System,$domainDN"; Context = 'Generic'; Label = 'AdminSDHolder'; Tier0 = $true })
+    if ($FullAudit -or $DeepAclScan) {
+        $targets.Add([pscustomobject]@{ DN = $domainDN; Context = 'Domain'; Label = "Domain root ($($Domain.DNSRoot))"; Tier0 = $true })
+        $targets.Add([pscustomobject]@{ DN = "CN=AdminSDHolder,CN=System,$domainDN"; Context = 'Generic'; Label = 'AdminSDHolder'; Tier0 = $true })
+    }
     $comma = $DN.IndexOf(',')
     if ($comma -gt 0) {
         $targets.Add([pscustomobject]@{ DN = $DN.Substring($comma + 1); Context = 'Container'; Label = 'Computer OU / container'; Tier0 = $false })
@@ -2800,7 +2873,7 @@ Invoke-AuditSection 'Kerberos delegation' {
 
     # Inbound constrained: accounts allowed to delegate to services on THIS host
     try {
-        if ($script:Ldap) { throw 'skip-inbound-constrained-adws' }
+        if ($script:Ldap -or -not $FullAudit) { throw 'skip-inbound-constrained-adws' }
         $short = ConvertTo-LdapFilterValue $Computer.Name
         $filter = "(msDS-AllowedToDelegateTo=*/$short*)"
         if ($Computer.dNSHostName) { $filter = "(|$filter(msDS-AllowedToDelegateTo=*/$(ConvertTo-LdapFilterValue $Computer.dNSHostName)*))" }
@@ -2830,8 +2903,8 @@ Invoke-AuditSection 'Kerberos delegation' {
 Invoke-AuditSection 'Managed service account permissions' {
     $cat = 'gMSA permissions'
     $rows = New-Object System.Collections.Generic.List[object]
-    if ($script:Ldap) {
-        Add-Finding $cat 'Info' 'gMSA scan skipped (LDAP mode; domain-wide ADWS query not used)' 'Re-run with a working ADWS session or -DeepAclScan from a host that can use the ActiveDirectory module.' ''
+    if ($script:Ldap -or -not $FullAudit) {
+        Add-Finding $cat 'Info' 'gMSA scan skipped (use -FullAudit with ADWS for a domain-wide gMSA check)' '' ''
         return
     }
     $classes = @('msDS-GroupManagedServiceAccount', 'msDS-ManagedServiceAccount', 'msDS-DelegatedManagedServiceAccount') |
@@ -2995,8 +3068,8 @@ Invoke-AuditSection 'Kerberos encryption' {
 Invoke-AuditSection 'Domain trusts' {
     $cat = 'Domain trusts'
     $rows = New-Object System.Collections.Generic.List[object]
-    if ($script:Ldap) {
-        Add-Finding $cat 'Info' 'Trust scan skipped (LDAP mode)' 'Get-ADTrust needs the ActiveDirectory module and ADWS.' ''
+    if ($script:Ldap -or -not $FullAudit) {
+        Add-Finding $cat 'Info' 'Trust scan skipped (use -FullAudit with ADWS)' '' ''
         return
     }
     $trusts = @(Get-ADTrust -Filter * @AD)
@@ -3055,6 +3128,10 @@ Invoke-AuditSection 'Domain trusts' {
 
 Invoke-AuditSection 'Machine account quota' {
     $cat = 'Machine account quota'
+    if (-not $FullAudit) {
+        Add-Finding $cat 'Info' 'Machine-quota fan-out skipped (use -FullAudit)' '' ''
+        return
+    }
     $maq = 10
     try {
         $domObj = Get-AuditAdObject -Identity $Domain.DistinguishedName -Properties @('ms-DS-MachineAccountQuota', 'distinguishedName', 'name')
@@ -3354,8 +3431,8 @@ if ($IncludeAuthenticationEvents) {
 Invoke-AuditSection 'Directory modifications (replication metadata)' {
     $cat = 'Directory modifications'
     $rows = New-Object System.Collections.Generic.List[object]
-    if ($script:Ldap) {
-        Add-Finding $cat 'Info' 'Replication metadata skipped (LDAP mode)' 'Get-ADReplicationAttributeMetadata needs the ActiveDirectory module and ADWS.' ''
+    if ($script:Ldap -or -not $FullAudit) {
+        Add-Finding $cat 'Info' 'Replication metadata skipped (use -FullAudit with ADWS)' '' ''
         return
     }
     $attrs = @($SensitiveReplAttributes | Where-Object { $SchemaAttributes.Contains($_) })

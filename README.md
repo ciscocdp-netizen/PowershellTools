@@ -13,7 +13,7 @@ Collection of Windows administration scripts.
 .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName APP01 -Server dc01.contoso.com
 ```
 
-`-DeepAclScan` adds domain-wide GPO / MSA / DC / privileged-group ACL and outbound RBCD searches (slow). The GUI is in this same file; do not copy a second `.Gui.ps1`.
+Default coverage is the computer object, its OU ACL, memberships, and Kerberos delegation. The GUI runs several accounts at once (default 4). `-FullAudit` adds schema, trusts, gMSA, and replication metadata. `-DeepAclScan` adds domain-wide GPO / MSA / DC ACL searches.
 
 ## Server inventory report
 
