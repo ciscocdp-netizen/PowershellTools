@@ -180,7 +180,7 @@ $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
 $script:AuditComputer = ''
-$script:GuiVersion = '1.6'
+$script:GuiVersion = '1.7'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -548,6 +548,72 @@ function Search-Ldap {
     }
     if ($out.Count -eq 0) { return [object[]]@() }
     return $out.ToArray()
+}
+function Get-ObjectClassName {
+    param($Value)
+    $list = @(Get-LdapValueList $Value)
+    if ($list.Count -eq 0) { return '' }
+    return [string]$list[$list.Count - 1]
+}
+function Get-DirectoryProperty {
+    param($Object, [string]$Name)
+    if ($null -eq $Object -or -not $Name) { return $null }
+    if ($Object -is [hashtable] -or $Object -is [System.Collections.IDictionary]) {
+        return Get-LdapHash $Object $Name
+    }
+    try {
+        $p = $Object.PSObject.Properties[$Name]
+        if ($p) { return $p.Value }
+    } catch { }
+    try { return $Object.$Name } catch { return $null }
+}
+function ConvertTo-AuditDirectoryObject {
+    param($Row)
+    if ($null -eq $Row) { return $null }
+    $dn = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'distinguishedName'))
+    if (-not $dn) { $dn = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'DistinguishedName')) }
+    $name = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'name'))
+    if (-not $name) { $name = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'Name')) }
+    $disp = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'displayName'))
+    if (-not $name) { $name = $disp }
+    return [pscustomobject]@{
+        DistinguishedName = $dn
+        Name              = $name
+        displayName       = $disp
+        ObjectClass       = (Get-ObjectClassName (Get-DirectoryProperty $Row 'objectClass'))
+        adminCount        = (Get-DirectoryProperty $Row 'adminCount')
+        dNSHostName       = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'dNSHostName'))
+        sAMAccountName    = [string](Get-FirstTextValue (Get-DirectoryProperty $Row 'sAMAccountName'))
+        userAccountControl = (Get-DirectoryProperty $Row 'userAccountControl')
+        nTSecurityDescriptor = (Get-DirectoryProperty $Row 'nTSecurityDescriptor')
+        'msDS-AllowedToActOnBehalfOfOtherIdentity' = (Get-DirectoryProperty $Row 'msDS-AllowedToActOnBehalfOfOtherIdentity')
+        'msDS-AllowedToDelegateTo' = (Get-DirectoryProperty $Row 'msDS-AllowedToDelegateTo')
+    }
+}
+function Search-AuditDirectoryInto {
+    param([string]$Base, [string]$LdapFilter, [string[]]$Properties, $Target, [int]$Limit = 0, [string]$Scope = 'Subtree')
+    if ($null -eq $Target) { return }
+    $props = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($Properties)) { if ($p) { $props.Add($p) } }
+    foreach ($need in @('distinguishedName', 'name', 'objectClass')) {
+        $found = $false
+        foreach ($p in $props) { if ($p -ieq $need) { $found = $true; break } }
+        if (-not $found) { $props.Add($need) }
+    }
+    $propArr = $props.ToArray()
+    $rows = @()
+    if ($script:Ldap) {
+        $rows = @(Search-Ldap $Base $LdapFilter $propArr $Limit $Scope)
+    }
+    else {
+        $p = @{ LDAPFilter = $LdapFilter; Properties = $propArr; ErrorAction = 'Stop'; ResultPageSize = 200 }
+        if ($Base) { $p['SearchBase'] = $Base }
+        $rows = @(Get-ADObject @p @AD)
+    }
+    foreach ($r in $rows) {
+        $o = ConvertTo-AuditDirectoryObject $r
+        if ($o -and $o.DistinguishedName) { [void]$Target.Add($o) }
+    }
 }
 function Get-LdapHash {
     param($Hash, [string]$Name)
@@ -1258,7 +1324,17 @@ function New-CumulativeAuditReport {
     [void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>AD computer audit ($n computers)</title>$css</head><body>")
     [void]$sb.Append("<h1>AD computer security audit ($n computers)</h1>")
     [void]$sb.Append("<div class='meta'><div><b>GeneratedAt:</b> $(& $htmlEnc ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')))</div>")
-    [void]$sb.Append("<div><b>Computers:</b> $n</div></div><div class='summary'>")
+    $deepOn = 0
+    $deepRows = $null
+    if ($sections.ContainsKey('Deep ACL scan')) { $deepRows = $sections['Deep ACL scan'] }
+    if ($deepRows) {
+        foreach ($dr in $deepRows) {
+            $en = [string]$dr.Enabled
+            if ($en -eq 'True' -or $en -eq 'true' -or $en -eq '1') { $deepOn = $deepOn + 1 }
+        }
+    }
+    [void]$sb.Append("<div><b>Computers:</b> $n</div>")
+    [void]$sb.Append("<div><b>DeepAclScan:</b> $deepOn of $n computers</div></div><div class='summary'>")
     foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
     [void]$sb.Append('</div>')
     [void]$sb.Append('<h2>Computers</h2>')
@@ -1270,10 +1346,27 @@ function New-CumulativeAuditReport {
             })
     }
     [void]$sb.Append((Get-AuditHtmlFragment $compView))
+    $secKeys = New-Object System.Collections.ArrayList
+    $secSeen = @{}
+    foreach ($pref in @('Deep ACL scan', 'ACL rights held by the computer', 'ACL who controls the computer')) {
+        if ($sections.ContainsKey($pref)) { [void]$secKeys.Add($pref); $secSeen[$pref] = $true }
+    }
+    foreach ($key in @($sections.Keys | Sort-Object)) {
+        if (-not $secSeen.ContainsKey($key)) { [void]$secKeys.Add($key); $secSeen[$key] = $true }
+    }
+    $early = @{ 'Deep ACL scan' = $true; 'ACL rights held by the computer' = $true }
+    foreach ($key in $secKeys) {
+        if (-not $early.ContainsKey([string]$key)) { continue }
+        $flat = @(ConvertTo-FlatObject $sections[$key])
+        [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
+        if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
+        $asList = ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 8)
+        [void]$sb.Append((Get-AuditHtmlFragment $flat -AsList:$asList))
+    }
     [void]$sb.Append('<h2>Findings</h2>')
     [void]$sb.Append((Get-AuditHtmlFragment $sorted))
-    $secKeys = @($sections.Keys | Sort-Object)
     foreach ($key in $secKeys) {
+        if ($early.ContainsKey([string]$key)) { continue }
         $flat = @(ConvertTo-FlatObject $sections[$key])
         [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
         if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
@@ -2560,7 +2653,12 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
-    if ($src -notmatch "GuiVersion = '1.6'") { $failures.Add('GUI version is not 1.6') }
+    if ($src -notmatch "GuiVersion = '1.7'") { $failures.Add('GUI version is not 1.7') }
+    if ($src -match 'DeepAclScan -and -not \$script:Ldap') { $failures.Add('Deep ACL still skips LDAP') }
+    if ($src -notmatch 'Search-AuditDirectoryInto') { $failures.Add('Directory search helper missing') }
+    if ($src -notmatch 'Deep ACL scan completed') { $failures.Add('Deep ACL completion finding missing') }
+    $clsName = Get-ObjectClassName @('top', 'organizationalUnit')
+    if ($clsName -ne 'organizationalUnit') { $failures.Add('Get-ObjectClassName last class') }
     if ($src -match 'GuiDeepAcl -or \$script:GuiFullAudit\) \{ \$max = 1 \}') { $failures.Add('Deep ACL still forces serial workers') }
     if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
     if ($src -match '@\(\$script:Workers\)') { $failures.Add('Workers still enumerated with @()') }
@@ -2770,10 +2868,25 @@ if (-not $CompSid) { $CompSid = Get-SidString $Computer.objectSid }
 if (-not $CompSid) { throw "Computer '$Identity' was found but objectSid was empty." }
 
 $DCs = @()
-try {
-    if (($FullAudit -or $DeepAclScan) -and -not $script:Ldap) { $DCs = @(Get-ADDomainController -Filter * @AD) }
+if ($FullAudit -or $DeepAclScan) {
+    $dcRows = New-Object System.Collections.ArrayList
+    try {
+        Search-AuditDirectoryInto -Base $Domain.DistinguishedName -LdapFilter '(&(objectCategory=computer)(userAccountControl:1.2.840.113556.1.4.803:=8192))' -Properties @('name', 'dNSHostName', 'distinguishedName', 'userAccountControl') -Target $dcRows
+        foreach ($d in $dcRows) {
+            $uacDc = 0
+            try { $uacDc = [long]$d.userAccountControl } catch { $uacDc = 0 }
+            $hostName = [string]$d.dNSHostName
+            if (-not $hostName) { $hostName = [string]$d.Name }
+            $DCs += [pscustomobject]@{
+                HostName         = $hostName
+                Name             = [string]$d.Name
+                ComputerObjectDN = [string]$d.DistinguishedName
+                IsReadOnly       = [bool]($uacDc -band 0x04000000)
+            }
+        }
+    }
+    catch { Write-Warning "Could not enumerate domain controllers: $($_.Exception.Message)" }
 }
-catch { Write-Warning "Could not enumerate domain controllers: $($_.Exception.Message)" }
 if ($DCs.Count -eq 0) {
     $shortDc = ($Server -split '\.')[0]
     $DCs = @([pscustomobject]@{ HostName = $Server; Name = $shortDc; ComputerObjectDN = ''; IsReadOnly = $false })
@@ -2892,6 +3005,8 @@ Invoke-AuditSection 'Computer account configuration' {
         LegacyLapsExpiry       = $lapsLegacy
         WindowsLapsExpiry      = $lapsWindows
         Description            = $Computer.description
+        DeepAclScan            = [bool]$DeepAclScan
+        DirectoryTransport     = $(if ($script:Ldap) { 'LDAP' } else { 'ADWS' })
     }
 
     if (-not $Computer.Enabled) {
@@ -3240,10 +3355,8 @@ Invoke-AuditSection 'Rights held by the computer (candidate delegated permission
         }
         foreach ($pn in $PrivilegedNames.Keys) {
             try {
-                if (-not $script:Ldap) {
-                    $pg = Get-ADGroup -Filter "Name -eq '$pn'" @AD | Select-Object -First 1
-                    if ($pg) { $targets.Add([pscustomobject]@{ DN = $pg.DistinguishedName; Context = 'PrivilegedGroup'; Label = "Group $($pg.Name)"; Tier0 = ($PrivilegedNames[$pn] -eq 'Critical') }) }
-                }
+                $pg = Get-AuditGroup -Identity $pn
+                if ($pg) { $targets.Add([pscustomobject]@{ DN = $pg.DistinguishedName; Context = 'PrivilegedGroup'; Label = "Group $($pg.Name)"; Tier0 = ($PrivilegedNames[$pn] -eq 'Critical') }) }
             }
             catch { }
         }
@@ -3256,18 +3369,20 @@ Invoke-AuditSection 'Rights held by the computer (candidate delegated permission
             catch { }
         }
         try {
-            if (-not $script:Ldap) {
-                Get-ADObject -SearchBase "CN=Policies,CN=System,$domainDN" -LDAPFilter '(objectClass=groupPolicyContainer)' -Properties displayName @AD |
-                    ForEach-Object {
-                        $targets.Add([pscustomobject]@{ DN = $_.DistinguishedName; Context = 'Generic'; Label = "GPO $($_.displayName)"; Tier0 = $tier0Gpos.ContainsKey(([string]$_.Name).ToUpper()) })
-                    }
+            $gpoRows = New-Object System.Collections.ArrayList
+            Search-AuditDirectoryInto -Base "CN=Policies,CN=System,$domainDN" -LdapFilter '(objectClass=groupPolicyContainer)' -Properties @('displayName', 'name', 'distinguishedName') -Target $gpoRows
+            foreach ($gpo in $gpoRows) {
+                $gpoName = [string]$gpo.displayName
+                if (-not $gpoName) { $gpoName = [string]$gpo.Name }
+                $targets.Add([pscustomobject]@{ DN = $gpo.DistinguishedName; Context = 'Generic'; Label = "GPO $gpoName"; Tier0 = $tier0Gpos.ContainsKey(([string]$gpo.Name).ToUpper()) })
             }
         }
         catch { }
         try {
-            if (-not $script:Ldap) {
-                Get-ADObject -LDAPFilter '(|(objectClass=msDS-GroupManagedServiceAccount)(objectClass=msDS-ManagedServiceAccount))' @AD |
-                    ForEach-Object { $targets.Add([pscustomobject]@{ DN = $_.DistinguishedName; Context = 'ServiceAccount'; Label = "Service account $($_.Name)"; Tier0 = $false }) }
+            $msaRows = New-Object System.Collections.ArrayList
+            Search-AuditDirectoryInto -Base $domainDN -LdapFilter '(|(objectClass=msDS-GroupManagedServiceAccount)(objectClass=msDS-ManagedServiceAccount))' -Properties @('name', 'distinguishedName') -Target $msaRows
+            foreach ($msa in $msaRows) {
+                $targets.Add([pscustomobject]@{ DN = $msa.DistinguishedName; Context = 'ServiceAccount'; Label = "Service account $($msa.Name)"; Tier0 = $false })
             }
         }
         catch { }
@@ -3283,49 +3398,119 @@ Invoke-AuditSection 'Rights held by the computer (candidate delegated permission
         catch { Write-Verbose "ACL read failed for $($t.DN): $($_.Exception.Message)" }
     }
 
-    if ($DeepAclScan -and -not $script:Ldap) {
-        Write-Host '    Deep ACL scan: OUs, containers, GPOs and adminCount=1 objects (may take a while)...' -ForegroundColor DarkGray
-        Write-FileLog 'Deep ACL scan starting (OU/container/GPO/adminCount=1)'
-        $deep = $null
+    $transport = 'ADWS'
+    if ($script:Ldap) { $transport = 'LDAP' }
+    $deepStatus = 'Skipped'
+    $deepDetail = 'Deep ACL scan was not requested.'
+    $deepReturned = 0
+    $deepTested = 0
+    $ouCount = 0
+    $containerCount = 0
+    $gpoCount = 0
+    $adminCountN = 0
+    $dcCount = 0
+    $msaCount = 0
+    $privCount = 0
+    foreach ($t in $targets) {
+        if (-not $t) { continue }
+        if ($t.Context -eq 'Computer') { $dcCount = $dcCount + 1 }
+        elseif ($t.Context -eq 'PrivilegedGroup') { $privCount = $privCount + 1 }
+        elseif ($t.Context -eq 'ServiceAccount') { $msaCount = $msaCount + 1 }
+        elseif ([string]$t.Label -like 'GPO *') { $gpoCount = $gpoCount + 1 }
+    }
+    if ($DeepAclScan) {
+        Write-Host ("    Deep ACL scan via {0}: OUs, containers, GPOs and adminCount=1 objects (may take a while)..." -f $transport) -ForegroundColor DarkGray
+        Write-FileLog ("Deep ACL scan starting via {0} (OU/container/GPO/adminCount=1)" -f $transport)
+        $deep = New-Object System.Collections.ArrayList
         $deepOk = $false
+        $deepErr = ''
         for ($attempt = 1; $attempt -le 4; $attempt++) {
             try {
                 if ($attempt -gt 1) { Start-Sleep -Seconds (2 * $attempt) }
-                $deep = @(Get-ADObject -LDAPFilter '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=groupPolicyContainer)(adminCount=1))' -Properties nTSecurityDescriptor, objectClass, adminCount -ResultPageSize 200 @AD)
+                $deep = New-Object System.Collections.ArrayList
+                Search-AuditDirectoryInto -Base $domainDN -LdapFilter '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=groupPolicyContainer)(adminCount=1))' -Properties @('nTSecurityDescriptor', 'objectClass', 'adminCount', 'name', 'distinguishedName') -Target $deep
                 $deepOk = $true
                 break
             }
             catch {
-                Write-Warning ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $_.Exception.Message)
-                Write-FileLog ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $_.Exception.Message)
+                $deepErr = $_.Exception.Message
+                Write-Warning ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $deepErr)
+                Write-FileLog ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $deepErr)
             }
         }
+        $deepReturned = 0
+        try { $deepReturned = [int]$deep.Count } catch { $deepReturned = 0 }
         if (-not $deepOk) {
-            Add-Finding $cat 'Info' 'Deep ACL domain-wide query failed' 'ADWS did not return OU/container/GPO/adminCount=1 objects after retries.' 'Re-run this computer, or lower Parallel audits if several Deep ACL scans hit the DC at once.'
+            $deepStatus = 'Failed'
+            $deepDetail = "Domain-wide OU/container/GPO/adminCount=1 query failed over $transport after retries. $deepErr"
+            Add-Finding $cat 'High' "Deep ACL scan failed ($transport)" $deepDetail 'Re-run this computer, or lower Parallel audits if several Deep ACL scans hit the DC at once.'
         }
         else {
-            Write-FileLog ("Deep ACL query returned {0} object(s)" -f $deep.Count)
-            foreach ($o in $deep) {
+            $deepStatus = 'Completed'
+            Write-FileLog ("Deep ACL query returned {0} object(s) via {1}" -f $deepReturned, $transport)
+            $ouCount = 0; $containerCount = 0; $gpoCount = 0; $adminCountN = 0
+            $di = 0
+            $dmax = $deepReturned
+            while ($di -lt $dmax) {
+                $o = $deep[$di]
+                $di = $di + 1
+                if ($null -eq $o -or -not $o.DistinguishedName) { continue }
+                $cls = Get-ObjectClassName $o.ObjectClass
+                if ($cls -eq 'organizationalUnit') { $ouCount = $ouCount + 1 }
+                elseif ($cls -eq 'container') { $containerCount = $containerCount + 1 }
+                elseif ($cls -eq 'groupPolicyContainer') { $gpoCount = $gpoCount + 1 }
+                $isAdmin = $false
+                try { if ([int]$o.adminCount -eq 1) { $isAdmin = $true; $adminCountN = $adminCountN + 1 } } catch { }
                 if ($done.ContainsKey($o.DistinguishedName)) { continue }
                 $done[$o.DistinguishedName] = $true
-                $cls = [string]$o.ObjectClass
                 $context = 'Generic'
                 if ($cls -eq 'organizationalUnit' -or $cls -eq 'container') { $context = 'Container' }
-                elseif ($cls -eq 'group' -and $o.adminCount -eq 1) { $context = 'PrivilegedGroup' }
+                elseif ($cls -eq 'group' -and $isAdmin) { $context = 'PrivilegedGroup' }
                 elseif ($cls -eq 'computer') { $context = 'Computer' }
-                Test-OutboundAcl -Object $o -Context $context -Label "$cls $($o.Name)" -Tier0:($o.adminCount -eq 1) -Rows $rows
+                $deepTested = $deepTested + 1
+                Test-OutboundAcl -Object $o -Context $context -Label "$cls $($o.Name)" -Tier0:$isAdmin -Rows $rows
             }
+            $deepDetail = ("Tested {0} extra objects ({1} OUs, {2} containers, {3} GPOs, {4} adminCount=1) plus explicit Domain root, AdminSDHolder, DC OU, DC computer objects, privileged groups and MSAs." -f $deepTested, $ouCount, $containerCount, $gpoCount, $adminCountN)
         }
     }
 
+    $hitCount = 0
+    try { $hitCount = [int]$rows.Count } catch { $hitCount = 0 }
+    $script:Data['Deep ACL scan'] = @([pscustomobject]@{
+            Computer         = [string]$script:AuditComputer
+            Enabled          = [bool]$DeepAclScan
+            Transport        = $transport
+            QueryStatus      = $deepStatus
+            ObjectsReturned  = $deepReturned
+            ObjectsTested    = $deepTested
+            Hits             = $hitCount
+            OUs              = $ouCount
+            Containers       = $containerCount
+            GPOs             = $gpoCount
+            AdminCount       = $adminCountN
+            DCs              = $dcCount
+            MSAs             = $msaCount
+            PrivilegedGroups = $privCount
+            Detail           = $deepDetail
+        })
+    if ($DeepAclScan -and $deepStatus -eq 'Completed') {
+        Add-Finding $cat 'Info' ("Deep ACL scan completed ({0})" -f $transport) ("{0} Dangerous outbound ACEs: {1}." -f $deepDetail, $hitCount) ''
+    }
+
+    if ($hitCount -eq 0) {
+        $rows.Add([pscustomobject]@{ Target = '(none)'; TargetDN = ''; Via = ''; Rights = 'No dangerous outbound ACEs'; Severity = 'Info'; Scope = $deepDetail })
+    }
     $script:Data['ACL - rights held by the computer'] = $rows
     foreach ($row in $rows) {
+        if ([string]$row.Target -eq '(none)') { continue }
         Add-Finding $cat $row.Severity "Computer holds '$($row.Rights)' on $($row.Target)" "Via: $($row.Via). Scope: $($row.Scope). DN: $($row.TargetDN)" 'Anyone with SYSTEM on this computer inherits these rights. Remove the delegation or treat the computer at the same tier as the target.'
     }
-    if ($rows.Count -eq 0) {
-        $scope = 'Tier 0 objects, GPOs and service accounts'
-        if ($DeepAclScan) { $scope = "$scope plus all OUs, containers and adminCount=1 objects" }
-        Add-Finding $cat 'Info' 'No dangerous outbound permissions found' "Scanned: $scope." 'Use -DeepAclScan for broader coverage.'
+    if ($hitCount -eq 0) {
+        $scope = 'the computer OU'
+        if ($FullAudit -or $DeepAclScan) { $scope = 'Domain root, AdminSDHolder, and the computer OU' }
+        if ($DeepAclScan) { $scope = "$scope plus GPOs, MSAs, DC objects, privileged groups, OUs, containers and adminCount=1 objects ($transport)" }
+        else { $scope = "$scope. Check Deep ACL scan for domain-wide GPO/OU/adminCount coverage." }
+        Add-Finding $cat 'Info' 'No dangerous outbound permissions found' "Scanned: $scope." $(if ($DeepAclScan) { '' } else { 'Check Deep ACL scan in the GUI or pass -DeepAclScan for broader coverage.' })
     }
 }
 
@@ -3388,8 +3573,9 @@ Invoke-AuditSection 'Kerberos delegation' {
 
     # Outbound RBCD: other objects that trust THIS computer (domain-wide; optional)
     try {
-        if (-not $DeepAclScan -or $script:Ldap) { throw 'skip-outbound-rbcd' }
-        $rbcdTargets = @(Get-ADObject -LDAPFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -Properties 'msDS-AllowedToActOnBehalfOfOtherIdentity', dNSHostName @AD)
+        if (-not $DeepAclScan) { throw 'skip-outbound-rbcd' }
+        $rbcdTargets = New-Object System.Collections.ArrayList
+        Search-AuditDirectoryInto -Base $Domain.DistinguishedName -LdapFilter '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' -Properties @('msDS-AllowedToActOnBehalfOfOtherIdentity', 'dNSHostName', 'name', 'distinguishedName') -Target $rbcdTargets
         foreach ($t in $rbcdTargets) {
             if ($t.DistinguishedName -eq $DN) { continue }
             $tsd = ConvertTo-ADSecurity $t.'msDS-AllowedToActOnBehalfOfOtherIdentity'
@@ -4098,6 +4284,8 @@ $meta = [ordered]@{
     DomainController    = [string]$Server
     GeneratedAt         = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
     RunAs               = $runAs
+    DirectoryTransport  = $(if ($script:Ldap) { 'LDAP' } else { 'ADWS' })
+    DeepAclScan         = [string][bool]$DeepAclScan
     Options             = ("EventDays={0}; CertTemplates={1}; AuthEvents={2}; ChangeEvents={3}; DeepAclScan={4}; TargetServers={5}" -f $EventDays, [bool]$IncludeCertificateTemplates, [bool]$IncludeAuthenticationEvents, [bool]$IncludeDirectoryChangeEvents, [bool]$DeepAclScan, (@($TargetServers) -join ','))
 }
 
@@ -4114,10 +4302,32 @@ try {
     [void]$sb.Append("</div><div class='summary'>")
     foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
     [void]$sb.Append('</div>')
+    $dataKeys = New-Object System.Collections.ArrayList
+    $dataSeen = @{}
+    foreach ($pref in @('Deep ACL scan', 'ACL - rights held by the computer', 'ACL - who controls the computer')) {
+        if ($script:Data.Contains($pref)) { [void]$dataKeys.Add($pref); $dataSeen[$pref] = $true }
+    }
+    foreach ($key in @($script:Data.Keys)) {
+        if (-not $dataSeen.ContainsKey($key)) { [void]$dataKeys.Add($key); $dataSeen[$key] = $true }
+    }
+    $early = @{ 'Deep ACL scan' = $true; 'ACL - rights held by the computer' = $true }
+    foreach ($key in $dataKeys) {
+        if (-not $early.ContainsKey([string]$key)) { continue }
+        try {
+            $flat = @(ConvertTo-FlatObject $script:Data[$key])
+            [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
+            if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
+            $asList = ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 8)
+            [void]$sb.Append((Get-AuditHtmlFragment $flat -AsList:$asList))
+        }
+        catch {
+            [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2><p class='muted'>Section could not be rendered: $(& $htmlEnc $_.Exception.Message)</p>")
+        }
+    }
     [void]$sb.Append('<h2>Findings</h2>')
     [void]$sb.Append((Get-AuditHtmlFragment $sortedFindings))
-    $dataKeys = @($script:Data.Keys)
     foreach ($key in $dataKeys) {
+        if ($early.ContainsKey([string]$key)) { continue }
         try {
             $flat = @(ConvertTo-FlatObject $script:Data[$key])
             [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
