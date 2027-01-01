@@ -180,7 +180,7 @@ $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
 $script:AuditComputer = ''
-$script:GuiVersion = '1.4'
+$script:GuiVersion = '1.5'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -2124,7 +2124,6 @@ function Show-AdComputerAuditGui {
         } catch { }
         if ($max -lt 1) { $max = 1 }
         if ($max -gt 8) { $max = 8 }
-        if ($script:GuiDeepAcl -or $script:GuiFullAudit) { $max = 1 }
         while ((Get-LiveWorkerCount) -lt $max) {
             $next = $null
             foreach ($q in $script:Queue) { if ($q.Status -eq 'Queued') { $next = $q; break } }
@@ -2162,7 +2161,7 @@ function Show-AdComputerAuditGui {
         $btnCancel.Enabled = $true
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         $progress.MarqueeAnimationSpeed = 30
-        Set-Status ("Auditing {0} in parallel, {1} queued..." -f $running, $queued)
+        Set-Status ("Running {0} of {1}, {2} queued..." -f $running, $max, $queued)
     }
     function Start-QueuedAudit {
         if (Test-IsRunning) { return }
@@ -2190,9 +2189,6 @@ function Show-AdComputerAuditGui {
             $script:LastFolder = $script:RunFolder
             Write-UiLog ("Run folder: {0}" -f $script:RunFolder)
             Write-UiLog ("Options: DeepAclScan={0} FullAudit={1}" -f $script:GuiDeepAcl, $script:GuiFullAudit)
-            if ($script:GuiDeepAcl -or $script:GuiFullAudit) {
-                Write-UiLog 'Deep ACL / Full audit is on: computers run one at a time so the domain-wide scan is not skipped.' 'WARN'
-            }
             foreach ($q in $script:Queue) {
                 if ([string]$q.Status -ne 'Done') {
                     $q.Status = 'Queued'
@@ -2458,7 +2454,8 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
-    if ($src -notmatch "GuiVersion = '1.4'") { $failures.Add('GUI version is not 1.4') }
+    if ($src -notmatch "GuiVersion = '1.5'") { $failures.Add('GUI version is not 1.5') }
+    if ($src -match 'GuiDeepAcl -or \$script:GuiFullAudit\) \{ \$max = 1 \}') { $failures.Add('Deep ACL still forces serial workers') }
     if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
     if ($src -match '@\(\$script:Workers\)') { $failures.Add('Workers still enumerated with @()') }
     if ($src -notmatch 'New-CumulativeAuditReport') { $failures.Add('Combined queue report missing') }
@@ -3151,16 +3148,36 @@ Invoke-AuditSection 'Rights held by the computer (candidate delegated permission
 
     if ($DeepAclScan -and -not $script:Ldap) {
         Write-Host '    Deep ACL scan: OUs, containers, GPOs and adminCount=1 objects (may take a while)...' -ForegroundColor DarkGray
-        $deep = Get-ADObject -LDAPFilter '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=groupPolicyContainer)(adminCount=1))' -Properties nTSecurityDescriptor, objectClass, adminCount -ResultPageSize 500 @AD
-        foreach ($o in $deep) {
-            if ($done.ContainsKey($o.DistinguishedName)) { continue }
-            $done[$o.DistinguishedName] = $true
-            $cls = [string]$o.ObjectClass
-            $context = 'Generic'
-            if ($cls -eq 'organizationalUnit' -or $cls -eq 'container') { $context = 'Container' }
-            elseif ($cls -eq 'group' -and $o.adminCount -eq 1) { $context = 'PrivilegedGroup' }
-            elseif ($cls -eq 'computer') { $context = 'Computer' }
-            Test-OutboundAcl -Object $o -Context $context -Label "$cls $($o.Name)" -Tier0:($o.adminCount -eq 1) -Rows $rows
+        Write-FileLog 'Deep ACL scan starting (OU/container/GPO/adminCount=1)'
+        $deep = $null
+        $deepOk = $false
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($attempt -gt 1) { Start-Sleep -Seconds (2 * $attempt) }
+                $deep = @(Get-ADObject -LDAPFilter '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=groupPolicyContainer)(adminCount=1))' -Properties nTSecurityDescriptor, objectClass, adminCount -ResultPageSize 200 @AD)
+                $deepOk = $true
+                break
+            }
+            catch {
+                Write-Warning ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $_.Exception.Message)
+                Write-FileLog ("Deep ACL query attempt {0} failed: {1}" -f $attempt, $_.Exception.Message)
+            }
+        }
+        if (-not $deepOk) {
+            Add-Finding $cat 'Info' 'Deep ACL domain-wide query failed' 'ADWS did not return OU/container/GPO/adminCount=1 objects after retries.' 'Re-run this computer, or lower Parallel audits if several Deep ACL scans hit the DC at once.'
+        }
+        else {
+            Write-FileLog ("Deep ACL query returned {0} object(s)" -f $deep.Count)
+            foreach ($o in $deep) {
+                if ($done.ContainsKey($o.DistinguishedName)) { continue }
+                $done[$o.DistinguishedName] = $true
+                $cls = [string]$o.ObjectClass
+                $context = 'Generic'
+                if ($cls -eq 'organizationalUnit' -or $cls -eq 'container') { $context = 'Container' }
+                elseif ($cls -eq 'group' -and $o.adminCount -eq 1) { $context = 'PrivilegedGroup' }
+                elseif ($cls -eq 'computer') { $context = 'Computer' }
+                Test-OutboundAcl -Object $o -Context $context -Label "$cls $($o.Name)" -Tier0:($o.adminCount -eq 1) -Rows $rows
+            }
         }
     }
 
