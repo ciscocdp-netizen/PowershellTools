@@ -954,21 +954,104 @@ function Get-EvField {
     return ''
 }
 
+function ConvertTo-FlatValue {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [string]) { return $Value }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm:ss') }
+    if ($Value -is [bool] -or $Value -is [enum] -or $Value -is [valuetype]) { return [string]$Value }
+    if ($Value -is [System.Security.Principal.SecurityIdentifier]) { return $Value.Value }
+    if ($Value -is [byte[]]) { return ('byte[{0}]' -f $Value.Length) }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $bits = New-Object System.Collections.Generic.List[string]
+        foreach ($k in $Value.Keys) {
+            $bits.Add(('{0}={1}' -f [string]$k, (ConvertTo-FlatValue $Value[$k])))
+            if ($bits.Count -ge 40) { $bits.Add('...'); break }
+        }
+        return ($bits -join '; ')
+    }
+    if (($Value -is [System.Collections.IEnumerable]) -and -not ($Value -is [string])) {
+        $bits = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $Value) {
+            if ($null -eq $item) { continue }
+            if ($item -is [byte[]]) { $bits.Add(('byte[{0}]' -f $item.Length)) }
+            else { $bits.Add((ConvertTo-FlatValue $item)) }
+            if ($bits.Count -ge 50) { $bits.Add('...'); break }
+        }
+        return ($bits -join '; ')
+    }
+    try {
+        $s = [string]$Value
+        if ($s.Length -gt 4000) { return $s.Substring(0, 4000) + '...' }
+        return $s
+    }
+    catch { return '' }
+}
 function ConvertTo-FlatObject {
     param($InputObject)
-    foreach ($o in @($InputObject)) {
-        if ($null -eq $o) { continue }
-        $h = [ordered]@{}
-        foreach ($p in $o.PSObject.Properties) {
-            $v = $p.Value
-            if ($null -eq $v) { $h[$p.Name] = '' }
-            elseif ($v -is [string]) { $h[$p.Name] = $v }
-            elseif ($v -is [DateTime]) { $h[$p.Name] = $v.ToString('yyyy-MM-dd HH:mm:ss') }
-            elseif ($v -is [System.Collections.IEnumerable]) { $h[$p.Name] = (@($v) | ForEach-Object { [string]$_ }) -join '; ' }
-            else { $h[$p.Name] = [string]$v }
-        }
-        [pscustomobject]$h
+    $out = New-Object System.Collections.Generic.List[object]
+    $items = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $InputObject) { return @() }
+    if ($InputObject -is [string] -or $InputObject -is [byte[]] -or $InputObject -is [System.Collections.IDictionary]) {
+        $items.Add($InputObject)
     }
+    elseif (($InputObject -is [System.Collections.IEnumerable]) -and -not ($InputObject -is [string])) {
+        foreach ($x in $InputObject) { if ($null -ne $x) { $items.Add($x) } }
+    }
+    else { $items.Add($InputObject) }
+    foreach ($o in $items) {
+        try {
+            if ($o -is [string] -or $o -is [byte[]] -or $o -is [valuetype]) {
+                $out.Add([pscustomobject]@{ Value = (ConvertTo-FlatValue $o) })
+                continue
+            }
+            $h = [ordered]@{}
+            foreach ($p in $o.PSObject.Properties) {
+                try { $h[$p.Name] = ConvertTo-FlatValue $p.Value } catch { $h[$p.Name] = '' }
+            }
+            if ($h.Count -eq 0) { $h['Value'] = (ConvertTo-FlatValue $o) }
+            $out.Add([pscustomobject]$h)
+        }
+        catch { }
+    }
+    if ($out.Count -eq 0) { return @() }
+    return $out.ToArray()
+}
+function Get-AuditHtmlFragment {
+    param($Rows, [switch]$AsList)
+    $htmlEnc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $arr = @($Rows)
+    if ($arr.Count -eq 0) { return "<p class='muted'>No data.</p>" }
+    $sb = New-Object System.Text.StringBuilder
+    $props = @($arr[0].PSObject.Properties)
+    if ($AsList -or ($arr.Count -eq 1 -and $props.Count -gt 8)) {
+        [void]$sb.Append('<table>')
+        foreach ($p in $props) {
+            $val = ''
+            try { $val = [string]$arr[0].($p.Name) } catch { }
+            $tdClass = ''
+            if ($val -in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $tdClass = " class='sev sev-$val'" }
+            [void]$sb.Append("<tr><th>$(& $htmlEnc $p.Name)</th><td$tdClass>$(& $htmlEnc $val)</td></tr>")
+        }
+        [void]$sb.Append('</table>')
+        return $sb.ToString()
+    }
+    [void]$sb.Append('<table><tr>')
+    foreach ($p in $props) { [void]$sb.Append("<th>$(& $htmlEnc $p.Name)</th>") }
+    [void]$sb.Append('</tr>')
+    foreach ($row in $arr) {
+        [void]$sb.Append('<tr>')
+        foreach ($p in $props) {
+            $val = ''
+            try { $val = [string]$row.($p.Name) } catch { }
+            $tdClass = ''
+            if ($p.Name -eq 'Severity' -and $val -in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $tdClass = " class='sev sev-$val'" }
+            [void]$sb.Append("<td$tdClass>$(& $htmlEnc $val)</td>")
+        }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</table>')
+    return $sb.ToString()
 }
 
 #endregion
@@ -1318,6 +1401,7 @@ function Show-AdComputerAuditGui {
     $script:CurrentItem = $null
     $script:LastReport = ''
     $script:LastFolder = ''
+    $script:CurrentOutDir = ''
     $script:CompletingRun = $false
     $script:SplitLayoutBusy = $false
     $script:CancelRequested = $false
@@ -1632,11 +1716,20 @@ function Show-AdComputerAuditGui {
         try {
             Drain-AuditLog
             $item = $script:CurrentItem
+            $outDir = $script:CurrentOutDir
             $script:Proc = $null
             $script:CurrentItem = $null
             if ($item) {
+                if (-not $item.Report -and $outDir) {
+                    $html = Join-Path $outDir 'Report.html'
+                    if (Test-Path -LiteralPath $html) {
+                        $item.Report = $html
+                        $script:LastReport = $html
+                        $script:LastFolder = $outDir
+                    }
+                }
                 if ($script:CancelRequested) { $item.Status = 'Cancelled' }
-                elseif ($ExitCode -eq 0 -and $item.Report) { $item.Status = 'Done' }
+                elseif ($item.Report -and (Test-Path -LiteralPath $item.Report)) { $item.Status = 'Done' }
                 elseif ($ExitCode -eq 0) { $item.Status = 'Done' }
                 else {
                     $item.Status = 'Failed'
@@ -1696,6 +1789,8 @@ function Show-AdComputerAuditGui {
         try { [System.IO.File]::WriteAllText($log, '') } catch { }
         $script:LogPath = $log
         $script:LogOffset = 0
+        $script:CurrentOutDir = $out
+        $script:LastFolder = $out
         $script:CurrentItem = $next
         $next.Status = 'Running'
         $next.Message = ''
@@ -1974,6 +2069,12 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -match 'exit \$p\.ExitCode') { $failures.Add('STA relaunch exits the host') }
     if ($src -match '\$splitTop\.Panel2MinSize = 220') { $failures.Add('Splitter mins set at construct') }
+    $emptyFlat = @(ConvertTo-FlatObject @())
+    if ($emptyFlat.Count -ne 0) { $failures.Add('ConvertTo-FlatObject empty') }
+    $frag = Get-AuditHtmlFragment @()
+    if ($frag -notmatch 'No data') { $failures.Add('Get-AuditHtmlFragment empty') }
+    $frag2 = Get-AuditHtmlFragment @([pscustomobject]@{ Severity = 'High'; Title = 't' })
+    if ($frag2 -notmatch 'High' -or $frag2 -notmatch '<table') { $failures.Add('Get-AuditHtmlFragment row') }
     $bytes = [System.IO.File]::ReadAllBytes($PSCommandPath)
     if ($bytes.Length -eq 0 -or $bytes[0] -ne 0x23) { $failures.Add('Script does not start with # (BOM?)') }
     if (@($bytes | Where-Object { $_ -gt 127 }).Count -gt 0) { $failures.Add('Script is not 7-bit ASCII') }
@@ -3372,25 +3473,22 @@ $sortedFindings = @($script:Findings | Sort-Object @{ Expression = { $SevRank[$_
 $counts = [ordered]@{}
 foreach ($s in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $counts[$s] = @($sortedFindings | Where-Object { $_.Severity -eq $s }).Count }
 
-$sortedFindings | Export-Csv -Path (Join-Path $OutputPath 'Findings.csv') -NoTypeInformation -Encoding UTF8
-foreach ($key in $script:Data.Keys) {
-    $safe = ($key -replace '[^\w]+', '_').Trim('_')
-    @(ConvertTo-FlatObject $script:Data[$key]) | Export-Csv -Path (Join-Path $OutputPath "$safe.csv") -NoTypeInformation -Encoding UTF8
-}
+Write-Host ''
+Write-Host ('-' * 70)
+Write-Host ("Findings  Critical: {0}  High: {1}  Medium: {2}  Low: {3}  Info: {4}" -f $counts.Critical, $counts.High, $counts.Medium, $counts.Low, $counts.Info)
+Write-FileLog ("Findings  Critical: {0}  High: {1}  Medium: {2}  Low: {3}  Info: {4}" -f $counts.Critical, $counts.High, $counts.Medium, $counts.Low, $counts.Info)
 
+$runAs = ''
+try { $runAs = [Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { $runAs = [string]$env:USERNAME }
 $meta = [ordered]@{
-    Computer       = $Computer.Name
-    DistinguishedName = $DN
-    Domain         = $Domain.DNSRoot
-    DomainController = $Server
-    GeneratedAt    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    RunAs          = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    Options        = ("EventDays={0}; CertTemplates={1}; AuthEvents={2}; ChangeEvents={3}; DeepAclScan={4}; TargetServers={5}" -f $EventDays, [bool]$IncludeCertificateTemplates, [bool]$IncludeAuthenticationEvents, [bool]$IncludeDirectoryChangeEvents, [bool]$DeepAclScan, (@($TargetServers) -join ','))
+    Computer            = [string]$Computer.Name
+    DistinguishedName   = [string]$DN
+    Domain              = [string]$Domain.DNSRoot
+    DomainController    = [string]$Server
+    GeneratedAt         = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    RunAs               = $runAs
+    Options             = ("EventDays={0}; CertTemplates={1}; AuthEvents={2}; ChangeEvents={3}; DeepAclScan={4}; TargetServers={5}" -f $EventDays, [bool]$IncludeCertificateTemplates, [bool]$IncludeAuthenticationEvents, [bool]$IncludeDirectoryChangeEvents, [bool]$DeepAclScan, (@($TargetServers) -join ','))
 }
-
-$json = [ordered]@{ Metadata = $meta; Summary = $counts; Findings = $sortedFindings; Sections = [ordered]@{} }
-foreach ($key in $script:Data.Keys) { $json.Sections[$key] = @(ConvertTo-FlatObject $script:Data[$key]) }
-$json | ConvertTo-Json -Depth 5 | Out-File -FilePath (Join-Path $OutputPath 'Audit.json') -Encoding UTF8
 
 $css = @'
 <style>
@@ -3410,43 +3508,82 @@ td{border-bottom:1px solid #dde3ea;padding:5px 8px;vertical-align:top;word-break
 </style>
 '@
 
-$enc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
-$sb = New-Object System.Text.StringBuilder
-[void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>AD computer audit - $(& $enc $Computer.Name)</title>$css</head><body>")
-[void]$sb.Append("<h1>AD computer security audit: $(& $enc $Computer.Name)</h1>")
-[void]$sb.Append("<div class='meta'>")
-foreach ($k in $meta.Keys) { [void]$sb.Append("<div><b>$(& $enc $k):</b> $(& $enc $meta[$k])</div>") }
-[void]$sb.Append("</div><div class='summary'>")
-foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
-[void]$sb.Append('</div>')
-
-[void]$sb.Append('<h2>Findings</h2>')
-$frag = ($sortedFindings | ConvertTo-Html -Fragment) -join "`n"
-[void]$sb.Append(($frag -replace '<td>(Critical|High|Medium|Low|Info)</td>', '<td class="sev sev-$1">$1</td>'))
-
-foreach ($key in $script:Data.Keys) {
-    $flat = @(ConvertTo-FlatObject $script:Data[$key])
-    [void]$sb.Append("<h2>$(& $enc $key)</h2>")
-    if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
-    if ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 6) { $frag = ($flat | ConvertTo-Html -Fragment -As List) -join "`n" }
-    else { $frag = ($flat | ConvertTo-Html -Fragment) -join "`n" }
-    [void]$sb.Append(($frag -replace '<td>(Critical|High|Medium|Low|Info)</td>', '<td class="sev sev-$1">$1</td>'))
-}
-[void]$sb.Append("<p class='muted'>Read-only assessment. Findings are candidates for investigation and should be validated before remediation.</p></body></html>")
 $reportPath = Join-Path $OutputPath 'Report.html'
-$sb.ToString() | Out-File -FilePath $reportPath -Encoding UTF8
+try {
+    $htmlEnc = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("<!DOCTYPE html><html><head><meta charset='utf-8'><title>AD computer audit - $(& $htmlEnc $Computer.Name)</title>$css</head><body>")
+    [void]$sb.Append("<h1>AD computer security audit: $(& $htmlEnc $Computer.Name)</h1>")
+    [void]$sb.Append("<div class='meta'>")
+    foreach ($k in $meta.Keys) { [void]$sb.Append("<div><b>$(& $htmlEnc $k):</b> $(& $htmlEnc $meta[$k])</div>") }
+    [void]$sb.Append("</div><div class='summary'>")
+    foreach ($k in $counts.Keys) { [void]$sb.Append("<span class='pill sev-$k'>$k&nbsp;&nbsp;$($counts[$k])</span>") }
+    [void]$sb.Append('</div>')
+    [void]$sb.Append('<h2>Findings</h2>')
+    [void]$sb.Append((Get-AuditHtmlFragment $sortedFindings))
+    $dataKeys = @($script:Data.Keys)
+    foreach ($key in $dataKeys) {
+        try {
+            $flat = @(ConvertTo-FlatObject $script:Data[$key])
+            [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2>")
+            if ($flat.Count -eq 0) { [void]$sb.Append("<p class='muted'>No data.</p>"); continue }
+            $asList = ($flat.Count -eq 1 -and @($flat[0].PSObject.Properties).Count -gt 8)
+            [void]$sb.Append((Get-AuditHtmlFragment $flat -AsList:$asList))
+        }
+        catch {
+            [void]$sb.Append("<h2>$(& $htmlEnc $key)</h2><p class='muted'>Section could not be rendered: $(& $htmlEnc $_.Exception.Message)</p>")
+        }
+    }
+    [void]$sb.Append("<p class='muted'>Read-only assessment. Findings are candidates for investigation and should be validated before remediation.</p></body></html>")
+    [System.IO.File]::WriteAllText($reportPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "Report: $reportPath" -ForegroundColor Green
+    Write-FileLog ("Report: {0}" -f $reportPath)
+}
+catch {
+    Write-Warning "HTML report failed: $($_.Exception.Message)"
+    Write-FileLog ("ERROR: HTML report failed: {0}" -f $_.Exception.Message)
+    try {
+        $fallback = "<html><body><h1>AD computer security audit</h1><p>$([System.Net.WebUtility]::HtmlEncode($_.Exception.Message))</p></body></html>"
+        [System.IO.File]::WriteAllText($reportPath, $fallback, (New-Object System.Text.UTF8Encoding $false))
+        Write-Host "Report: $reportPath" -ForegroundColor Yellow
+        Write-FileLog ("Report: {0}" -f $reportPath)
+    }
+    catch { }
+}
 
-Write-Host ''
-Write-Host ('-' * 70)
-Write-Host ("Findings  Critical: {0}  High: {1}  Medium: {2}  Low: {3}  Info: {4}" -f $counts.Critical, $counts.High, $counts.Medium, $counts.Low, $counts.Info)
+try {
+    $findCsv = @(ConvertTo-FlatObject $sortedFindings)
+    if ($findCsv.Count -gt 0) {
+        $findCsv | Export-Csv -Path (Join-Path $OutputPath 'Findings.csv') -NoTypeInformation -Encoding UTF8
+    }
+}
+catch { Write-Warning "Findings.csv failed: $($_.Exception.Message)" }
+
+$dataKeys = @($script:Data.Keys)
+foreach ($key in $dataKeys) {
+    try {
+        $safe = (($key -replace '[^\w]+', '_').Trim('_'))
+        if (-not $safe) { $safe = 'Section' }
+        $flat = @(ConvertTo-FlatObject $script:Data[$key])
+        if ($flat.Count -eq 0) { continue }
+        $flat | Export-Csv -Path (Join-Path $OutputPath "$safe.csv") -NoTypeInformation -Encoding UTF8
+    }
+    catch { Write-Warning ("CSV for '{0}' failed: {1}" -f $key, $_.Exception.Message) }
+}
+
+try {
+    $json = [ordered]@{ Metadata = [hashtable]$meta; Summary = [hashtable]$counts; Findings = @(ConvertTo-FlatObject $sortedFindings); Sections = [ordered]@{} }
+    foreach ($key in @($script:Data.Keys)) { $json.Sections[$key] = @(ConvertTo-FlatObject $script:Data[$key]) }
+    $jsonText = ConvertTo-Json -InputObject $json -Depth 6 -Compress:$false
+    [System.IO.File]::WriteAllText((Join-Path $OutputPath 'Audit.json'), $jsonText, (New-Object System.Text.UTF8Encoding $false))
+}
+catch { Write-Warning "Audit.json failed: $($_.Exception.Message)" }
+
 $top = @($sortedFindings | Where-Object { $_.Severity -in @('Critical', 'High') })
 foreach ($f in $top) {
     $color = 'Yellow'; if ($f.Severity -eq 'Critical') { $color = 'Red' }
     Write-Host ("  [{0}] {1}: {2}" -f $f.Severity, $f.Category, $f.Title) -ForegroundColor $color
 }
-Write-Host "Report: $reportPath" -ForegroundColor Green
-Write-FileLog ("Findings  Critical: {0}  High: {1}  Medium: {2}  Low: {3}  Info: {4}" -f $counts.Critical, $counts.High, $counts.Medium, $counts.Low, $counts.Info)
-Write-FileLog ("Report: {0}" -f $reportPath)
 
 [pscustomobject]@{
     Computer   = $Computer.Name
