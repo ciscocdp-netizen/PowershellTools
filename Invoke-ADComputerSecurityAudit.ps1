@@ -179,7 +179,7 @@ $script:HasAdModule = $false
 $script:Ldap = $null
 $script:FileLog = [string]$env:ADCOMP_AUDIT_LOG
 if ([string]::IsNullOrWhiteSpace($script:FileLog) -and $AuditLogPath) { $script:FileLog = [string]$AuditLogPath }
-$script:GuiVersion = '1.1'
+$script:GuiVersion = '1.2'
 try {
     Import-Module ActiveDirectory -ErrorAction Stop -Verbose:$false
     $script:HasAdModule = $true
@@ -1132,9 +1132,13 @@ function ConvertTo-QuotedArgument {
 }
 function ConvertTo-ProcessArgumentString {
     param($Part)
-    $bits = New-GuiList
-    foreach ($p in (Get-ObjectList $Part)) { $bits.Add((ConvertTo-QuotedArgument ([string]$p))) }
-    return ($bits -join ' ')
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($p in @($Part)) {
+        if ($null -eq $p) { continue }
+        if ($sb.Length -gt 0) { [void]$sb.Append(' ') }
+        [void]$sb.Append((ConvertTo-QuotedArgument ([string]$p)))
+    }
+    return $sb.ToString()
 }
 function Split-ComputerNameList {
     param([string]$Text)
@@ -1541,10 +1545,12 @@ function Show-AdComputerAuditGui {
     $dgv.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(207, 250, 254)
     $dgv.DefaultCellStyle.SelectionForeColor = $script:colText
     $dgv.RowTemplate.Height = 28
+    $dgv.AutoGenerateColumns = $false
     Set-DoubleBuffered $dgv
     foreach ($col in @(@{ N = 'Computer'; W = 160 }, @{ N = 'Server'; W = 90 }, @{ N = 'Status'; W = 80 }, @{ N = 'Critical'; W = 55 }, @{ N = 'High'; W = 45 }, @{ N = 'Medium'; W = 55 })) {
         $c = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
         $c.Name = $col.N; $c.HeaderText = $col.N; $c.FillWeight = $col.W
+        $c.ValueType = [string]
         [void]$dgv.Columns.Add($c)
     }
     $queueLayout.Controls.Add($dgv, 0, 2)
@@ -1676,35 +1682,44 @@ function Show-AdComputerAuditGui {
     function Test-IsRunning {
         return ((Get-LiveWorkerCount) -gt 0)
     }
-    function Update-QueueGrid {
-        $sel = @($dgv.SelectedRows | ForEach-Object { $_.Index })
-        $dgv.Rows.Clear()
-        foreach ($r in $script:Queue) {
-            $idx = $dgv.Rows.Add()
-            $row = $dgv.Rows[$idx]
-            $row.Cells['Computer'].Value = [string]$r.Computer
-            $row.Cells['Server'].Value = [string]$r.Server
-            $row.Cells['Status'].Value = [string]$r.Status
-            $row.Cells['Critical'].Value = [string]$r.Critical
-            $row.Cells['High'].Value = [string]$r.High
-            $row.Cells['Medium'].Value = [string]$r.Medium
-            $row.Tag = $r
-            switch -Regex ([string]$r.Status) {
-                'Running' { $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(219, 234, 254) }
-                'Done' {
-                    if ((ConvertTo-IntSafe $r.Critical) -gt 0) { $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(254, 226, 226) }
-                    elseif ((ConvertTo-IntSafe $r.High) -gt 0) { $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(255, 237, 213) }
-                    else { $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(220, 252, 231) }
-                }
-                'Failed|Cancelled' { $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(254, 226, 226) }
-            }
+    function Set-QueueGridRow {
+        param($Row, $Item)
+        $Row.Cells[0].Value = [string]$Item.Computer
+        $Row.Cells[1].Value = [string]$Item.Server
+        $Row.Cells[2].Value = [string]$Item.Status
+        $Row.Cells[3].Value = [string]$Item.Critical
+        $Row.Cells[4].Value = [string]$Item.High
+        $Row.Cells[5].Value = [string]$Item.Medium
+        $Row.Tag = $Item
+        $st = [string]$Item.Status
+        $bg = [System.Drawing.Color]::White
+        if ($st -eq 'Running') { $bg = [System.Drawing.Color]::FromArgb(219, 234, 254) }
+        elseif ($st -eq 'Done') {
+            if ((ConvertTo-IntSafe $Item.Critical) -gt 0) { $bg = [System.Drawing.Color]::FromArgb(254, 226, 226) }
+            elseif ((ConvertTo-IntSafe $Item.High) -gt 0) { $bg = [System.Drawing.Color]::FromArgb(255, 237, 213) }
+            else { $bg = [System.Drawing.Color]::FromArgb(220, 252, 231) }
         }
-        $lblQueue.Text = "Audit queue ($($script:Queue.Count))"
-        foreach ($i in $sel) { if ($i -ge 0 -and $i -lt $dgv.Rows.Count) { $dgv.Rows[$i].Selected = $true } }
+        elseif ($st -eq 'Failed' -or $st -eq 'Cancelled') { $bg = [System.Drawing.Color]::FromArgb(254, 226, 226) }
+        $Row.DefaultCellStyle.BackColor = $bg
+    }
+    function Update-QueueGrid {
+        $qcount = 0
+        try { $qcount = [int]$script:Queue.Count } catch { $qcount = 0 }
+        if ($dgv.RowCount -ne $qcount) {
+            $dgv.Rows.Clear()
+            if ($qcount -gt 0) { $dgv.RowCount = $qcount }
+        }
+        for ($i = 0; $i -lt $qcount; $i++) {
+            Set-QueueGridRow $dgv.Rows[$i] $script:Queue[$i]
+        }
+        $lblQueue.Text = "Audit queue ($qcount)"
     }
     function Get-SelectedQueueItems {
         $items = New-GuiList
-        foreach ($row in $dgv.SelectedRows) { if ($row.Tag) { $items.Add($row.Tag) } }
+        foreach ($row in $dgv.SelectedRows) {
+            if ($row.Tag) { $items.Add($row.Tag); continue }
+            if ($row.Index -ge 0 -and $row.Index -lt $script:Queue.Count) { $items.Add($script:Queue[$row.Index]) }
+        }
         return ,$items
     }
     function Add-AccountsFromText([string]$Text) {
@@ -1780,64 +1795,86 @@ function Show-AdComputerAuditGui {
     }
     function Start-OneAuditProcess {
         param($next)
-        $self = [string](Get-GuiScriptPath)
-        $exe = [string](Get-WindowsPowerShellExe)
-        $computer = [string]$next.Computer
-        if (-not $self -or -not $exe) {
-            Write-UiLog 'Windows PowerShell 5.1 or this script path was not found.' 'ERROR'
-            $next.Status = 'Failed'
+        $stage = 'init'
+        try {
+            $stage = 'paths'
+            $self = [string](Get-GuiScriptPath)
+            $exe = [string](Get-WindowsPowerShellExe)
+            $computer = [string]$next.Computer
+            if (-not $self -or -not $exe) {
+                Write-UiLog 'Windows PowerShell 5.1 or this script path was not found.' 'ERROR'
+                $next.Status = 'Failed'
+                Update-QueueGrid
+                return
+            }
+            $outRoot = [string]$txtOut.Text.Trim()
+            if (-not (Test-Path -LiteralPath $outRoot)) { [void](New-Item -Path $outRoot -ItemType Directory -Force) }
+            $short = $computer.Trim().TrimEnd('$')
+            if ($short -match '\\') { $short = $short.Split('\')[-1] }
+            if ($short -match '\.' -and $short -notmatch '^S-') { $short = $short.Split('.')[0] }
+            $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $out = Join-Path $outRoot ("ADComputerAudit_{0}_{1}" -f $short, $stamp)
+            $log = Join-Path ([System.IO.Path]::GetTempPath()) ("adcomp-audit-{0}-{1}.log" -f $short, $stamp)
+            try { [System.IO.File]::WriteAllText($log, '') } catch { }
+            $script:LastFolder = $out
+            $stage = 'grid'
+            $next.Status = 'Running'
+            $next.Message = ''
             Update-QueueGrid
-            return
+            $stage = 'arguments'
+            $age = '60'
+            try {
+                $ageText = [string]$numAge.Text
+                if ($ageText -match '^\d+$') { $age = $ageText }
+            } catch { }
+            $dc = [string]$txtServer.Text.Trim()
+            if (-not $dc) { $dc = [string]$next.Server }
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($piece in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $self, '-ComputerName', $computer, '-OutputPath', [string]$out, '-PasswordAgeThresholdDays', $age, '-AuditLogPath', [string]$log)) {
+                if ($sb.Length -gt 0) { [void]$sb.Append(' ') }
+                [void]$sb.Append((ConvertTo-QuotedArgument ([string]$piece)))
+            }
+            if ($dc) {
+                [void]$sb.Append(' ')
+                [void]$sb.Append((ConvertTo-QuotedArgument '-Server'))
+                [void]$sb.Append(' ')
+                [void]$sb.Append((ConvertTo-QuotedArgument $dc))
+            }
+            if ($chkDeep.Checked) {
+                [void]$sb.Append(' ')
+                [void]$sb.Append((ConvertTo-QuotedArgument '-DeepAclScan'))
+            }
+            if ($chkFull.Checked) {
+                [void]$sb.Append(' ')
+                [void]$sb.Append((ConvertTo-QuotedArgument '-FullAudit'))
+            }
+            $stage = 'process-start'
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = $sb.ToString()
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $false
+            $psi.RedirectStandardError = $false
+            try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($self) } catch { }
+            Write-UiLog ("Starting {0}" -f $computer)
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            $started = $proc.Start()
+            if (-not $started) { throw 'Windows PowerShell did not start.' }
+            $stage = 'worker-add'
+            $worker = New-Object PSObject
+            Add-Member -InputObject $worker -NotePropertyName Proc -NotePropertyValue $proc
+            Add-Member -InputObject $worker -NotePropertyName Item -NotePropertyValue $next
+            Add-Member -InputObject $worker -NotePropertyName LogPath -NotePropertyValue ([string]$log)
+            Add-Member -InputObject $worker -NotePropertyName OutDir -NotePropertyValue ([string]$out)
+            Add-Member -InputObject $worker -NotePropertyName LogOffset -NotePropertyValue 0
+            Add-Member -InputObject $worker -NotePropertyName Finished -NotePropertyValue $false
+            [void]$script:Workers.Add($worker)
+            Write-UiLog ("{0} | Process Id {1}" -f $computer, $proc.Id)
+        } catch {
+            throw ("Start {0} at {1}: {2}" -f [string]$next.Computer, $stage, $_.Exception.Message)
         }
-        $outRoot = [string]$txtOut.Text.Trim()
-        if (-not (Test-Path -LiteralPath $outRoot)) { [void](New-Item -Path $outRoot -ItemType Directory -Force) }
-        $short = $computer.Trim().TrimEnd('$')
-        if ($short -match '\\') { $short = $short.Split('\')[-1] }
-        if ($short -match '\.' -and $short -notmatch '^S-') { $short = $short.Split('.')[0] }
-        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-        $out = Join-Path $outRoot ("ADComputerAudit_{0}_{1}" -f $short, $stamp)
-        $log = Join-Path ([System.IO.Path]::GetTempPath()) ("adcomp-audit-{0}-{1}.log" -f $short, $stamp)
-        try { [System.IO.File]::WriteAllText($log, '') } catch { }
-        $script:LastFolder = $out
-        $next.Status = 'Running'
-        $next.Message = ''
-        Update-QueueGrid
-        $age = '60'
-        try { $age = ([int]([decimal]$numAge.Value)).ToString() } catch { }
-        $arg = @(
-            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-            '-File', $self, '-ComputerName', $computer,
-            '-OutputPath', [string]$out,
-            '-PasswordAgeThresholdDays', $age,
-            '-AuditLogPath', [string]$log
-        )
-        $dc = [string]$txtServer.Text.Trim()
-        if (-not $dc) { $dc = [string]$next.Server }
-        if ($dc) { $arg += @('-Server', $dc) }
-        if ($chkDeep.Checked) { $arg += '-DeepAclScan' }
-        if ($chkFull.Checked) { $arg += '-FullAudit' }
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $exe
-        $psi.Arguments = [string](ConvertTo-ProcessArgumentString $arg)
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $false
-        $psi.RedirectStandardError = $false
-        try { $psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($self) } catch { }
-        Write-UiLog ("Starting {0}" -f $computer)
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        if (-not $proc.Start()) { throw 'Windows PowerShell did not start.' }
-        $worker = New-Object PSObject -Property @{
-            Proc      = $proc
-            Item      = $next
-            LogPath   = [string]$log
-            OutDir    = [string]$out
-            LogOffset = 0
-            Finished  = $false
-        }
-        [void]$script:Workers.Add($worker)
-        Write-UiLog ("{0} | Process Id {1}" -f $computer, $proc.Id)
     }
     function Start-NextQueuedAudit {
         if ($script:CancelRequested) {
@@ -1854,7 +1891,10 @@ function Show-AdComputerAuditGui {
             return
         }
         $max = 4
-        try { $max = [int]([decimal]$numParallel.Value) } catch { }
+        try {
+            $ptext = [string]$numParallel.Text
+            if ($ptext -match '^\d+$') { $max = [int]$ptext }
+        } catch { }
         if ($max -lt 1) { $max = 1 }
         if ($max -gt 8) { $max = 8 }
         while ((Get-LiveWorkerCount) -lt $max) {
@@ -1899,22 +1939,26 @@ function Show-AdComputerAuditGui {
             [void][System.Windows.Forms.MessageBox]::Show($form, 'Choose an output folder.', 'Output folder', 'OK', 'Warning')
             return
         }
+        $stage = 'reset'
         try {
             $script:CancelRequested = $false
             $script:RunActive = $true
-            $script:Workers = New-Object 'System.Collections.Generic.List[object]'
-            foreach ($q in $script:Queue) {
-                if ($q.Status -ne 'Done') { $q.Status = 'Queued'; $q.Message = '' }
+            $script:Workers = New-Object System.Collections.ArrayList
+            foreach ($q in @($script:Queue)) {
+                if ([string]$q.Status -ne 'Done') { $q.Status = 'Queued'; $q.Message = '' }
             }
+            $stage = 'grid'
             Update-QueueGrid
+            $stage = 'start'
             Start-NextQueuedAudit
         } catch {
             $script:RunActive = $false
             try { $btnRun.Enabled = $true } catch { }
             try { $btnCancel.Enabled = $false } catch { }
-            Write-UiLog $_.Exception.Message 'ERROR'
-            Write-GuiCrashLog ("$($_.Exception.Message)`r`n$($_.ScriptStackTrace)")
-            throw
+            $detail = "Run failed at {0}: {1}`r`n{2}`r`n{3}" -f $stage, $_.Exception.Message, $_.InvocationInfo.PositionMessage, $_.ScriptStackTrace
+            Write-UiLog $detail 'ERROR'
+            Write-GuiCrashLog $detail
+            throw $detail
         }
     }
     function Stop-QueuedAudit {
@@ -2063,8 +2107,11 @@ function Show-AdComputerAuditGui {
     })
     $btnRun.Add_Click({
         try { Start-QueuedAudit } catch {
-            Write-UiLog $_.Exception.Message 'ERROR'
-            [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Run', 'OK', 'Error')
+            $detail = [string]$_.Exception.Message
+            if ($_.ScriptStackTrace) { $detail = $detail + "`r`n" + [string]$_.ScriptStackTrace }
+            Write-UiLog $detail 'ERROR'
+            Write-GuiCrashLog $detail
+            [void][System.Windows.Forms.MessageBox]::Show($form, $detail, 'Run', 'OK', 'Error')
         }
     })
     $btnCancel.Add_Click({ try { Stop-QueuedAudit } catch { } })
@@ -2101,7 +2148,7 @@ function Show-AdComputerAuditGui {
         }
     })
     Update-QueueGrid
-    Write-UiLog ("GUI {0} ready. One script; each queued name is audited by this same file." -f $script:GuiVersion)
+    Write-UiLog ("GUI {0} ready. File: {1}" -f $script:GuiVersion, (Get-GuiScriptPath))
     Write-UiLog ("If the window ever closes, the crash log is {0}" -f $script:GuiCrashLog)
     Set-Status 'Ready. Add computer accounts, then Run queued audit.'
     try {
@@ -2154,6 +2201,8 @@ if ($SelfTest) {
     if ($src -notmatch 'function Show-AdComputerAuditGui') { $failures.Add('GUI is missing from this script') }
     if ($src -notmatch 'chkFull' -or $src -notmatch 'numParallel') { $failures.Add('GUI speed options missing') }
     if ($src -notmatch 'AuditLogPath') { $failures.Add('Child audit log path parameter missing') }
+    if ($src -notmatch "GuiVersion = '1.2'") { $failures.Add('GUI version is not 1.2') }
+    if ($src -notmatch 'RowCount = \$qcount') { $failures.Add('Grid RowCount path missing') }
     $argLine = ConvertTo-ProcessArgumentString @('-File', 'C:\Tools\Invoke-ADComputerSecurityAudit.ps1', '-ComputerName', 'APP01$')
     if ($argLine -notmatch '-File' -or $argLine -notmatch 'APP01') { $failures.Add('ConvertTo-ProcessArgumentString array') }
     if ($src -match 'exit \$p\.ExitCode') { $failures.Add('STA relaunch exits the host') }
