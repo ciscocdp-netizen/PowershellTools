@@ -478,11 +478,16 @@ function ConvertFrom-CasaDnToDns {
 function Get-CasaHashProp {
     param($Hash, [string]$Name)
     if ($null -eq $Hash) { return $null }
-    if ($Hash.ContainsKey($Name)) { return $Hash[$Name] }
-    $lower = $Name.ToLowerInvariant()
-    foreach ($k in @($Hash.Keys)) {
-        if (([string]$k) -eq $Name -or ([string]$k).ToLowerInvariant() -eq $lower) { return $Hash[$k] }
+    if ($Hash -is [System.Collections.IDictionary]) {
+        if ($Hash.Contains($Name) -or $Hash.ContainsKey($Name)) { return $Hash[$Name] }
+        $lower = $Name.ToLowerInvariant()
+        foreach ($k in @($Hash.Keys)) {
+            if (([string]$k) -eq $Name -or ([string]$k).ToLowerInvariant() -eq $lower) { return $Hash[$k] }
+        }
+        return $null
     }
+    $p = $Hash.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
     return $null
 }
 function ConvertFrom-CasaFileTime {
@@ -498,17 +503,52 @@ function ConvertFrom-CasaFileTime {
         return [DateTime]::FromFileTime($n)
     } catch { return $null }
 }
+function ConvertTo-CasaByteArray {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [byte[]]) { return $Value }
+    if ($Value -is [string]) { return $null }
+    if ($Value.PSObject.Properties['Value'] -and $null -ne $Value.Value -and -not [object]::ReferenceEquals($Value, $Value.Value)) {
+        $inner = ConvertTo-CasaByteArray $Value.Value
+        if ($inner) { return $inner }
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $tmp = New-Object 'System.Collections.Generic.List[byte]'
+        foreach ($item in $Value) {
+            if ($item -is [byte[]]) { return $item }
+            try { $tmp.Add([byte]$item) } catch { return $null }
+        }
+        if ($tmp.Count -eq 0) { return $null }
+        return [byte[]]$tmp.ToArray()
+    }
+    try { return [byte[]]$Value } catch { return $null }
+}
 function ConvertFrom-CasaSearchResult {
     param($Result)
     $h = @{}
     foreach ($name in $Result.Properties.PropertyNames) {
         $c = $Result.Properties[$name]
         if ($null -eq $c -or $c.Count -eq 0) { continue }
-        if ($c.Count -eq 1) { $h[[string]$name] = $c[0] }
-        else {
+        $key = [string]$name
+        $binary = ($key -ieq 'objectSid' -or $key -ieq 'objectGUID' -or $key -ieq 'nTSecurityDescriptor' -or $key -ieq 'sIDHistory')
+        if ($c.Count -eq 1) {
+            $val = $c[0]
+            if ($binary) {
+                $asBytes = ConvertTo-CasaByteArray $val
+                if ($asBytes) { $val = $asBytes }
+            }
+            $h[$key] = $val
+        } else {
             $arr = New-Object object[] $c.Count
             $c.CopyTo($arr, 0)
-            $h[[string]$name] = $arr
+            if ($binary) {
+                $bytesList = New-List
+                foreach ($item in $arr) {
+                    $asBytes = ConvertTo-CasaByteArray $item
+                    if ($asBytes) { $bytesList.Add($asBytes) } else { $bytesList.Add($item) }
+                }
+                $h[$key] = $bytesList.ToArray()
+            } else { $h[$key] = $arr }
         }
     }
     return $h
@@ -549,7 +589,8 @@ function Search-CasaLdap {
         try { $root.Dispose() } catch { }
         try { $ds.Dispose() } catch { }
     }
-    return ,$out
+    if ($out.Count -eq 0) { return [object[]]@() }
+    return $out.ToArray()
 }
 function Connect-CasaLdap {
     param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
@@ -653,10 +694,16 @@ function Get-CasaLdapComputer {
     if ($rows.Count -eq 0) { throw "Computer not found using $filter." }
     if ($rows.Count -gt 1 -and -not (Test-IsDistinguishedName ([string]$Lookup.Identity))) { throw "Computer lookup matched $($rows.Count) objects; use SAM, SID, GUID or DN." }
     $h = $rows[0]
+    if ($h -is [System.Collections.IList] -and $h -isnot [hashtable] -and $h.Count -gt 0) { $h = $h[0] }
     $uac = 0
     try { $uac = [int](Get-CasaHashProp $h 'userAccountControl') } catch { $uac = 0 }
     $sid = Get-SidString (Get-CasaHashProp $h 'objectSid')
     $sam = [string](Get-CasaHashProp $h 'sAMAccountName')
+    $dn = [string](Get-CasaHashProp $h 'distinguishedName')
+    if (-not $sid -and $dn) {
+        Write-EngineStage "Search did not return objectSid; reading it from $dn..."
+        $sid = Get-CasaSidFromDn $dn
+    }
     $rbcdRaw = Get-CasaHashProp $h 'msDS-AllowedToActOnBehalfOfOtherIdentity'
     $rbcdSids = @()
     if ($rbcdRaw) {
@@ -675,7 +722,7 @@ function Get-CasaLdapComputer {
         Name = [string](Get-CasaHashProp $h 'name')
         SamAccountName = $sam
         SID = $sid
-        DistinguishedName = [string](Get-CasaHashProp $h 'distinguishedName')
+        DistinguishedName = $dn
         DNSHostName = [string](Get-CasaHashProp $h 'dNSHostName')
         OperatingSystem = [string](Get-CasaHashProp $h 'operatingSystem')
         OperatingSystemVersion = [string](Get-CasaHashProp $h 'operatingSystemVersion')
@@ -948,7 +995,7 @@ function ConvertTo-ComputerLookup {
     if ($raw -match '\.' -and $raw -notmatch '\$$' -and $raw -notmatch '\\') {
         $esc = ConvertTo-LdapFilterEscape $raw
         $short = ConvertTo-LdapFilterEscape (($raw -split '\.')[0])
-        return [pscustomobject]@{ Identity = ''; LdapFilter = "(|(dNSHostName=$esc)(name=$esc)(sAMAccountName=$short`$))" }
+        return [pscustomobject]@{ Identity = ''; LdapFilter = "(&(objectClass=computer)(|(dNSHostName=$esc)(dNSHostName=$short)(name=$short)(sAMAccountName=$short`$)))" }
     }
     $sam = $raw
     if ($sam -notmatch '\$$') { $sam += '$' }
@@ -1017,11 +1064,30 @@ function Get-SidString {
     param($Value)
     if ($null -eq $Value) { return '' }
     if ($Value -is [System.Security.Principal.SecurityIdentifier]) { return $Value.Value }
-    if ($Value -is [byte[]]) { try { return ([System.Security.Principal.SecurityIdentifier]::new($Value,0)).Value } catch { return '' } }
     if ($Value -is [string] -and (Test-IsSid $Value)) { return $Value }
-    if ($Value.PSObject.Properties['SID'] -and $null -ne $Value.SID) { return (Get-SidString $Value.SID) }
-    if ($Value.PSObject.Properties['ObjectSID'] -and $null -ne $Value.ObjectSID) { return (Get-SidString $Value.ObjectSID) }
+    $bytes = ConvertTo-CasaByteArray $Value
+    if ($bytes -and $bytes.Length -ge 8) {
+        try { return (New-Object System.Security.Principal.SecurityIdentifier($bytes, 0)).Value } catch { }
+    }
+    if ($Value.PSObject.Properties['SID'] -and $null -ne $Value.SID -and -not [object]::ReferenceEquals($Value, $Value.SID)) { return (Get-SidString $Value.SID) }
+    if ($Value.PSObject.Properties['ObjectSID'] -and $null -ne $Value.ObjectSID -and -not [object]::ReferenceEquals($Value, $Value.ObjectSID)) { return (Get-SidString $Value.ObjectSID) }
     return ''
+}
+function Get-CasaSidFromDn {
+    param([string]$DN)
+    if (-not $script:CasaLdap -or [string]::IsNullOrWhiteSpace($DN)) { return '' }
+    $de = $null
+    try {
+        $de = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + $DN)
+        try { $de.RefreshCache(@('objectSid')) } catch { }
+        $raw = $null
+        try { $raw = $de.Properties['objectSid'].Value } catch { }
+        if ($null -eq $raw) {
+            try { $raw = $de.Properties['objectSid'][0] } catch { }
+        }
+        return (Get-SidString $raw)
+    } catch { return '' }
+    finally { try { if ($de) { $de.Dispose() } } catch { } }
 }
 function Add-Principal {
     param([string]$Sid,[string]$Name,[string]$Type,[string]$DN)
@@ -1534,9 +1600,15 @@ function Invoke-Assessment {
             Add-Coverage 'Account attributes' 'Partial' $dc ("Dropped unknown/unsupported properties: " + ((@($resolved.Dropped) | ForEach-Object { $_ }) -join ', '))
         }
         $identity=[string]$computer.SamAccountName
+        if (-not $identity) { $identity = [string]$computer.Name }
+        if (-not $identity) { $identity = [string]$RequestedAccount }
         $sid=Get-SidString $computer.SID
-        if (-not $sid) { throw 'Computer SID not returned; cannot safely match permissions.' }
         $script:computerDN=[string]$computer.DistinguishedName
+        if (-not $sid -and $script:CasaLdap -and $script:computerDN) {
+            Write-EngineStage "Computer objectSid missing from search; reading it from $($script:computerDN)..."
+            $sid = Get-CasaSidFromDn $script:computerDN
+        }
+        if (-not $sid) { throw "Computer '$identity' was found but objectSid was empty after LDAP read." }
         Add-Principal $sid $identity 'Direct account' $script:computerDN
         $uac=0
         try { $uac=[int]$computer.userAccountControl } catch { $uac=0 }
@@ -1801,6 +1873,17 @@ if ($SelfTest) {
     try { $null = Normalize-IP '127.0.0.1'; Assert-Test 'IP TryParse typed ref' $true } catch { Assert-Test 'IP TryParse typed ref' $false $_.Exception.Message }
 
     Assert-Test 'SID string' ((Get-SidString 'S-1-5-32-544') -eq 'S-1-5-32-544')
+    try {
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+        $sidBytes = New-Object byte[] $sidObj.BinaryLength
+        $sidObj.GetBinaryForm($sidBytes, 0)
+        Assert-Test 'SID from byte[]' ((Get-SidString $sidBytes) -eq 'S-1-5-32-544')
+        $asObjects = New-Object object[] $sidBytes.Length
+        for ($bi = 0; $bi -lt $sidBytes.Length; $bi++) { $asObjects[$bi] = $sidBytes[$bi] }
+        Assert-Test 'SID from object[] bytes' ((Get-SidString $asObjects) -eq 'S-1-5-32-544')
+    } catch {
+        Assert-Test 'SID byte conversion skipped (non-Windows)' $true
+    }
     Assert-Test 'SID nested' ((Get-SidString ([pscustomobject]@{SID='S-1-1-0'})) -eq 'S-1-1-0')
     Assert-Test 'SID null' ((Get-SidString $null) -eq '')
     try {

@@ -44,7 +44,7 @@ Run it in **Windows PowerShell 5.1**. Live directory reads use LDAP/ADSI with th
 
 - Domain, optional Directory DC (blank = current logon / discover), output folder, open HTML
 - **Run queued assessment** starts `powershell.exe -File` so the window does not freeze
-- Failure dialogs include the GUI version (must be **v4.0**). Copy **both** `.ps1` files
+- Failure dialogs include the GUI version (must be **v4.1**). Copy **both** `.ps1` files
 - Engine stdout and stderr are not redirected. Activity is `%TEMP%\casa-out-*.txt`
 
 ```powershell
@@ -69,6 +69,7 @@ Each run writes a timestamped folder with `Assessment.html` plus CSV tables. Ope
 
 ## Bugs fixed in this revision
 
+- **LDAP found the domain but dropped objectSid.** DirectorySearcher often returns `objectSid` as a collection, not `[byte[]]`, so SID conversion failed after a successful bind. The engine now coerces SID bytes and, if needed, reads `objectSid` from the computer DN.
 - **Applied AD access was hidden.** ACL scoring previously kept only ACEs whose trustee was already the computer or one of its groups, so delegated helpdesk / user / group control of the computer did not appear. The computer object and its OU now list every write/control trustee.
 - **ADWS credential rejection.** Bind uses LDAP/ADSI first with the current Windows logon. ADWS is only a fallback.
 - **GUI extra scans.** Events, domain-wide RBCD/gMSA, local Administrators, and certificate-template options are no longer on the form.
