@@ -4,7 +4,7 @@ Collection of Windows administration scripts.
 
 ## Computer account security assessment
 
-**[Invoke-ComputerAccountSecurityAssessment.ps1](Invoke-ComputerAccountSecurityAssessment.ps1)** is a read-only Active Directory computer-identity assessment for incident response (configuration, memberships, candidate ACLs, delegation/gMSA, optional Security events). It does not retrieve passwords or tickets.
+**[Invoke-ComputerAccountSecurityAssessment.ps1](Invoke-ComputerAccountSecurityAssessment.ps1)** is a read-only check of a computer account, the directory ACLs applied to it and its OU, and Kerberos delegation on that object. It does not retrieve passwords or tickets.
 
 ```powershell
 .\Invoke-ComputerAccountSecurityAssessment.ps1 -SelfTest

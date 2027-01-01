@@ -26,7 +26,7 @@ param(
     [switch]$SkipStaRelaunch
 )
 $ErrorActionPreference = 'Stop'
-$script:GuiVersion = '3.0'
+$script:GuiVersion = '4.0'
 
 function New-GuiList { return ,(New-Object 'System.Collections.Generic.List[object]') }
 function Get-ObjectList {
@@ -683,7 +683,7 @@ function Show-AssessmentGui {
     $script:LastRunFolder = ''
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = 'Machine identity security assessment'
+    $form.Text = 'Computer account access review'
     $form.StartPosition = 'CenterScreen'
     $form.MinimumSize = New-Object System.Drawing.Size(1120, 760)
     $form.Size = New-Object System.Drawing.Size(1280, 860)
@@ -695,7 +695,7 @@ function Show-AssessmentGui {
     $statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
     $statusLabel.Spring = $true
     $statusLabel.TextAlign = 'MiddleLeft'
-    $statusLabel.Text = 'Read-only directory assessment. Add computer accounts, then Run queued.'
+    $statusLabel.Text = 'Read-only: computer account, applied AD access, and delegation. Add accounts, then Run.'
     [void]$status.Items.Add($statusLabel)
     $form.Controls.Add($status)
 
@@ -715,9 +715,9 @@ function Show-AssessmentGui {
     $header.BackColor = $script:colHeader
     $hdrKicker = New-Label 'IDENTITY & DIRECTORY SERVICES  |  INCIDENT RESPONSE' $script:fontSmall ([System.Drawing.Color]::FromArgb(203,220,232)) -Auto
     $hdrKicker.Location = New-Object System.Drawing.Point(22, 8)
-    $hdrTitle = New-Label 'Machine identity security assessment' $script:fontTitle ([System.Drawing.Color]::White) -Auto
+    $hdrTitle = New-Label 'Computer account access review' $script:fontTitle ([System.Drawing.Color]::White) -Auto
     $hdrTitle.Location = New-Object System.Drawing.Point(20, 26)
-    $hdrSub = New-Label ("v{0}  |  one or many computer accounts  |  no passwords or tickets" -f $script:GuiVersion) $script:fontSmall ([System.Drawing.Color]::FromArgb(203,220,232)) -Auto
+    $hdrSub = New-Label ("v{0}  |  computer object, AD ACLs, delegation  |  no passwords or tickets" -f $script:GuiVersion) $script:fontSmall ([System.Drawing.Color]::FromArgb(203,220,232)) -Auto
     $hdrSub.Location = New-Object System.Drawing.Point(22, 54)
     $header.Controls.AddRange(@($hdrKicker, $hdrTitle, $hdrSub))
     $root.Controls.Add($header, 0, 0)
@@ -845,38 +845,18 @@ function Show-AssessmentGui {
     $outRow.Controls.Add($txtOut, 0, 0); $outRow.Controls.Add($btnBrowse, 1, 0)
     $numAge = New-Object System.Windows.Forms.NumericUpDown
     $numAge.Minimum = 1; $numAge.Maximum = 3650; $numAge.Value = 60; $numAge.Dock = 'Left'; $numAge.Width = 90
-    $chkEvents = New-Object System.Windows.Forms.CheckBox
-    $chkEvents.Text = 'Query Security events (slow)'; $chkEvents.AutoSize = $true; $chkEvents.ForeColor = $script:colText
-    $numHours = New-Object System.Windows.Forms.NumericUpDown
-    $numHours.Minimum = 1; $numHours.Maximum = 720; $numHours.Value = 24; $numHours.Width = 70
-    $txtEventHosts = New-TextBox -Multiline; $txtEventHosts.Height = 52; $txtEventHosts.Dock = 'Fill'
-    $txtEventHosts.Text = 'Authorized DC / destination hosts, one per line'
-    $txtIps = New-TextBox; $txtIps.Dock = 'Fill'
-    $chkCert = New-Object System.Windows.Forms.CheckBox
-    $chkCert.Text = 'Certificate template ACLs'; $chkCert.AutoSize = $true; $chkCert.ForeColor = $script:colText
-    $chkDomainWide = New-Object System.Windows.Forms.CheckBox
-    $chkDomainWide.Text = 'Scan domain RBCD, gMSA, and OU/GPO ACLs (slow)'; $chkDomainWide.AutoSize = $true; $chkDomainWide.ForeColor = $script:colText
-    $txtAdmins = New-TextBox; $txtAdmins.Dock = 'Fill'
-    $txtAcl = New-TextBox; $txtAcl.Dock = 'Fill'
     $chkOpen = New-Object System.Windows.Forms.CheckBox
     $chkOpen.Text = 'Open HTML report when a single account finishes'; $chkOpen.AutoSize = $true; $chkOpen.ForeColor = $script:colText; $chkOpen.Checked = $true
+    $lblScope = New-Label 'Each run reads the computer object, group membership, Kerberos delegation on that object, and write/control ACLs on the computer and its OU. Domain Admins / Administrators / SYSTEM are expected; other trustees are flagged.' $script:fontSmall $script:colMuted -Auto
+    $lblScope.MaximumSize = New-Object System.Drawing.Size(420, 0)
+    $lblScope.AutoSize = $true
 
     $opt.Controls.Add((Add-OptLabel 'Domain'), 0, 1); $opt.Controls.Add($txtDomain, 1, 1)
     $opt.Controls.Add((Add-OptLabel 'Directory DC'), 0, 2); $opt.Controls.Add($txtServer, 1, 2)
     $opt.Controls.Add((Add-OptLabel 'Output folder'), 0, 3); $opt.Controls.Add($outRow, 1, 3)
     $opt.Controls.Add((Add-OptLabel 'Password-age days'), 0, 4); $opt.Controls.Add($numAge, 1, 4)
-    $opt.SetColumnSpan($chkEvents, 2); $opt.Controls.Add($chkEvents, 0, 5)
-    $hoursWrap = New-Object System.Windows.Forms.FlowLayoutPanel
-    $hoursWrap.AutoSize = $true; $hoursWrap.WrapContents = $false
-    $hoursWrap.Controls.Add((Add-OptLabel 'Event hours')); $hoursWrap.Controls.Add($numHours)
-    $opt.SetColumnSpan($hoursWrap, 2); $opt.Controls.Add($hoursWrap, 0, 6)
-    $opt.Controls.Add((Add-OptLabel 'Event hosts'), 0, 7); $opt.Controls.Add($txtEventHosts, 1, 7)
-    $opt.Controls.Add((Add-OptLabel 'Expected IPs'), 0, 8); $opt.Controls.Add($txtIps, 1, 8)
-    $opt.SetColumnSpan($chkCert, 2); $opt.Controls.Add($chkCert, 0, 9)
-    $opt.SetColumnSpan($chkDomainWide, 2); $opt.Controls.Add($chkDomainWide, 0, 10)
-    $opt.Controls.Add((Add-OptLabel 'Local admins'), 0, 11); $opt.Controls.Add($txtAdmins, 1, 11)
-    $opt.Controls.Add((Add-OptLabel 'ACL search DN'), 0, 12); $opt.Controls.Add($txtAcl, 1, 12)
-    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 13)
+    $opt.SetColumnSpan($chkOpen, 2); $opt.Controls.Add($chkOpen, 0, 5)
+    $opt.SetColumnSpan($lblScope, 2); $opt.Controls.Add($lblScope, 0, 6)
 
     $action = New-Object System.Windows.Forms.Panel
     $action.Dock = 'Fill'
@@ -974,11 +954,6 @@ function Show-AssessmentGui {
     }
     function Test-IsRunning {
         return ($null -ne $script:Proc -and -not $script:Proc.HasExited)
-    }
-    function Get-OptionEventHosts {
-        $t = $txtEventHosts.Text
-        if ($txtEventHosts.ForeColor -eq $script:colMuted) { return ,(New-GuiList) }
-        return ConvertTo-LineArray $t
     }
     function Add-AccountsFromText([string]$Text) {
         $incoming = New-GuiList
@@ -1245,7 +1220,6 @@ function Show-AssessmentGui {
             if (-not (Test-Path -LiteralPath $outDir)) { [void](New-Item -Path $outDir -ItemType Directory -Force) }
             $engine = Get-AssessmentEnginePath
             $exe = Get-WindowsPowerShellExe
-            $eventHosts = Get-OptionEventHosts
             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
             $script:StdOutPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-out-$stamp.txt"
             $script:StdErrPath = Join-Path ([System.IO.Path]::GetTempPath()) "casa-err-$stamp.txt"
@@ -1262,12 +1236,6 @@ function Show-AssessmentGui {
             $plan = New-AssessmentRunPlan -Queue $script:Queue -EnginePath $engine -PowerShellExe $exe `
                 -OutputDirectory $outDir -Domain $txtDomain.Text.Trim() -Server $txtServer.Text.Trim() `
                 -PasswordAgeWarningDays ([int]$numAge.Value) `
-                -IncludeEvents ([bool]$chkEvents.Checked) -EventHours ([int]$numHours.Value) `
-                -EventComputer $eventHosts -ExpectedSourceIP (ConvertTo-LineArray $txtIps.Text) `
-                -IncludeCertificateTemplates ([bool]$chkCert.Checked) `
-                -IncludeDomainWideScan ([bool]$chkDomainWide.Checked) `
-                -LocalAdminComputer (ConvertTo-LineArray $txtAdmins.Text) `
-                -AclSearchBase (ConvertTo-LineArray $txtAcl.Text) `
                 -OpenReport ([bool]$chkOpen.Checked) `
                 -TempDirectory ([System.IO.Path]::GetTempPath())
             if ($plan.CsvPath) {
@@ -1447,19 +1415,8 @@ function Show-AssessmentGui {
             $txtAdd.ForeColor = $script:colMuted
         }
     })
-    $txtEventHosts.ForeColor = $script:colMuted
-    $txtEventHosts.Add_GotFocus({
-        if ($txtEventHosts.ForeColor -eq $script:colMuted) { $txtEventHosts.Text = ''; $txtEventHosts.ForeColor = $script:colText }
-    })
-    $txtEventHosts.Add_LostFocus({
-        if ([string]::IsNullOrWhiteSpace($txtEventHosts.Text)) {
-            $txtEventHosts.Text = 'Authorized DC / destination hosts, one per line'
-            $txtEventHosts.ForeColor = $script:colMuted
-        }
-    })
-
     Update-QueueGrid
-    Write-UiLog 'GUI ready. Assessments are read-only. No findings is not proof of no compromise.'
+    Write-UiLog 'GUI ready. Read-only computer account, applied AD access, and delegation. No findings is not proof of no compromise.'
     Write-UiLog ("If the window ever closes, the crash log is {0}" -f $script:GuiCrashLog)
     Set-Status 'Ready. Add computer accounts, then Run queued assessment.'
     [void]$form.ShowDialog()
@@ -1476,6 +1433,6 @@ try {
         $detail = $msg
         if ($_.ScriptStackTrace) { $detail = $msg + "`r`n`r`n" + $_.ScriptStackTrace }
         if ($script:GuiCrashLog) { $detail = $detail + "`r`n`r`nCrash log: " + $script:GuiCrashLog }
-        [void][System.Windows.Forms.MessageBox]::Show($detail, 'Machine identity assessment', 'OK', 'Error')
+        [void][System.Windows.Forms.MessageBox]::Show($detail, 'Computer account access review', 'OK', 'Error')
     } catch { }
 }

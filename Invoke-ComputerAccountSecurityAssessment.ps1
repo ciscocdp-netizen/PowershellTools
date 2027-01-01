@@ -400,9 +400,13 @@ function Connect-AssessmentDirectory {
     $specified = ([string]$PreferredServer).Trim().TrimStart('\')
     if ($specified -and $Account -and (Test-SameDirectoryHost $specified $Account)) {
         Write-EngineStage "Directory server '$specified' is the assessed computer, not a DC. Discovering a domain controller; the target host can be offline."
-        Add-Coverage 'Specified directory server' 'Not run' $specified 'Matches the assessed computer. Directory analysis uses a domain controller with ADWS. The computer does not need to be online.'
+        Add-Coverage 'Specified directory server' 'Not run' $specified 'Matches the assessed computer. Directory analysis uses a domain controller. The computer does not need to be online.'
         $specified = ''
     }
+    Write-EngineStage 'Binding to Active Directory with LDAP (computer object and ACLs; the assessed computer does not need to be online)...'
+    $ldap = Connect-CasaLdap $PreferredServer $PreferredDomain $Account
+    if ($ldap) { return $ldap }
+    Write-EngineStage 'LDAP bind failed. Trying Active Directory Web Services...'
     $targets = New-List
     foreach ($n in @(Get-DirectoryServerCandidates $specified $Account $PreferredDomain)) {
         if (-not [string]::IsNullOrWhiteSpace($n)) { $targets.Add($n) }
@@ -458,11 +462,8 @@ function Connect-AssessmentDirectory {
         }
     }
     $detail = ($attempts -join ' | ')
-    Write-EngineStage "ADWS bind failed on every candidate. $detail"
-    $ldap = Connect-CasaLdap $PreferredServer $PreferredDomain $Account
-    if ($ldap) { return $ldap }
     Write-EngineStage "Directory bind failed on every candidate. $detail"
-    throw "Could not bind to Active Directory. ADWS rejected this logon and LDAP/ADSI also failed. Directory analysis needs a DC that accepts this Windows logon. The assessed computer does not need to be online. Attempts: $detail"
+    throw "Could not bind to Active Directory. LDAP and ADWS both failed. Directory analysis needs a DC that accepts this Windows logon. The assessed computer does not need to be online. Attempts: $detail"
 }
 function ConvertFrom-CasaDnToDns {
     param([string]$DN)
@@ -552,7 +553,7 @@ function Search-CasaLdap {
 }
 function Connect-CasaLdap {
     param([string]$PreferredServer, [string]$PreferredDomain, [string]$Account)
-    Write-EngineStage 'ADWS rejected this logon. Trying LDAP/ADSI with the current Windows logon...'
+    Write-EngineStage 'Trying LDAP/ADSI with the current Windows logon...'
     $hosts = New-List
     foreach ($n in @(Get-DirectoryServerCandidates $PreferredServer $Account $PreferredDomain)) {
         if ($n) { $hosts.Add($n) }
@@ -616,7 +617,7 @@ function Connect-CasaLdap {
             if ($PreferredDomain -and $PreferredDomain -ine $dnsRoot -and $PreferredDomain -ine $netbios) {
                 throw "LDAP domain '$dnsRoot' does not match requested domain '$PreferredDomain'."
             }
-            Add-Coverage 'Directory connection' 'Complete' $ldapHost "LDAP/ADSI bind after ADWS rejected credentials. Domain=$dnsRoot; naming context=$dn. The assessed computer does not need to be online."
+            Add-Coverage 'Directory connection' 'Complete' $ldapHost "LDAP/ADSI bind. Domain=$dnsRoot; naming context=$dn. The assessed computer does not need to be online."
             Write-EngineStage "LDAP bind succeeded on $ldapHost ($dnsRoot)."
             return [pscustomobject]@{ DC = $ldapHost; Domain = $domainObj }
         } catch {
@@ -1057,8 +1058,76 @@ function Get-RightLabel {
         '5b47d60f-6090-40b2-9f37-2a4de88f3063' { 'msDS-KeyCredentialLink' }
         '3f78c3e5-f79a-46bd-a0b8-9d18116ddc79' { 'msDS-AllowedToActOnBehalfOfOtherIdentity' }
         'f3a64788-5306-11d1-a9c5-0000f80367c1' { 'servicePrincipalName' }
+        '72e39547-0c18-11d1-aebd-0000f80367c1' { 'Validated DNS host name' }
+        'bf967a68-0de6-11d0-a285-00aa003049e2' { 'userAccountControl' }
+        '4c164200-20c0-11d0-a768-00aa006e0529' { 'User-Account-Restrictions' }
         default { $Id.ToString() }
     }
+}
+function Get-CasaParentDn {
+    param([string]$DN)
+    if ([string]::IsNullOrWhiteSpace($DN)) { return '' }
+    $i = $DN.IndexOf(',')
+    if ($i -lt 0) { return '' }
+    return $DN.Substring($i + 1)
+}
+function Test-IsExpectedComputerController {
+    param([string]$Sid)
+    if ([string]::IsNullOrWhiteSpace($Sid)) { return $false }
+    if ($Sid -eq 'S-1-5-18' -or $Sid -eq 'S-1-5-32-544') { return $true }
+    if ($script:domainSid) {
+        if ($Sid -eq ($script:domainSid + '-512')) { return $true }
+        if ($Sid -eq ($script:domainSid + '-519')) { return $true }
+        if ($Sid -eq ($script:domainSid + '-518')) { return $true }
+    }
+    return $false
+}
+function Test-IsSensitiveComputerRight {
+    param([string]$RightName, [int]$Rights)
+    if (($Rights -band 0xF01FF) -eq 0xF01FF) { return $true }
+    if (($Rights -band 0xC0000) -ne 0) { return $true }
+    if (($Rights -band 0x20028) -eq 0x20028) { return $true }
+    $n = [string]$RightName
+    if ($n -eq 'All / unspecified') { return $true }
+    if ($n -eq 'Reset Password') { return $true }
+    if ($n -eq 'msDS-KeyCredentialLink') { return $true }
+    if ($n -eq 'msDS-AllowedToActOnBehalfOfOtherIdentity') { return $true }
+    if ($n -eq 'servicePrincipalName') { return $true }
+    if ($n -eq 'Validated DNS host name') { return $true }
+    if ($n -eq 'userAccountControl') { return $true }
+    if ($n -eq 'User-Account-Restrictions') { return $true }
+    return $false
+}
+function Resolve-CasaTrustee {
+    param([string]$Sid)
+    if ([string]::IsNullOrWhiteSpace($Sid)) { return $null }
+    if ($script:principals.ContainsKey($Sid)) { return $script:principals[$Sid] }
+    $name = $Sid
+    $dn = ''
+    try {
+        $ident = New-Object System.Security.Principal.SecurityIdentifier $Sid
+        $name = $ident.Translate([System.Security.Principal.NTAccount]).Value
+    } catch { }
+    if ($script:CasaLdap) {
+        $de = $null
+        try {
+            $de = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + '<SID=' + $Sid + '>')
+            $sam = ''
+            $cn = ''
+            try { $sam = [string]$de.Properties['sAMAccountName'][0] } catch { }
+            try { $cn = [string]$de.Properties['name'][0] } catch { }
+            try { $dn = [string]$de.Properties['distinguishedName'][0] } catch { }
+            if ($sam) { $name = $sam } elseif ($cn) { $name = $cn }
+        } catch { }
+        finally { try { if ($de) { $de.Dispose() } } catch { } }
+    }
+    $source = 'Directory trustee'
+    if (Test-IsExpectedComputerController $Sid) { $source = 'Expected directory admin' }
+    elseif (Test-IsBroadSid $Sid $script:domainSid) { $source = 'Broad' }
+    elseif ($Sid -eq 'S-1-5-10') { $source = 'SELF' }
+    elseif ($Sid -eq 'S-1-5-32-548') { $source = 'Account Operators' }
+    Add-Principal $Sid $name $source $dn
+    return $script:principals[$Sid]
 }
 function Get-HtmlTable {
     param([string]$Title,$Rows,[string]$Description='')
@@ -1116,7 +1185,7 @@ function Save-Report {
     $head = @"
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Machine identity security assessment</title>
+<title>Computer account access review</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#17283b;font:15px/1.5 Segoe UI,Arial,sans-serif}
 header{background:#10263b;color:white;padding:32px 5%}h1{font-size:30px;line-height:1.1;margin:8px 0}header p{margin:8px 0;color:#cbdce8}main{max-width:1600px;margin:auto;padding:22px 4%}h2{font-size:20px;margin:0 0 8px}
@@ -1125,9 +1194,9 @@ header{background:#10263b;color:white;padding:32px 5%}h1{font-size:30px;line-hei
 section{background:white;border:1px solid #d5e1ea;border-radius:8px;padding:20px;margin-bottom:16px}p.sub{margin:0 0 12px;color:#506377}span.count{font-size:13px;color:#526579;font-weight:normal}
 .tablewrap{overflow:auto;max-height:550px}table{width:100%;border-collapse:collapse;font-size:13px}th{position:sticky;top:0;background:#e7eff5;text-align:left}td,th{border-bottom:1px solid #dbe5ed;padding:9px 12px;vertical-align:top;overflow-wrap:anywhere}td{min-width:95px}tr:nth-child(even){background:#f7fafc}.pill{white-space:nowrap;border-radius:15px;padding:3px 9px;font-weight:600;background:#e2e8f0}.Critical{color:#9b1c1c;background:#fee2e2}.High{color:#9a3412;background:#ffedd5}.Review{color:#755500;background:#fef3c7}.Info{color:#1e4e77;background:#dbeafe}.empty{color:#667686}.footer{color:#667686;font-size:13px;margin:24px 0}tr[hidden]{display:none}
 @media print{body{background:white}.toolbar{display:none}.tablewrap{overflow:visible;max-height:none}header{background:white;color:#17283b;padding:10px}header p{color:#334155}section{break-inside:auto}th{position:static}main{padding:0}.metric{break-inside:avoid}}
-</style></head><body><header><p>IDENTITY &amp; DIRECTORY SERVICES | INCIDENT RESPONSE</p><h1>Machine identity security assessment</h1><p><b>$(Escape-Html $Identity)</b> &middot; $(Escape-Html $DomainName)</p><p>Directory server: $(Escape-Html $DC) &nbsp; | &nbsp; Generated: $(Escape-Html $generated)</p></header>
+</style></head><body><header><p>IDENTITY &amp; DIRECTORY SERVICES | INCIDENT RESPONSE</p><h1>Computer account access review</h1><p><b>$(Escape-Html $Identity)</b> &middot; $(Escape-Html $DomainName)</p><p>Directory server: $(Escape-Html $DC) &nbsp; | &nbsp; Generated: $(Escape-Html $generated)</p></header>
 <main><div class="metrics"><div class="metric critical"><strong>$critical</strong><span>Critical findings</span></div><div class="metric high"><strong>$high</strong><span>High findings</span></div><div class="metric"><strong>$review</strong><span>Review findings</span></div><div class="metric"><strong>$gaps</strong><span>Coverage gaps / skipped checks</span></div></div>
-<div class="notice"><b>Interpretation:</b> Findings flag configurations and observed events for analyst review. A permission entry is not a full effective-access calculation. No findings is not proof that an account is safe or that compromise did not occur. Review the coverage table and correlate results with EDR evidence.</div>
+<div class="notice"><b>Interpretation:</b> This report is the computer account, the directory ACLs applied to it and its OU, and Kerberos delegation on the object. An ACE is not a Windows effective-access calculation. No findings is not proof the account is safe. Correlate with EDR.</div>
 <div class="toolbar"><input id="search" type="search" placeholder="Search all report tables" aria-label="Search report"><select id="severity" aria-label="Finding severity"><option value="">All severities</option><option>Critical</option><option>High</option><option>Review</option><option>Info</option></select><button onclick="window.print()">Print / save PDF</button></div>
 "@
     $parts = @(
@@ -1135,10 +1204,9 @@ section{background:white;border:1px solid #d5e1ea;border-radius:8px;padding:20px
         (Get-HtmlTable 'Coverage and query status' $script:coverage 'Partial, Error and Not run are assessment gaps. Complete means the stated query returned within its limit, not that all effective access is known.'),
         (Get-HtmlTable 'Computer account configuration' $script:configuration 'Snapshot from the selected domain controller. Approximate logon time is not an incident timeline.'),
         (Get-HtmlTable 'Security and direct group memberships' $script:groups 'Authorization groups include transitive security memberships; direct groups may include distribution groups.'),
-        (Get-HtmlTable 'Matching directory ACL entries and ownership' $script:aclRows 'Candidate assignments to the computer, its groups or broadly applicable identities. Allow/deny, GUID and inheritance are retained. These are not effective permissions.'),
-        (Get-HtmlTable 'Delegation, gMSA and local admin relationships' $script:relations 'Configuration, authorization policies and optional local Administrators group matches; no secret material is requested.'),
-        (Get-HtmlTable 'Domain context and trusts' $script:context 'Trust configuration is not proof of reachability or cross-domain resource access.'),
-        (Get-HtmlTable 'Security events' $script:events 'Targeted account-name or SID matches only. Success means the event operation succeeded; it does not establish malicious intent or remote code execution.')
+        (Get-HtmlTable 'Directory access applied to this computer' $script:aclRows 'Write and control ACEs on this computer object and its OU. Expected Domain Admins / Administrators / SYSTEM are listed; other trustees are findings. These are not Windows effective permissions.'),
+        (Get-HtmlTable 'Delegation on this computer' $script:relations 'Unconstrained, constrained, and resource-based constrained delegation configured on this account. No passwords or tickets are requested.'),
+        (Get-HtmlTable 'Domain context' $script:context 'Selected domain naming context used for the bind.')
     )
     $tail = @'
 <section><h2>Limitations and follow-up</h2>
@@ -1171,7 +1239,7 @@ function Test-InDomain {
     return ($DN.Equals($Root,[StringComparison]::OrdinalIgnoreCase) -or $DN.EndsWith(','+$Root,[StringComparison]::OrdinalIgnoreCase))
 }
 function Add-AclObject {
-    param($Object,[string]$Scope)
+    param($Object,[string]$Scope,[switch]$ReportAllTrustees)
     if ($script:seenAcl.ContainsKey($Object.DistinguishedName)) { return }
     $script:seenAcl[$Object.DistinguishedName]=$true
     $sd=ConvertTo-AdSecurity $Object.nTSecurityDescriptor
@@ -1183,19 +1251,26 @@ function Add-AclObject {
     try {
         $owner = $sd.GetOwner([System.Security.Principal.SecurityIdentifier])
         $ownerSid = Get-SidString $owner
-        if ($script:principals.ContainsKey($ownerSid) -and $script:principals[$ownerSid].Source -ne 'Broad') {
-            $p=$script:principals[$ownerSid]
-            $script:aclRows.Add([pscustomobject][ordered]@{Object=$Object.DistinguishedName;Class=(Format-Value $Object.ObjectClass);Scope=$Scope;Trustee=$p.Name;SID=$ownerSid;Via=$p.Source;Type='Owner';Rights='Ownership';RightScope='Ownership';ObjectType='';Inherited='';Inheritance='';InheritanceFlags='';Propagation='';InheritedObjectType=''})
-            Add-Finding 'High' 'Directory ownership' 'Matching principal owns a directory object' "$($p.Name) owns $($Object.DistinguishedName)" 'Validate owner and actual control; ownership alone does not prove unrestricted write access.'
+        $ownerPrincipal = $null
+        if ($ReportAllTrustees) { $ownerPrincipal = Resolve-CasaTrustee $ownerSid }
+        elseif ($script:principals.ContainsKey($ownerSid)) { $ownerPrincipal = $script:principals[$ownerSid] }
+        if ($ownerPrincipal -and $ownerPrincipal.Source -ne 'Broad') {
+            $script:aclRows.Add([pscustomobject][ordered]@{Object=$Object.DistinguishedName;Class=(Format-Value $Object.ObjectClass);Scope=$Scope;Trustee=$ownerPrincipal.Name;SID=$ownerSid;Via=$ownerPrincipal.Source;Type='Owner';Rights='Ownership';RightScope='Ownership';ObjectType='';Inherited='';Inheritance='';InheritanceFlags='';Propagation='';InheritedObjectType=''})
+            if ($ReportAllTrustees -and -not (Test-IsExpectedComputerController $ownerSid)) {
+                Add-Finding 'High' 'Directory ownership' 'Unexpected owner on computer or OU' "$($ownerPrincipal.Name) owns $($Object.DistinguishedName)" 'Validate owner. Ownership can write the DACL. Domain Admins / Administrators / SYSTEM are treated as expected.'
+            }
         }
         $rules=$sd.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
         $writeMask = 0xD016B # Create/Delete Child, Self, WriteProperty, DeleteTree, ExtendedRight, Delete, WriteDacl, WriteOwner
         foreach ($ace in $rules) {
             $sid=Get-SidString $ace.IdentityReference
-            if (-not $script:principals.ContainsKey($sid)) { continue }
+            if (-not $sid) { continue }
+            $p = $null
+            if ($ReportAllTrustees) { $p = Resolve-CasaTrustee $sid }
+            elseif ($script:principals.ContainsKey($sid)) { $p = $script:principals[$sid] }
+            if (-not $p) { continue }
             $rights=[int]$ace.ActiveDirectoryRights
             if (($rights -band $writeMask) -eq 0) { continue }
-            $p=$script:principals[$sid]
             $rightName=Get-RightLabel $ace.ObjectType
             $script:aclRows.Add([pscustomobject][ordered]@{
                 Object=$Object.DistinguishedName;Class=(Format-Value $Object.ObjectClass);Scope=$Scope
@@ -1206,21 +1281,24 @@ function Add-AclObject {
                 Propagation=[string]$ace.PropagationFlags;InheritedObjectType=[string]$ace.InheritedObjectType
             })
             if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-            # Inherit-only ACEs don't apply to this exact object. Retain them in evidence.
             $inheritOnly=($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
-            $isDaclOrOwner = ($rights -band 0xC0000) -ne 0
-            $isGenericAll = ($rights -band 0xF01FF) -eq 0xF01FF
-            $isGenericWrite = ($rights -band 0x20028) -eq 0x20028
-            $isReplication = ($rightName -like 'Replicating Directory Changes*' -and ($rights -band 0x100))
+            if ($inheritOnly) { continue }
+            $sensitive = Test-IsSensitiveComputerRight $rightName $rights
             $severity='Review'
-            if (($isDaclOrOwner -or $isGenericAll -or $isGenericWrite -or $isReplication) -and -not $inheritOnly) { $severity='High' }
-            # Directly named rights on the identity's own object may be legitimate; no escalation assumed.
-            if ($script:computerDN -and $Object.DistinguishedName -ieq $script:computerDN -and $severity -eq 'High') { $severity='Review' }
-            if ($p.Source -eq 'Broad' -and $severity -eq 'Review') { continue } # Keep baseline grants in ACL evidence, not thousands of finding rows.
-            # Do not label child-creation, SELF or attribute-specific writes as confirmed full control.
-            $action='Review ACL in ADUC Advanced Security; evaluate deny entries, inheritance, object scope and business need using an authorized account.'
-            $description="$($p.Name) [$($p.Source)] -> $($Object.DistinguishedName); $($ace.ActiveDirectoryRights); $rightName; Inherited=$($ace.IsInherited); InheritOnly=$inheritOnly"
-            Add-Finding $severity 'Directory ACL' 'Candidate write/control assignment' $description $action
+            if ($sensitive) { $severity='High' }
+            if ($p.Source -eq 'Broad' -and $sensitive) { $severity='Critical' }
+            if ($sid -eq 'S-1-5-32-548') { $severity='High' }
+            if ($ReportAllTrustees) {
+                if (Test-IsExpectedComputerController $sid) { continue }
+                if ($sid -eq 'S-1-5-10' -and -not $sensitive) { continue }
+                if ($sid -eq 'S-1-3-0') { continue }
+            } else {
+                if ($script:computerDN -and $Object.DistinguishedName -ieq $script:computerDN -and $severity -eq 'High') { $severity='Review' }
+                if ($p.Source -eq 'Broad' -and $severity -eq 'Review') { continue }
+            }
+            $action='Review this ACE in ADUC Advanced Security. Confirm the trustee is an approved computer administrator. Deny, inheritance, and object type can change actual access.'
+            $description="$($p.Name) [$($p.Source)] -> $($Object.DistinguishedName); $($ace.ActiveDirectoryRights); $rightName; Inherited=$($ace.IsInherited)"
+            Add-Finding $severity 'Directory ACL' 'Write or control access on computer or OU' $description $action
         }
     } catch {
         $script:aclUnavailable++
@@ -1228,12 +1306,12 @@ function Add-AclObject {
     }
 }
 function Read-BaseAcl {
-    param([string]$DN,[string]$Scope,[string]$DC)
+    param([string]$DN,[string]$Scope,[string]$DC,[switch]$ReportAllTrustees)
     if ($script:seenAcl.ContainsKey($DN)) { return }
     try {
         if ($script:CasaLdap) { $o = Get-CasaLdapObject $DN @('nTSecurityDescriptor','objectClass','distinguishedName') }
         else { $o=Get-ADObject -Identity $DN -Server $DC -Properties nTSecurityDescriptor -ErrorAction Stop }
-        Add-AclObject $o $Scope
+        Add-AclObject $o $Scope -ReportAllTrustees:$ReportAllTrustees
     } catch { $script:aclUnavailable++; Add-Problem 'Object ACL' $DN $_.Exception.Message }
 }
 function Read-AclScope {
@@ -1417,7 +1495,7 @@ function Invoke-Assessment {
     $script:context=New-List
     $script:events=New-List
     $script:principals=@{}; $script:principalDNs=@{}; $script:seenAcl=@{}
-    $script:aclUnavailable=0; $script:computerDN=''
+    $script:aclUnavailable=0; $script:computerDN=''; $script:domainSid=''
     $dc=''; $domainName=$RequestedDomain; $identity=$RequestedAccount
     [void](New-Item -Path $Folder -ItemType Directory -Force)
     try {
@@ -1427,6 +1505,7 @@ function Invoke-Assessment {
         $domainName=$domainObj.DNSRoot
         $root=[string]$domainObj.DistinguishedName
         $domainSid=Get-SidString $domainObj.DomainSID
+        $script:domainSid=$domainSid
         Add-Coverage 'Directory connection' 'Complete' $dc "Domain=$domainName; naming context=$root"
         Write-EngineStage "Connected to $dc ($domainName). Reading account configuration..."
         Write-SafeProgress -Id 1 -Activity "Assessing $RequestedAccount" -Status 'Account configuration' -PercentComplete 10
@@ -1445,6 +1524,7 @@ function Invoke-Assessment {
             $domainName = $domainObj.DNSRoot
             $root = [string]$domainObj.DistinguishedName
             $domainSid = Get-SidString $domainObj.DomainSID
+            $script:domainSid=$domainSid
             $lookup = ConvertTo-ComputerLookup $RequestedAccount $domainObj
             $resolved = Get-AdComputerWithPropertyFallback -Lookup $lookup -DC $dc -Properties $props
             Add-Coverage 'Directory connection' 'Partial' $dc "Retried account lookup after ADWS error; now using $dc."
@@ -1583,9 +1663,23 @@ function Invoke-Assessment {
             Add-Finding 'High' 'Delegation' 'Constrained delegation target configured' "$identity -> $spn" 'Validate legitimate target and scope; correlate with actual service ticket activity.'
         }
         foreach ($p in @($computer.PrincipalsAllowedToDelegateToAccount | Where-Object {$_})) {
-            $script:relations.Add([pscustomobject][ordered]@{Type='RBCD on assessed computer';Target=$identity;Trustee=Format-Value $p;Via='Target policy';Detail='Principal listed on this computer; not necessarily a privilege of this computer.'})
-            Add-Finding 'Review' 'Delegation' 'Assessed computer accepts resource-based delegation' "Listed principal: $(Format-Value $p)" 'Confirm each listed trustee and administrative change history.'
+            $psid = Get-SidString $p
+            $trustee = if ($psid) { Resolve-CasaTrustee $psid } else { $null }
+            $tname = if ($trustee) { $trustee.Name } else { Format-Value $p }
+            $script:relations.Add([pscustomobject][ordered]@{Type='RBCD on assessed computer';Target=$identity;Trustee=$tname;Via='msDS-AllowedToActOnBehalfOfOtherIdentity';Detail="SID=$psid. This trustee can impersonate services on this computer if the service honors RBCD."})
+            Add-Finding 'High' 'Delegation' 'Resource-based constrained delegation trustee on this computer' "$tname ($psid) -> $identity" 'Confirm this trustee is an approved service. Unexpected RBCD is a common persistence and lateral-movement method.'
         }
+        Write-EngineStage 'Reading access applied to this computer object and its OU...'
+        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Computer and OU directory ACLs' -PercentComplete 55
+        Read-BaseAcl $script:computerDN 'Computer account' $dc -ReportAllTrustees
+        $parentDn = Get-CasaParentDn $script:computerDN
+        if ($parentDn -and (Test-InDomain $parentDn $root)) {
+            Read-BaseAcl $parentDn 'Computer OU / container' $dc -ReportAllTrustees
+            Add-Coverage 'OU / container ACL' $(if($script:aclUnavailable){'Partial'}else{'Complete'}) $parentDn 'Delegated rights on the OU that can change this computer object.'
+        }
+        Add-Coverage 'Computer object ACL' $(if($script:aclUnavailable){'Partial'}else{'Complete'}) $script:computerDN 'Every write/control ACE on this computer account. Domain Admins, Administrators, and SYSTEM are listed as expected; other trustees are flagged.'
+        $script:context.Add([pscustomobject][ordered]@{Type='Domain';Name=$domainName;Detail="Bind=$dc; DomainMode=$($domainObj.DomainMode); Forest=$($domainObj.Forest)"})
+        Add-Coverage 'Assessment scope' 'Complete' $identity 'Computer account, group membership, Kerberos delegation on this object, and directory ACLs on this computer and its OU.'
         if ($IncludeDomainWideScan) {
             Write-EngineStage "Domain-wide RBCD scan (up to $MaxRelationshipObjects computers). This can take minutes on a large domain..."
             try {
@@ -1663,162 +1757,10 @@ function Invoke-Assessment {
                 $status=if ($gmsas.Count -gt $MaxRelationshipObjects -or $unresolved) {'Partial'} else {'Complete'}
                 Add-Coverage 'gMSA policies' $status $root "Examined $([Math]::Min($gmsas.Count,$MaxRelationshipObjects)); cap=$MaxRelationshipObjects; empty or unavailable policy=$unresolved. Policy only; no password access attempted."
             } catch { Add-Problem 'gMSA policies' $root $_.Exception.Message }
-        } else {
-            Add-Coverage 'RBCD computer policies' 'Not run' $root 'Domain-wide RBCD enumeration skipped. This computer''s own PrincipalsAllowedToDelegateToAccount was still read. Enable -IncludeDomainWideScan (GUI: Scan domain RBCD / gMSA / OU-GPO ACLs).'
-            Add-Coverage 'gMSA policies' 'Not run' $root 'Domain-wide gMSA retrieval-policy enumeration skipped. Enable -IncludeDomainWideScan. No managed password is retrieved.'
+            Read-AclScope $root '(|(objectClass=organizationalUnit)(objectClass=groupPolicyContainer))' $MaxCriticalObjects 'OUs and GPO directory objects' $dc
         }
 
-        Write-EngineStage 'Reading domain context, computer ACL, AdminSDHolder, and privileged-group ACLs...'
-        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Domain context and ACLs' -PercentComplete 55
-        try {
-            $quota=$null
-            foreach ($qn in @('ms-DS-MachineAccountQuota','msDS-MachineAccountQuota')) {
-                try {
-                    if ($script:CasaLdap) { $quotaObj = Get-CasaLdapObject $root @($qn) }
-                    else { $quotaObj=Get-ADObject -Identity $root -Server $dc -Properties $qn -ErrorAction Stop }
-                    $qp=$quotaObj.PSObject.Properties[$qn]
-                    if ($qp) { $quota=$qp.Value }
-                    break
-                } catch {
-                    $pname=Get-ExceptionParameterName $_
-                    if ($pname -eq $qn) { continue }
-                    throw
-                }
-            }
-            $script:context.Add([pscustomobject][ordered]@{Type='Domain';Name=$domainName;Detail="MachineAccountQuota=$(Format-Value $quota); DomainMode=$($domainObj.DomainMode); Forest=$($domainObj.Forest)"})
-            if ($null -eq $quota) { Add-Coverage 'Machine account quota' 'Partial' $root 'Attribute not returned.' }
-            else {
-                Add-Coverage 'Machine account quota' 'Complete' $root "Value=$quota"
-                if ([int]$quota -gt 0) { Add-Finding 'Review' 'Domain baseline' 'Nonzero machine account creation quota' "Quota=$quota" 'Review domain join policy and delegated creation rights. This is domain context, not proof that this account can create more objects.' }
-            }
-        } catch { Add-Problem 'Machine account quota' $root $_.Exception.Message }
-        try {
-            $trusts= if ($script:CasaLdap) { @(Get-CasaLdapTrusts) } else { @(Get-ADTrust -Filter * -Server $dc -ErrorAction Stop) }
-            foreach ($t in $trusts) {
-                $script:context.Add([pscustomobject][ordered]@{Type='Trust';Name=$t.Name;Detail="Direction=$($t.Direction); IntraForest=$($t.IntraForest); ForestTransitive=$($t.ForestTransitive); SelectiveAuthentication=$($t.SelectiveAuthentication); SIDFilteringQuarantined=$($t.SIDFilteringQuarantined); SIDFilteringForestAware=$($t.SIDFilteringForestAware)"})
-            }
-            Add-Coverage 'Domain trusts' 'Complete' $domainName "$($trusts.Count) trust records returned. Connectivity/access not tested."
-        } catch { Add-Problem 'Domain trusts' $domainName $_.Exception.Message }
-        Read-BaseAcl $root 'Domain root' $dc
-        Read-BaseAcl "CN=AdminSDHolder,CN=System,$root" 'AdminSDHolder' $dc
-        Read-BaseAcl $script:computerDN 'Assessed computer' $dc
-        # Domain-wide OU/GPO ACL enumeration is optional: nTSecurityDescriptor on
-        # hundreds of objects is the usual multi-minute hang for a single-account run.
-        if ($IncludeDomainWideScan) {
-            Read-AclScope $root '(|(objectClass=organizationalUnit)(objectClass=groupPolicyContainer))' $MaxCriticalObjects 'OUs and GPO directory objects' $dc
-        } else {
-            Add-Coverage 'ACL scope' 'Not run' $root 'OU and GPO directory ACL enumeration skipped. Domain root, AdminSDHolder, the computer object, and privileged-group ACLs were still read. Enable -IncludeDomainWideScan.'
-        }
-        $criticalRids=@(512,516,520,526)
-        $isForestRoot = $false
-        try {
-            if ($script:CasaLdap) { $isForestRoot = ($domainName -ieq $domainObj.Forest) }
-            else {
-            $forestObj = Get-ADForest -Server $dc -ErrorAction Stop
-            $isForestRoot = ($domainName -ieq $forestObj.RootDomain) -or ($domainName -ieq $forestObj.Name)
-            }
-        } catch {
-            $isForestRoot = ($domainName -ieq $domainObj.Forest)
-        }
-        if ($isForestRoot) { $criticalRids+=@(518,519,527) }
-        foreach ($rid in $criticalRids) {
-            try {
-                $g=Get-CasaDirectoryGroup "$domainSid-$rid" $dc
-                Read-BaseAcl $g.DistinguishedName 'Privileged domain group' $dc
-            } catch {
-                # Some RIDs exist only in the forest root or newer schemas. Do not hide missing coverage.
-                Add-Coverage 'Privileged group ACL' 'Partial' "$domainSid-$rid" "Group not found or not readable: $($_.Exception.Message)"
-            }
-        }
-        foreach ($builtin in $builtinPriv) {
-            try {
-                $g=Get-CasaDirectoryGroup $builtin $dc
-                Read-BaseAcl $g.DistinguishedName 'Builtin privileged group' $dc
-            } catch { Add-Coverage 'Privileged group ACL' 'Partial' $builtin $_.Exception.Message }
-        }
-        Add-Coverage 'ACL base objects' $(if($script:aclUnavailable){'Partial'}else{'Complete'}) $root "Unique objects inspected/attempted so far=$($script:seenAcl.Count); unavailable ACLs=$script:aclUnavailable. See individual error rows and capped scopes."
-        if ($AclSearchBase) {
-            foreach ($base in $AclSearchBase) {
-                if (-not (Test-InDomain $base $root)) {
-                    Add-Coverage 'Optional ACL subtree' 'Not run' $base 'Search base outside selected domain; use a separate authorized domain assessment.'
-                    continue
-                }
-                Read-AclScope $base '(objectClass=*)' $MaxAclObjects 'User-specified subtree' $dc
-            }
-        } else {
-            Add-Coverage 'Optional ACL subtree' 'Not run' $root 'No -AclSearchBase specified; arbitrary AD user, computer and group ACLs outside default scope were not scanned.'
-        }
-        if ($LocalAdminComputer) {
-            Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Requested local Administrators group checks' -PercentComplete 78
-            foreach ($hostName in (Get-UniqueHostNames $LocalAdminComputer)) {
-                try {
-                    Write-EngineStage "Local Administrators on $hostName (CIM timeout 8s)..."
-                    $system = $null
-                    $members = @()
-                    try {
-                        $system = Get-CimInstance -ClassName Win32_ComputerSystem -ComputerName $hostName -OperationTimeoutSec 8 -ErrorAction Stop
-                    } catch {
-                        if ($_.Exception.Message -match 'timed out|timeout|expired') { throw }
-                        $system = Get-WmiObject -Class Win32_ComputerSystem -ComputerName $hostName -ErrorAction Stop
-                    }
-                    if ($system.DomainRole -in 4,5) {
-                        Add-Coverage 'Local Administrators' 'Not run' $hostName 'Host is a domain controller; it has no ordinary local SAM Administrators group. Review domain builtin group ACL/membership separately.'
-                        continue
-                    }
-                    # Filter by well-known SID, not localized group name. Query only requested hosts.
-                    $usedCim = $false
-                    try {
-                        $admin = @(Get-CimInstance -ClassName Win32_Group -Filter "LocalAccount=TRUE AND SID='S-1-5-32-544'" -ComputerName $hostName -OperationTimeoutSec 8 -ErrorAction Stop)
-                        if ($admin.Count -ne 1) { throw 'Local Administrators group could not be uniquely resolved.' }
-                        $members = @(Get-CimAssociatedInstance -InputObject $admin[0] -Association Win32_GroupUser -OperationTimeoutSec 8 -ErrorAction Stop)
-                        $usedCim = $true
-                    } catch {
-                        if ($_.Exception.Message -match 'timed out|timeout|expired') { throw }
-                        $admin=@(Get-WmiObject -Class Win32_Group -Filter "LocalAccount=TRUE AND SID='S-1-5-32-544'" -ComputerName $hostName -ErrorAction Stop)
-                        if ($admin.Count -ne 1 -or -not $admin[0].__RELPATH) { throw 'Local Administrators group could not be uniquely resolved.' }
-                        $wql='ASSOCIATORS OF {'+$admin[0].__RELPATH+'} WHERE AssocClass=Win32_GroupUser Role=GroupComponent'
-                        $members=@(Get-WmiObject -Query $wql -ComputerName $hostName -ErrorAction Stop)
-                    }
-                    $unresolved=0
-                    foreach ($member in $members) {
-                        $msid=Get-SidString $member.SID
-                        if (-not $msid) { $unresolved++; continue }
-                        if ($script:principals.ContainsKey($msid)) {
-                            $match=$script:principals[$msid]
-                            $script:relations.Add([pscustomobject][ordered]@{Type='Local Administrators candidate';Target=$hostName;Trustee=$match.Name;Via=$match.Source;Detail="Matching direct member SID=$msid; group membership evidence only"})
-                            Add-Finding 'High' 'Local Administrators' 'Computer or known group listed in target local Administrators' "$($match.Name) ($msid) -> $hostName" 'Confirm approved administration role, nested group context, logon rights and effective token. Do not assume remote execution occurred.'
-                        }
-                    }
-                    $status=if ($unresolved){'Partial'}else{'Complete'}
-                    $transport = if ($usedCim) { 'CIM' } else { 'WMI/DCOM' }
-                    Add-Coverage 'Local Administrators' $status $hostName "Read direct membership of local Administrators using read-only $transport; members=$($members.Count); missing SID=$unresolved. No logon/access test."
-                } catch { Add-Problem 'Local Administrators' $hostName $_.Exception.Message }
-            }
-        } else { Add-Coverage 'Local Administrators' 'Not run' 'Destination systems' 'Supply -LocalAdminComputer with explicitly authorized destination host names for direct local Administrators membership matching.' }
-        Add-Coverage 'Other resource ACLs' 'Not run' 'Destination systems' 'Other local groups, NTFS, SMB, databases, applications and effective resource access require separate authorized review.'
-        if ($IncludeCertificateTemplates) {
-            try {
-                if ($script:CasaLdap) {
-                    $r = New-CasaDirectoryEntry ($script:CasaLdap.Prefix + 'RootDSE')
-                    try { $config = [string]$r.Properties['configurationNamingContext'][0] } finally { try { $r.Dispose() } catch { } }
-                } else {
-                $config=(Get-ADRootDSE -Server $dc -ErrorAction Stop).configurationNamingContext
-                }
-                $templateBase="CN=Certificate Templates,CN=Public Key Services,CN=Services,$config"
-                # ACL inventory only: enrollment/autoenrollment and template control entries.
-                Read-AclScope $templateBase '(objectClass=pKICertificateTemplate)' $MaxCriticalObjects 'Certificate template directory ACLs' $dc
-            } catch { Add-Problem 'Certificate template ACLs' $dc $_.Exception.Message }
-            Add-Coverage 'AD CS issuance and CA settings' 'Not run' 'Certificate authorities' 'Template ACL evidence is not proof of available enrollment, certificate abuse, publication, usable authentication certificates, or CA configuration.'
-        } else {
-            Add-Coverage 'AD CS and certificates' 'Not run' 'Certificate authorities/templates' 'Enable -IncludeCertificateTemplates for candidate template ACL entries. Issuance and CA configuration require separate review.'
-        }
-        Add-Coverage 'Network segmentation' 'Not run' 'DEV/PROD boundary' 'No connectivity probes; firewall exposure and routing must be validated by infrastructure/security teams.'
-        Write-SafeProgress -Id 1 -Activity "Assessing $identity" -Status 'Optional Security event logs' -PercentComplete 87
-        if ($IncludeEvents) {
-            Write-EngineStage "Querying Security events (last $EventHours hour(s)). This often takes several minutes on a DC..."
-            try { Read-AccountEvents $computer $domainName $dc }
-            catch { Add-Problem 'Security events' $dc $_.Exception.Message }
-        } else { Add-Coverage 'Security events' 'Not run' 'DC and destination Security logs' 'Enable -IncludeEvents and specify -EventComputer for incident time window.' }
+        Write-EngineStage 'Computer account and applied directory access collected.'
     } catch {
         Write-EngineStage ("Assessment interrupted: " + $_.Exception.Message)
         Add-Problem 'Assessment interrupted' $RequestedAccount $_.Exception.Message
@@ -1922,6 +1864,9 @@ if ($SelfTest) {
     $keepFqdn = @(Get-DirectoryServerCandidates 'DC01' 'APP01$' 'contoso.com')
     Assert-Test 'FQDN candidate added' ($keepFqdn -contains 'DC01.contoso.com')
     Assert-Test 'DN to DNS' ((ConvertFrom-CasaDnToDns 'OU=Servers,DC=OMI,DC=COM') -eq 'OMI.COM')
+    Assert-Test 'Parent DN' ((Get-CasaParentDn 'CN=APP01,OU=Servers,DC=OMI,DC=COM') -eq 'OU=Servers,DC=OMI,DC=COM')
+    Assert-Test 'SYSTEM is expected controller' (Test-IsExpectedComputerController 'S-1-5-18')
+    Assert-Test 'Sensitive GenericAll' (Test-IsSensitiveComputerRight 'All / unspecified' 983551)
     $hashProp = @{ sAMAccountName = 'APP01$'; useraccountcontrol = 4096 }
     Assert-Test 'LDAP hash prop case' ([string](Get-CasaHashProp $hashProp 'sAMAccountName') -eq 'APP01$' -and [int](Get-CasaHashProp $hashProp 'userAccountControl') -eq 4096)
     $adwsErr = [pscustomobject]@{ Exception = [pscustomobject]@{ Message = 'Unable to contact the server. This is because this server does not exist, it is currently down, or it does not have the Active Directory Web Services running.' } }
