@@ -18,15 +18,16 @@ See **[Invoke-ComputerAccountSecurityAssessment.md](Invoke-ComputerAccountSecuri
 
 ## AD computer security audit (LDAP-capable)
 
-**[Invoke-ADComputerSecurityAudit.ps1](Invoke-ADComputerSecurityAudit.ps1)** is a read-only HTML/CSV/JSON audit of one computer account: configuration, group memberships, who can control the object (and its OU), rights the computer holds on the domain root / AdminSDHolder, and Kerberos delegation. If ADWS rejects the logon, it binds with LDAP/ADSI using the current Windows session.
+**[Invoke-ADComputerSecurityAudit.ps1](Invoke-ADComputerSecurityAudit.ps1)** is a single-file read-only HTML/CSV/JSON audit of one or many computer accounts (WinForms queue when you run it with no name). It covers configuration, group memberships, who can control the object (and its OU), rights the computer holds on the domain root / AdminSDHolder, and Kerberos delegation. If ADWS rejects the logon, it binds with LDAP/ADSI using the current Windows session.
 
 ```powershell
+.\Invoke-ADComputerSecurityAudit.ps1
 .\Invoke-ADComputerSecurityAudit.ps1 -SelfTest
 .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName APP01
 .\Invoke-ADComputerSecurityAudit.ps1 -ComputerName APP01 -Server dc01.contoso.com
 ```
 
-`-DeepAclScan` adds domain-wide GPO / MSA / DC / privileged-group ACL and outbound RBCD searches (slow).
+`-DeepAclScan` adds domain-wide GPO / MSA / DC / privileged-group ACL and outbound RBCD searches (slow). The GUI is in this same file; do not copy a second `.Gui.ps1`.
 
 ## Server inventory report
 
