@@ -12,7 +12,7 @@ if ($PSVersionTable.PSVersion -lt [version]'5.1') {
     return
 }
 
-$script:AppVersion = '1.1.1'
+$script:AppVersion = '1.1.2'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -243,36 +243,174 @@ function Get-NtdsReplicationFlags {
     $result
 }
 
+function Get-ParentDistinguishedName {
+    param([string]$DistinguishedName)
+    if ([string]::IsNullOrWhiteSpace($DistinguishedName)) { return '' }
+    $escaped = $false
+    for ($i = 0; $i -lt $DistinguishedName.Length; $i++) {
+        $ch = $DistinguishedName[$i]
+        if ($escaped) { $escaped = $false; continue }
+        if ($ch -eq [char]92) { $escaped = $true; continue }
+        if ($ch -eq [char]',') { return $DistinguishedName.Substring($i + 1) }
+    }
+    return ''
+}
+
+function Test-SameHostName {
+    param($Left, $Right)
+    if ([string]::IsNullOrWhiteSpace([string]$Left) -or [string]::IsNullOrWhiteSpace([string]$Right)) { return $false }
+    return ([string]$Left).Equals([string]$Right, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function New-DcInventoryRow {
+    param(
+        [string]$HostName,
+        [string]$Name,
+        [string]$Site,
+        [string]$IPv4Address,
+        [string]$OperatingSystem,
+        [bool]$IsGlobalCatalog,
+        [bool]$IsReadOnly,
+        [bool]$IsPDC,
+        $Roles,
+        $InboundDisabled,
+        $OutboundDisabled,
+        [string]$ReplicationFlagsError,
+        [string]$NTDSSettingsObjectDN,
+        [string]$Domain,
+        [string]$Forest
+    )
+    $inboundLabel = 'Unknown'
+    if ($null -ne $InboundDisabled) {
+        $inboundLabel = if ($InboundDisabled) { 'DISABLED (frozen)' } else { 'Enabled (live)' }
+    }
+    [PSCustomObject]@{
+        HostName                   = $HostName
+        Name                       = $Name
+        Site                       = $Site
+        IPv4Address                = $IPv4Address
+        OperatingSystem            = $OperatingSystem
+        IsGlobalCatalog            = $IsGlobalCatalog
+        IsReadOnly                 = $IsReadOnly
+        IsPDC                      = $IsPDC
+        Roles                      = (@($Roles) | Where-Object { $_ }) -join ', '
+        InboundReplication         = $inboundLabel
+        InboundDisabled            = $InboundDisabled
+        OutboundDisabled           = $OutboundDisabled
+        ReplicationFlagsError      = $ReplicationFlagsError
+        NTDSSettingsObjectDN       = $NTDSSettingsObjectDN
+        Domain                     = $Domain
+        Forest                     = $Forest
+        SortRank                   = $(if ($InboundDisabled -eq $true) { 0 } elseif ($IsPDC) { 2 } else { 1 })
+    }
+}
+
+function Get-FsmoRolesForHost {
+    param([string]$HostName, $Domain, $Forest)
+    $roles = New-Object System.Collections.Generic.List[string]
+    if (Test-SameHostName $HostName $Domain.PDCEmulator) { [void]$roles.Add('PDCEmulator') }
+    if (Test-SameHostName $HostName $Domain.RIDMaster) { [void]$roles.Add('RIDMaster') }
+    if (Test-SameHostName $HostName $Domain.InfrastructureMaster) { [void]$roles.Add('InfrastructureMaster') }
+    if ($null -ne $Forest) {
+        if (Test-SameHostName $HostName $Forest.SchemaMaster) { [void]$roles.Add('SchemaMaster') }
+        if (Test-SameHostName $HostName $Forest.DomainNamingMaster) { [void]$roles.Add('DomainNamingMaster') }
+    }
+    @($roles)
+}
+
 function Get-DomainControllerInventory {
-    param([Parameter(Mandatory)][string]$DomainOrServer)
+    param(
+        [Parameter(Mandatory)][string]$DomainOrServer,
+        $Domain
+    )
 
-    $dcs = @(Get-ADDomainController -Filter * -Server $DomainOrServer -ErrorAction Stop)
-    $rows = foreach ($dc in $dcs) {
-        $flags = Get-NtdsReplicationFlags -DomainController $dc -Server $dc.HostName
-        $inboundLabel = if ($null -eq $flags.InboundDisabled) { 'Unknown' } elseif ($flags.InboundDisabled) { 'DISABLED (frozen)' } else { 'Enabled (live)' }
-        $roles = @($dc.OperationMasterRoles)
-        $isPdc = $roles -contains 'PDCEmulator'
+    # Read the configuration partition from ONE DC. Hitting every DC's hostname
+    # for NTDS options (and DNS for IPv4) is what made Discover hang on down/slow DCs.
+    $root = Get-ADRootDSE -Server $DomainOrServer -ErrorAction Stop
+    if ($null -eq $Domain) {
+        $Domain = Get-ADDomain -Server $DomainOrServer -ErrorAction Stop
+    }
+    $forest = $null
+    try { $forest = Get-ADForest -Server $DomainOrServer -ErrorAction Stop } catch { }
 
-        [PSCustomObject]@{
-            HostName                   = $dc.HostName
-            Name                       = $dc.Name
-            Site                       = $dc.Site
-            IPv4Address                = $dc.IPv4Address
-            OperatingSystem            = $dc.OperatingSystem
-            IsGlobalCatalog            = [bool]$dc.IsGlobalCatalog
-            IsReadOnly                 = [bool]$dc.IsReadOnly
-            IsPDC                      = $isPdc
-            Roles                      = ($roles -join ', ')
-            InboundReplication         = $inboundLabel
-            InboundDisabled            = $flags.InboundDisabled
-            OutboundDisabled           = $flags.OutboundDisabled
-            ReplicationFlagsError      = $flags.Error
-            NTDSSettingsObjectDN       = $dc.NTDSSettingsObjectDN
-            Domain                     = $dc.Domain
-            Forest                     = $dc.Forest
-            SortRank                   = $(if ($flags.InboundDisabled -eq $true) { 0 } elseif ($isPdc) { 2 } else { 1 })
+    $configNC  = [string]$root.configurationNamingContext
+    $sitesBase = 'CN=Sites,' + $configNC
+    $domainDn = [string]$Domain.DistinguishedName
+    $ntdsList = @(Get-ADObject -LDAPFilter '(objectClass=nTDSDSA)' -SearchBase $sitesBase -SearchScope Subtree -Server $DomainOrServer -Properties options, objectClass, 'msDS-HasDomainNCs' -ErrorAction Stop)
+    $serverList = @(Get-ADObject -LDAPFilter '(objectClass=server)' -SearchBase $sitesBase -SearchScope Subtree -Server $DomainOrServer -Properties dNSHostName, serverReference -ErrorAction Stop)
+
+    $serverByDn = @{}
+    foreach ($s in $serverList) {
+        if ($s.DistinguishedName) { $serverByDn[[string]$s.DistinguishedName] = $s }
+    }
+
+    $osByComputerDn = @{}
+    try {
+        $computers = @(Get-ADComputer -LDAPFilter '(|(primaryGroupID=516)(primaryGroupID=521))' -Server $DomainOrServer -Properties operatingSystem -ErrorAction Stop)
+        foreach ($c in $computers) {
+            if ($c.DistinguishedName) { $osByComputerDn[[string]$c.DistinguishedName] = [string]$c.operatingSystem }
+        }
+    } catch { }
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($ntds in $ntdsList) {
+        $ntdsDn = [string]$ntds.DistinguishedName
+        $dcDomainNc = $ntds.'msDS-HasDomainNCs'
+        if ($dcDomainNc -is [System.Array]) { $dcDomainNc = $dcDomainNc[0] }
+        $dcDomainNc = [string]$dcDomainNc
+        if ($dcDomainNc -and -not $dcDomainNc.Equals($domainDn, [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        $serverDn = Get-ParentDistinguishedName $ntdsDn
+        $server = $null
+        if ($serverDn -and $serverByDn.ContainsKey($serverDn)) { $server = $serverByDn[$serverDn] }
+
+        $hostName = ''
+        $name = ''
+        if ($null -ne $server) {
+            $name = [string]$server.Name
+            if ($server.dNSHostName) { $hostName = [string]$server.dNSHostName }
+        }
+        if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = $name }
+        if ([string]::IsNullOrWhiteSpace($hostName)) { continue }
+
+        $site = ''
+        if ($serverDn -match '(?i)CN=Servers,CN=([^,]+),CN=Sites,') { $site = $Matches[1] }
+
+        $opts = 0
+        try { if ($null -ne $ntds.options) { $opts = [int]$ntds.options } } catch { $opts = 0 }
+        $inboundDisabled  = ($opts -band $script:NTDS_DISABLE_INBOUND) -ne 0
+        $outboundDisabled = ($opts -band $script:NTDS_DISABLE_OUTBOUND) -ne 0
+        $isGc             = ($opts -band 1) -ne 0
+        $isRodc           = (@($ntds.objectClass) -contains 'nTDSDSARO')
+
+        $os = ''
+        if ($null -ne $server -and $server.serverReference) {
+            $ref = $server.serverReference
+            if ($ref -is [System.Array]) { $ref = $ref[0] }
+            $ref = [string]$ref
+            if ($ref -and $osByComputerDn.ContainsKey($ref)) { $os = $osByComputerDn[$ref] }
+        }
+
+        $roles = Get-FsmoRolesForHost -HostName $hostName -Domain $Domain -Forest $forest
+        [void]$rows.Add((New-DcInventoryRow -HostName $hostName -Name $name -Site $site -IPv4Address '' `
+            -OperatingSystem $os -IsGlobalCatalog $isGc -IsReadOnly $isRodc -IsPDC ($roles -contains 'PDCEmulator') `
+            -Roles $roles -InboundDisabled $inboundDisabled -OutboundDisabled $outboundDisabled `
+            -ReplicationFlagsError '' -NTDSSettingsObjectDN $ntdsDn -Domain $Domain.DNSRoot -Forest $(if ($forest) { $forest.Name } else { '' })))
+    }
+
+    if ($rows.Count -eq 0) {
+        Write-StudioLog 'Configuration-partition DC query returned no nTDSDSA objects; falling back to Get-ADDomainController.' 'WARN'
+        $dcs = @(Get-ADDomainController -Filter * -Server $DomainOrServer -ErrorAction Stop)
+        foreach ($dc in $dcs) {
+            $flags = Get-NtdsReplicationFlags -DomainController $dc -Server $DomainOrServer
+            $roles = @($dc.OperationMasterRoles)
+            [void]$rows.Add((New-DcInventoryRow -HostName $dc.HostName -Name $dc.Name -Site $dc.Site -IPv4Address ([string]$dc.IPv4Address) `
+                -OperatingSystem $dc.OperatingSystem -IsGlobalCatalog ([bool]$dc.IsGlobalCatalog) -IsReadOnly ([bool]$dc.IsReadOnly) `
+                -IsPDC ($roles -contains 'PDCEmulator') -Roles $roles -InboundDisabled $flags.InboundDisabled -OutboundDisabled $flags.OutboundDisabled `
+                -ReplicationFlagsError ([string]$flags.Error) -NTDSSettingsObjectDN $dc.NTDSSettingsObjectDN -Domain $dc.Domain -Forest $dc.Forest))
         }
     }
+
     @($rows | Sort-Object SortRank, Site, HostName)
 }
 
@@ -1340,8 +1478,13 @@ function Invoke-DiscoverDomainControllers {
         $script:Ui['TxtDomain'].Text = $script:TargetDomain
         $server = $dom.PDCEmulator
         Write-StudioLog "Connected to domain $($script:TargetDomain)  (PDC Emulator: $server)" 'SUCCESS'
+        Set-StatusBar -Text ("Reading DC inventory from {0}..." -f $server)
+        Pump-Ui
 
-        $inventory = @(Get-DomainControllerInventory -DomainOrServer $server)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $inventory = @(Get-DomainControllerInventory -DomainOrServer $server -Domain $dom)
+        $sw.Stop()
+        Write-StudioLog ("Read {0} DC(s) from {1} in {2:n1}s (single-source LDAP, no per-DC connect)." -f $inventory.Count, $server, $sw.Elapsed.TotalSeconds) 'INFO'
         $script:DcInventory.Clear()
         foreach ($row in $inventory) { $script:DcInventory.Add($row) }
 
@@ -2872,7 +3015,7 @@ try {
     ntdsutil authoritative restore in DSRM, then outbound replication.
 
 .NOTES
-    Version     : 1.1.1
+    Version     : 1.1.2
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
