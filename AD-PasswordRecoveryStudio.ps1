@@ -1,18 +1,17 @@
-﻿Set-StrictMode -Off
+Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
 # AD Password Recovery Studio - lag-DC attribute restore and password-hash recovery.
-# First line must be a statement, not a comment: a UTF-8 BOM (needed so Windows
-# PowerShell 5.1 reads Unicode XAML) makes a leading "#" run as a command.
-# Do not use #Requires: the same BOM makes it fail as "term '# Requires'".
-# StrictMode Latest + ErrorAction Stop will tear down the WPF dispatcher on any
-# missing property in an event handler (placeholder rows, empty ComboBox, etc.).
+# Save this file as UTF-8 WITHOUT a BOM. Windows PowerShell 5.1 treats a UTF-8 BOM
+# as a prefix character ("S et-StrictMode" / "The term '#' is not recognized").
+# Keep the script ASCII-only so 5.1 can read it as ANSI or UTF-8. Do not use
+# #Requires. StrictMode Latest + ErrorAction Stop tears down the WPF dispatcher.
 
 if ($PSVersionTable.PSVersion -lt [version]'5.1') {
     Write-Host "This script requires PowerShell 5.1 or later. Current: $($PSVersionTable.PSVersion)" -ForegroundColor Red
     return
 }
 
-$script:AppVersion = '1.1.2'
+$script:AppVersion = '1.1.3'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -75,9 +74,9 @@ Write-Host ""
 # ===========================================================================
 #  ENGINE (identical decision rules to Invoke-ADPasswordRecoveryAssessment.ps1)
 # ===========================================================================
-$script:PasswordAttributes = @('unicodePwd', 'ntPwdHistory', 'supplementalCredentials', 'pwdLastSet')
+[string[]]$script:PasswordAttributes = @('unicodePwd', 'ntPwdHistory', 'supplementalCredentials', 'pwdLastSet')
 $script:AccountLdapFilterTemplate = '(&(sAMAccountName={0})(|(objectClass=user)(objectClass=msDS-ManagedServiceAccount)(objectClass=msDS-GroupManagedServiceAccount)))'
-$script:AccountProperties = @('sAMAccountName', 'displayName', 'userPrincipalName', 'objectClass', 'pwdLastSet', 'userAccountControl', 'objectGUID', 'whenChanged', 'distinguishedName')
+[string[]]$script:AccountProperties = @('sAMAccountName', 'displayName', 'userPrincipalName', 'objectClass', 'pwdLastSet', 'userAccountControl', 'objectGUID', 'whenChanged', 'distinguishedName')
 
 function ConvertTo-LdapFilterValue {
     param([string]$Value)
@@ -91,11 +90,11 @@ function Get-RecoveryAccount {
         [Parameter(Mandatory)][string]$Server
     )
     $filter = $script:AccountLdapFilterTemplate -f (ConvertTo-LdapFilterValue $SamAccountName)
-    $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties $script:AccountProperties -ErrorAction Stop)
+    $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
 
     if ($found.Count -eq 0 -and -not $SamAccountName.EndsWith('$')) {
         $filter = $script:AccountLdapFilterTemplate -f (ConvertTo-LdapFilterValue "$SamAccountName`$")
-        $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties $script:AccountProperties -ErrorAction Stop)
+        $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
     }
 
     if ($found.Count -eq 0) { throw "Account '$SamAccountName' not found on $Server." }
@@ -115,7 +114,7 @@ function Get-PasswordMetadata {
         [Parameter(Mandatory)][string]$Server
     )
     $meta = Get-ADReplicationAttributeMetadata -Object $ObjectGuid.ToString() -Server $Server `
-        -Properties $script:PasswordAttributes -ErrorAction Stop
+        -Properties ([string[]]$script:PasswordAttributes) -ErrorAction Stop
 
     $table = @{}
     foreach ($m in $meta) { $table[$m.AttributeName] = $m }
@@ -144,7 +143,7 @@ function Invoke-AccountAssessment {
 
     try {
         $Old     = Get-RecoveryAccount -SamAccountName $SamAccountName -Server $DelayedDC
-        $Current = Get-ADObject -Identity $Old.ObjectGUID -Server $ProductionDC -Properties $script:AccountProperties -ErrorAction Stop
+        $Current = Get-ADObject -Identity $Old.ObjectGUID.ToString() -Server $ProductionDC -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop
 
         $OldMeta     = Get-PasswordMetadata -ObjectGuid $Old.ObjectGUID -Server $DelayedDC
         $CurrentMeta = Get-PasswordMetadata -ObjectGuid $Old.ObjectGUID -Server $ProductionDC
@@ -336,8 +335,10 @@ function Get-DomainControllerInventory {
     $configNC  = [string]$root.configurationNamingContext
     $sitesBase = 'CN=Sites,' + $configNC
     $domainDn = [string]$Domain.DistinguishedName
-    $ntdsList = @(Get-ADObject -LDAPFilter '(objectClass=nTDSDSA)' -SearchBase $sitesBase -SearchScope Subtree -Server $DomainOrServer -Properties options, objectClass, 'msDS-HasDomainNCs' -ErrorAction Stop)
-    $serverList = @(Get-ADObject -LDAPFilter '(objectClass=server)' -SearchBase $sitesBase -SearchScope Subtree -Server $DomainOrServer -Properties dNSHostName, serverReference -ErrorAction Stop)
+    [string[]]$ntdsProps = @('options', 'objectClass', 'msDS-HasDomainNCs')
+    [string[]]$serverProps = @('dNSHostName', 'serverReference')
+    $ntdsList = @(Get-ADObject -LDAPFilter '(objectClass=nTDSDSA)' -SearchBase $sitesBase -Server $DomainOrServer -Properties $ntdsProps -ErrorAction Stop)
+    $serverList = @(Get-ADObject -LDAPFilter '(objectClass=server)' -SearchBase $sitesBase -Server $DomainOrServer -Properties $serverProps -ErrorAction Stop)
 
     $serverByDn = @{}
     foreach ($s in $serverList) {
@@ -346,7 +347,8 @@ function Get-DomainControllerInventory {
 
     $osByComputerDn = @{}
     try {
-        $computers = @(Get-ADComputer -LDAPFilter '(|(primaryGroupID=516)(primaryGroupID=521))' -Server $DomainOrServer -Properties operatingSystem -ErrorAction Stop)
+        [string[]]$compProps = @('operatingSystem')
+        $computers = @(Get-ADComputer -LDAPFilter '(|(primaryGroupID=516)(primaryGroupID=521))' -Server $DomainOrServer -Properties $compProps -ErrorAction Stop)
         foreach ($c in $computers) {
             if ($c.DistinguishedName) { $osByComputerDn[[string]$c.DistinguishedName] = [string]$c.operatingSystem }
         }
@@ -377,7 +379,7 @@ function Get-DomainControllerInventory {
         if ($serverDn -match '(?i)CN=Servers,CN=([^,]+),CN=Sites,') { $site = $Matches[1] }
 
         $opts = 0
-        try { if ($null -ne $ntds.options) { $opts = [int]$ntds.options } } catch { $opts = 0 }
+        try { if ($null -ne $ntds.options) { $opts = [int]([int64]$ntds.options) } } catch { $opts = 0 }
         $inboundDisabled  = ($opts -band $script:NTDS_DISABLE_INBOUND) -ne 0
         $outboundDisabled = ($opts -band $script:NTDS_DISABLE_OUTBOUND) -ne 0
         $isGc             = ($opts -band 1) -ne 0
@@ -505,7 +507,10 @@ function Search-RecoveryAccounts {
     $classClause = '(|(objectClass=user)(objectClass=msDS-ManagedServiceAccount)(objectClass=msDS-GroupManagedServiceAccount))'
     $filter = "(&$classClause$nameClause)"
 
-    $hits = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties $script:AccountProperties -ResultSetSize $Limit -ErrorAction Stop)
+    $hits = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
+    if ($Limit -gt 0 -and $hits.Count -gt $Limit) {
+        $hits = @($hits | Select-Object -First $Limit)
+    }
     foreach ($h in $hits) {
         $cls = @($h.objectClass) | Select-Object -Last 1
         $enabled = $true
@@ -594,7 +599,7 @@ function New-RecoveryPlaybook {
     $sb = New-Object System.Text.StringBuilder
 
     [void]$sb.AppendLine("$script:AppName  v$script:AppVersion")
-    [void]$sb.AppendLine('Lag-DC restore playbook — LDAP copy for readable attributes; DSRM ntdsutil for password hashes.')
+    [void]$sb.AppendLine('Lag-DC restore playbook - LDAP copy for readable attributes; DSRM ntdsutil for password hashes.')
     [void]$sb.AppendLine(('Generated : {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
     [void]$sb.AppendLine(('Operator  : {0}' -f $(whoami)))
     [void]$sb.AppendLine(('Domain    : {0}' -f $Domain))
@@ -604,14 +609,14 @@ function New-RecoveryPlaybook {
     [void]$sb.AppendLine(('Candidates: {0}' -f $candidates.Count))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('IMPORTANT')
-    [void]$sb.AppendLine('  • LDAP-readable attributes (displayName, member, manager, userAccountControl, etc.)')
+    [void]$sb.AppendLine('  * LDAP-readable attributes (displayName, member, manager, userAccountControl, etc.)')
     [void]$sb.AppendLine('    can be copied from the lag DC onto production from the Restore tab.')
-    [void]$sb.AppendLine('  • Password hashes (unicodePwd) cannot be read or written over LDAP.')
-    [void]$sb.AppendLine('  • An authoritative restore reverts the WHOLE object, including the password hash.')
-    [void]$sb.AppendLine('  • Freeze inbound replication on the lag DC before the old password is overwritten.')
-    [void]$sb.AppendLine('  • After the hash restore, re-apply kept production attributes from the Restore tab.')
-    [void]$sb.AppendLine('  • gMSA passwords are KDS-derived and cannot be recovered this way.')
-    [void]$sb.AppendLine('  • Perform DSRM work only during an approved change window.')
+    [void]$sb.AppendLine('  * Password hashes (unicodePwd) cannot be read or written over LDAP.')
+    [void]$sb.AppendLine('  * An authoritative restore reverts the WHOLE object, including the password hash.')
+    [void]$sb.AppendLine('  * Freeze inbound replication on the lag DC before the old password is overwritten.')
+    [void]$sb.AppendLine('  * After the hash restore, re-apply kept production attributes from the Restore tab.')
+    [void]$sb.AppendLine('  * gMSA passwords are KDS-derived and cannot be recovered this way.')
+    [void]$sb.AppendLine('  * Perform DSRM work only during an approved change window.')
     [void]$sb.AppendLine('')
 
     if ($candidates.Count -eq 0) {
@@ -853,8 +858,8 @@ function Get-AccountAttributeComparison {
     foreach ($m in $lagMeta)  { if ($m.AttributeName) { $lagTable[$m.AttributeName]  = $m } }
     foreach ($m in $prodMeta) { if ($m.AttributeName) { $prodTable[$m.AttributeName] = $m } }
 
-    $lagObj  = Get-ADObject -Identity $ObjectGuid -Server $DelayedDC    -Properties * -ErrorAction Stop
-    $prodObj = Get-ADObject -Identity $ObjectGuid -Server $ProductionDC -Properties * -ErrorAction Stop
+    $lagObj  = Get-ADObject -Identity $ObjectGuid.ToString() -Server $DelayedDC    -Properties '*' -ErrorAction Stop
+    $prodObj = Get-ADObject -Identity $ObjectGuid.ToString() -Server $ProductionDC -Properties '*' -ErrorAction Stop
 
     $names = @($lagTable.Keys + $prodTable.Keys) | Sort-Object -Unique
     $rows = foreach ($name in $names) {
@@ -1138,10 +1143,10 @@ function Set-StatusBar {
 function Pump-Ui {
     if ($null -eq $script:Window) { return }
     try {
-        [void]$script:Window.Dispatcher.Invoke(
-            [System.Action]{ },
-            [System.Windows.Threading.DispatcherPriority]::Background
-        )
+        # One-argument Invoke(Action) only. The (Action, DispatcherPriority) overload
+        # throws "Argument types do not match" under Windows PowerShell 5.1.
+        $noop = [System.Action]{ }
+        [void]$script:Window.Dispatcher.Invoke($noop)
     } catch { }
 }
 
@@ -1241,7 +1246,7 @@ function Format-DcMetaLine {
     if ([string]::IsNullOrWhiteSpace($HostName)) { return 'Select a domain controller' }
     $rec = Find-DcRecord -HostName $HostName
     if ($null -eq $rec) {
-        return "$HostName  •  not in inventory — connectivity is tested on Validate"
+        return "$HostName  *  not in inventory - connectivity is tested on Validate"
     }
     $bits = @(
         $rec.HostName
@@ -1253,7 +1258,7 @@ function Format-DcMetaLine {
         "Inbound $($rec.InboundReplication)"
         if ($rec.OperatingSystem) { $rec.OperatingSystem }
     )
-    return ($bits -join '  •  ')
+    return ($bits -join '  *  ')
 }
 
 function Update-DcContextBar {
@@ -1282,7 +1287,7 @@ function Update-DcContextBar {
         $txt.Text = $warnings -join '  '
     } elseif ($lagRec -and $lagRec.InboundDisabled -eq $true) {
         $banner.Visibility = [System.Windows.Visibility]::Visible
-        $txt.Text = "Inbound replication is disabled on $lag. Old passwords on this DC are frozen — this is the expected lag-DC posture."
+        $txt.Text = "Inbound replication is disabled on $lag. Old passwords on this DC are frozen - this is the expected lag-DC posture."
     } else {
         $banner.Visibility = [System.Windows.Visibility]::Collapsed
         $txt.Text = ''
@@ -1301,7 +1306,10 @@ function Bind-ComboHostNames {
     foreach ($cmb in @($script:Ui['CmbLagDc'], $script:Ui['CmbProdDc'])) {
         $current = Get-ComboHostName $cmb
         $cmb.Items.Clear()
-        foreach ($n in $names) { [void]$cmb.Items.Add($n) }
+        foreach ($n in $names) {
+            if ([string]::IsNullOrWhiteSpace([string]$n)) { continue }
+            [void]$cmb.Items.Add([string]$n)
+        }
         $match = $names | Where-Object { $_ -ieq $current } | Select-Object -First 1
         if ($match) {
             $cmb.SelectedItem = $match
@@ -1515,13 +1523,13 @@ function Invoke-DiscoverDomainControllers {
             Write-StudioLog 'No DC currently has inbound replication disabled. Select the lag DC manually and freeze it before assessing.' 'WARN'
         }
 
-        $script:Ui['LblOperator'].Text = "$(whoami)  •  $($script:TargetDomain)  •  $($inventory.Count) DC(s)"
+        $script:Ui['LblOperator'].Text = "$(whoami)  *  $($script:TargetDomain)  *  $($inventory.Count) DC(s)"
         Update-DcContextBar
         $script:PairValidated = $false
 
         $frozenCount = @($inventory | Where-Object { $_.InboundDisabled -eq $true }).Count
         Write-StudioLog ("Inventory complete: {0} DC(s), {1} with inbound replication disabled." -f $inventory.Count, $frozenCount) 'INFO'
-        Set-StatusBar -Text ("Connected to {0} — {1} domain controller(s) discovered." -f $script:TargetDomain, $inventory.Count) -Progress 1 -Maximum 1
+        Set-StatusBar -Text ("Connected to {0} - {1} domain controller(s) discovered." -f $script:TargetDomain, $inventory.Count) -Progress 1 -Maximum 1
     } catch {
         Write-StudioLog "Discovery failed: $($_.Exception.Message)" 'ERROR'
         Set-StatusBar -Text 'Discovery failed'
@@ -1557,7 +1565,7 @@ function Invoke-ValidatePair {
         Update-DcContextBar
 
         if ($info.LagIsReadOnly) {
-            Write-StudioLog "Lag DC $($info.DelayedHostName) is an RODC — not a valid recovery source." 'ERROR'
+            Write-StudioLog "Lag DC $($info.DelayedHostName) is an RODC - not a valid recovery source." 'ERROR'
             Show-StudioMessage -Message "The lag DC is a Read-Only Domain Controller.`n`nRODCs do not hold a full password history. Choose a writable lag DC." -Title 'RODC selected' -Icon Error
             $script:PairValidated = $false
             return $false
@@ -1572,7 +1580,7 @@ function Invoke-ValidatePair {
             Write-StudioLog "Pair validated. Could not read replication flags: $($info.InboundCheckError)" 'WARN'
         }
 
-        Set-StatusBar -Text ("Validated  {0}  →  {1}  ({2})" -f $info.DelayedHostName, $info.ProductionHostName, $info.NamingContext)
+        Set-StatusBar -Text ("Validated  {0}  ->  {1}  ({2})" -f $info.DelayedHostName, $info.ProductionHostName, $info.NamingContext)
         return $true
     } catch {
         $script:PairValidated = $false
@@ -1796,7 +1804,7 @@ function Invoke-RunAssessment {
                 default                        { 'INFO' }
             }
             $detail = $row.RecoveryStatus
-            if ($row.Error) { $detail = "$detail — $($row.Error)" }
+            if ($row.Error) { $detail = "$detail - $($row.Error)" }
             Write-StudioLog ("{0}: {1}" -f $row.SamAccountName, $detail) $level
         }
     } finally {
@@ -1820,7 +1828,7 @@ function Invoke-RunAssessment {
 
 function Invoke-CancelAssessment {
     $script:CancelRequested = $true
-    Write-StudioLog 'Cancel requested — assessment will stop after the current account.' 'WARN'
+    Write-StudioLog 'Cancel requested - assessment will stop after the current account.' 'WARN'
 }
 
 function Bind-RestoreAccountCombo {
@@ -1889,7 +1897,7 @@ function Invoke-LoadAttributeComparison {
         foreach ($r in $rows) { $script:AttributeRows.Add($r) }
         $script:RestoreAccount = $account
         try {
-            $script:ProdSnapshot = Get-ADObject -Identity $account.ObjectGUID -Server $prod -Properties * -ErrorAction Stop
+            $script:ProdSnapshot = Get-ADObject -Identity $account.ObjectGUID.ToString() -Server $prod -Properties '*' -ErrorAction Stop
         } catch { $script:ProdSnapshot = $null }
         Bind-RestoreGrid
         if ($script:Ui.ContainsKey('CmbRestoreAccount')) {
@@ -1927,7 +1935,7 @@ function Invoke-RestoreLdapAttributes {
     }
     $selected = @($script:AttributeRows | Where-Object { $_.Restore -and -not $_.IsSecret -and -not $_.IsSystem })
     if ($selected.Count -eq 0) {
-        Show-StudioMessage 'Select one or more LDAP-readable attributes to copy from the lag DC onto production.`n`nPassword hashes cannot go this path — use Authoritative restore for unicodePwd.' 'Nothing selected' Warning
+        Show-StudioMessage 'Select one or more LDAP-readable attributes to copy from the lag DC onto production.`n`nPassword hashes cannot go this path - use Authoritative restore for unicodePwd.' 'Nothing selected' Warning
         return
     }
     $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
@@ -2053,7 +2061,7 @@ function Invoke-ReapplyKeptProductionAttributes {
     }
     $keep = @($script:AttributeRows | Where-Object { -not $_.Restore -and -not $_.IsSecret -and -not $_.IsSystem })
     if ($keep.Count -eq 0) {
-        Show-StudioMessage 'No non-secret attributes are unchecked. Uncheck attributes you want to keep from production, reload is not required — snapshot was taken at Load.' 'Nothing to re-apply' Information
+        Show-StudioMessage 'No non-secret attributes are unchecked. Uncheck attributes you want to keep from production, reload is not required - snapshot was taken at Load.' 'Nothing to re-apply' Information
         return
     }
     $prod = Get-ComboHostName $script:Ui['CmbProdDc']
@@ -2308,7 +2316,7 @@ $xamlText = @'
         </Grid.ColumnDefinitions>
         <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
           <TextBlock Text="AD Password Recovery Studio" FontSize="20" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap"/>
-          <TextBlock Text="Lag-DC attribute restore  •  unicodePwd hash recovery  •  authoritative restore" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap"/>
+          <TextBlock Text="Lag-DC attribute restore  *  unicodePwd hash recovery  *  authoritative restore" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap"/>
         </StackPanel>
         <WrapPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
           <TextBlock Text="Domain" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="0,0,10,4"/>
@@ -2319,7 +2327,7 @@ $xamlText = @'
       </Grid>
     </Border>
 
-    <!-- DC context bar — always visible -->
+    <!-- DC context bar - always visible -->
     <Border Grid.Row="1" Background="#1C3148" Padding="16,10">
       <Grid>
         <Grid.ColumnDefinitions>
@@ -2807,7 +2815,7 @@ $script:Ui['DgControllers'].Add_SelectionChanged({
         $(if ($row.InboundDisabled -eq $true) {
             'This DC is frozen (inbound replication disabled) and is the preferred recovery source.'
         } elseif ($row.IsReadOnly) {
-            'RODC — do not use as the lag/source DC for password recovery.'
+            'RODC - do not use as the lag/source DC for password recovery.'
         } else {
             'Writable DC with live inbound replication. Freeze it before relying on old passwords.'
         })
@@ -2959,7 +2967,7 @@ $script:Window.Add_Loaded({
         if ($null -ne $dom -and $dom.DNSRoot) { $script:Ui['TxtDomain'].Text = $dom.DNSRoot }
     } catch { }
     try {
-        $script:Ui['LblOperator'].Text = "$(whoami)  •  v$script:AppVersion"
+        $script:Ui['LblOperator'].Text = "$(whoami)  *  v$script:AppVersion"
         Write-StudioLog "$script:AppName v$script:AppVersion started" 'INFO'
         Write-StudioLog "Operator: $(whoami)   Host: $env:COMPUTERNAME   PowerShell: $($PSVersionTable.PSVersion)" 'INFO'
         Write-StudioLog 'LDAP restore copies readable attributes. Password hashes use DSRM authoritative restore of the whole object.' 'INFO'
@@ -3015,7 +3023,7 @@ try {
     ntdsutil authoritative restore in DSRM, then outbound replication.
 
 .NOTES
-    Version     : 1.1.2
+    Version     : 1.1.3
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
