@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
@@ -13,7 +13,7 @@
     identifies candidates and produces supported recovery commands.
 
 .NOTES
-    Version     : 1.0.0
+    Version     : 1.0.1
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
@@ -27,27 +27,48 @@
 [CmdletBinding()]
 param()
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+# StrictMode Latest + ErrorAction Stop will tear down the WPF dispatcher on any
+# missing property in an event handler (placeholder rows, empty ComboBox, etc.).
+Set-StrictMode -Off
+$ErrorActionPreference = 'Continue'
 
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '1.0.1'
 $script:AppName    = 'AD Password Recovery Studio'
+
+function Show-FatalStartupError {
+    param([string]$Message)
+    Write-Host $Message -ForegroundColor Red
+    try {
+        [System.Windows.MessageBox]::Show(
+            $Message,
+            "$script:AppName - startup failed",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Error
+        ) | Out-Null
+    } catch {
+        try {
+            [System.Windows.Forms.MessageBox]::Show($Message, "$script:AppName - startup failed") | Out-Null
+        } catch { }
+    }
+}
 
 # ---------------------------------------------------------------------------
 # STA + assemblies (WPF requires a single-threaded apartment)
 # ---------------------------------------------------------------------------
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $hostPath = (Get-Process -Id $PID).Path
+    if ([string]::IsNullOrWhiteSpace($hostPath)) { $hostPath = Join-Path $PSHOME 'powershell.exe' }
     $argList  = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
     if ($PSBoundParameters.ContainsKey('Verbose')) { $argList += '-Verbose' }
-    Start-Process -FilePath $hostPath -ArgumentList $argList | Out-Null
+    Start-Process -FilePath $hostPath -ArgumentList $argList -WorkingDirectory (Split-Path -Parent $PSCommandPath) | Out-Null
     return
 }
 
 try {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing -ErrorAction Stop
 } catch {
-    Write-Error "Failed to load WPF assemblies. .NET Framework 4.5+ / .NET (Windows) is required. $($_.Exception.Message)"
+    try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue } catch { }
+    Show-FatalStartupError "Failed to load WPF assemblies. .NET Framework 4.5+ / .NET (Windows) is required.`n$($_.Exception.Message)"
     exit 1
 }
 
@@ -639,14 +660,16 @@ function Write-StudioLog {
     }
     Write-Host $line -ForegroundColor $color
 
-    if ($script:Ui.ContainsKey('TxtLog') -and $null -ne $script:Ui['TxtLog']) {
-        $txt = $script:Ui['TxtLog']
-        $update = {
-            $txt.AppendText($line + [Environment]::NewLine)
-            $txt.ScrollToEnd()
+    try {
+        if ($script:Ui -and $script:Ui.ContainsKey('TxtLog') -and $null -ne $script:Ui['TxtLog']) {
+            $txt = $script:Ui['TxtLog']
+            $update = {
+                $txt.AppendText($line + [Environment]::NewLine)
+                $txt.ScrollToEnd()
+            }
+            if ($txt.Dispatcher.CheckAccess()) { & $update } else { $txt.Dispatcher.Invoke($update) }
         }
-        if ($txt.Dispatcher.CheckAccess()) { & $update } else { $txt.Dispatcher.Invoke($update) }
-    }
+    } catch { }
 }
 
 function Set-StatusBar {
@@ -742,6 +765,7 @@ function Format-DcMetaLine {
 }
 
 function Update-DcContextBar {
+    if ($null -eq $script:Window -or -not $script:Ui.ContainsKey('CmbLagDc')) { return }
     $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
     $prod = Get-ComboHostName $script:Ui['CmbProdDc']
     $script:Ui['LblLagMeta'].Text  = Format-DcMetaLine $lag
@@ -1367,7 +1391,7 @@ function Invoke-ExportLog {
 # ===========================================================================
 #  XAML
 # ===========================================================================
-[xml]$xaml = @'
+$xamlText = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="AD Password Recovery Studio"
@@ -1550,7 +1574,7 @@ function Invoke-ExportLog {
             <Button x:Name="BtnSetLag" Content="Use selected as Lag DC" Background="#C47B00" DockPanel.Dock="Right" Margin="8,0,0,0"/>
             <Button x:Name="BtnSetProd" Content="Use selected as Production DC" Background="#0F7B3A" DockPanel.Dock="Right"/>
             <Button x:Name="BtnRefreshDcs" Content="Refresh inventory" Background="#3D5A73" DockPanel.Dock="Right" Margin="0,0,8,0"/>
-            <TextBlock Style="{StaticResource SectionTitle}" Text="Inventory  —  DCs with inbound replication disabled are listed first and are the preferred recovery source" VerticalAlignment="Center"/>
+            <TextBlock Style="{StaticResource SectionTitle}" Text="Inventory - DCs with inbound replication disabled are listed first and are the preferred recovery source" VerticalAlignment="Center"/>
           </DockPanel>
           <DataGrid x:Name="DgControllers" Grid.Row="1">
             <DataGrid.Columns>
@@ -1558,9 +1582,9 @@ function Invoke-ExportLog {
               <DataGridTextColumn Header="Site" Binding="{Binding Site}" Width="*"/>
               <DataGridTextColumn Header="IPv4" Binding="{Binding IPv4Address}" Width="100"/>
               <DataGridTextColumn Header="OS" Binding="{Binding OperatingSystem}" Width="1.4*"/>
-              <DataGridCheckBoxColumn Header="PDC" Binding="{Binding IsPDC}" Width="50"/>
-              <DataGridCheckBoxColumn Header="GC" Binding="{Binding IsGlobalCatalog}" Width="50"/>
-              <DataGridCheckBoxColumn Header="RODC" Binding="{Binding IsReadOnly}" Width="60"/>
+              <DataGridCheckBoxColumn Header="PDC" Binding="{Binding IsPDC, Mode=OneWay}" Width="50"/>
+              <DataGridCheckBoxColumn Header="GC" Binding="{Binding IsGlobalCatalog, Mode=OneWay}" Width="50"/>
+              <DataGridCheckBoxColumn Header="RODC" Binding="{Binding IsReadOnly, Mode=OneWay}" Width="60"/>
               <DataGridTextColumn Header="Inbound replication" Binding="{Binding InboundReplication}" Width="160"/>
               <DataGridTextColumn Header="FSMO roles" Binding="{Binding Roles}" Width="1.6*"/>
             </DataGrid.Columns>
@@ -1608,7 +1632,7 @@ function Invoke-ExportLog {
                 <DataGridTextColumn Header="sAMAccountName" Binding="{Binding SamAccountName}" Width="140"/>
                 <DataGridTextColumn Header="Display name" Binding="{Binding DisplayName}" Width="*"/>
                 <DataGridTextColumn Header="Class" Binding="{Binding ObjectClass}" Width="160"/>
-                <DataGridCheckBoxColumn Header="Enabled" Binding="{Binding Enabled}" Width="70"/>
+                <DataGridCheckBoxColumn Header="Enabled" Binding="{Binding Enabled, Mode=OneWay}" Width="70"/>
                 <DataGridTextColumn Header="Distinguished name" Binding="{Binding DistinguishedName}" Width="2*"/>
               </DataGrid.Columns>
             </DataGrid>
@@ -1732,12 +1756,12 @@ function Invoke-ExportLog {
               <DataGridTextColumn Header="Status" Binding="{Binding RecoveryStatus}" Width="220"/>
               <DataGridTextColumn Header="Account" Binding="{Binding SamAccountName}" Width="140"/>
               <DataGridTextColumn Header="Class" Binding="{Binding ObjectClass}" Width="150"/>
-              <DataGridTextColumn Header="Lag pwdLastSet" Binding="{Binding DelayedPasswordLastSet, StringFormat=yyyy-MM-dd HH:mm:ss}" Width="150"/>
-              <DataGridTextColumn Header="Prod pwdLastSet" Binding="{Binding CurrentPasswordLastSet, StringFormat=yyyy-MM-dd HH:mm:ss}" Width="150"/>
+              <DataGridTextColumn Header="Lag pwdLastSet" Binding="{Binding DelayedPasswordLastSet, StringFormat='yyyy-MM-dd HH:mm:ss'}" Width="150"/>
+              <DataGridTextColumn Header="Prod pwdLastSet" Binding="{Binding CurrentPasswordLastSet, StringFormat='yyyy-MM-dd HH:mm:ss'}" Width="150"/>
               <DataGridTextColumn Header="Lag ver" Binding="{Binding DelayedUnicodePwdVersion}" Width="70"/>
               <DataGridTextColumn Header="Prod ver" Binding="{Binding CurrentUnicodePwdVersion}" Width="80"/>
-              <DataGridTextColumn Header="Lag originating" Binding="{Binding DelayedOriginatingTime, StringFormat=yyyy-MM-dd HH:mm:ss}" Width="150"/>
-              <DataGridTextColumn Header="Prod originating" Binding="{Binding CurrentOriginatingTime, StringFormat=yyyy-MM-dd HH:mm:ss}" Width="150"/>
+              <DataGridTextColumn Header="Lag originating" Binding="{Binding DelayedOriginatingTime, StringFormat='yyyy-MM-dd HH:mm:ss'}" Width="150"/>
+              <DataGridTextColumn Header="Prod originating" Binding="{Binding CurrentOriginatingTime, StringFormat='yyyy-MM-dd HH:mm:ss'}" Width="150"/>
               <DataGridTextColumn Header="Error" Binding="{Binding Error}" Width="*"/>
             </DataGrid.Columns>
           </DataGrid>
@@ -1770,7 +1794,7 @@ function Invoke-ExportLog {
           <DockPanel Margin="0,0,0,8">
             <Button x:Name="BtnSavePlaybook" Content="Save playbook" Background="#5B6B7C" DockPanel.Dock="Right" Margin="0"/>
             <Button x:Name="BtnCopyPlaybook" Content="Copy playbook" Background="#0078D4" DockPanel.Dock="Right"/>
-            <TextBlock Style="{StaticResource SectionTitle}" Text="Supported recovery sequence  —  this studio never executes restores. Authoritative restore reverts the whole object."/>
+            <TextBlock Style="{StaticResource SectionTitle}" Text="Supported recovery sequence - this studio never executes restores. Authoritative restore reverts the whole object."/>
           </DockPanel>
           <TextBox x:Name="TxtPlaybook" Grid.Row="1" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                    FontFamily="Consolas" FontSize="13" Background="#0E1724" Foreground="#D5E4F5" CaretBrush="White" BorderBrush="#152238"/>
@@ -1801,7 +1825,7 @@ function Invoke-ExportLog {
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="260"/>
         </Grid.ColumnDefinitions>
-        <TextBlock x:Name="LblStatus" Text="Ready — discover domain controllers, pick a lag DC and a production DC, then queue accounts." Foreground="White" VerticalAlignment="Center" FontSize="12"/>
+        <TextBlock x:Name="LblStatus" Text="Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts." Foreground="White" VerticalAlignment="Center" FontSize="12"/>
         <ProgressBar x:Name="PrgMain" Grid.Column="1" Height="10" VerticalAlignment="Center" Minimum="0" Maximum="1" Value="0" Foreground="#0078D4" Background="#2A3F5F"/>
       </Grid>
     </Border>
@@ -1813,11 +1837,16 @@ function Invoke-ExportLog {
 #  LOAD WINDOW + WIRE EVENTS
 # ===========================================================================
 try {
-    $reader = New-Object System.Xml.XmlNodeReader $xaml
-    $script:Window = [System.Windows.Markup.XamlReader]::Load($reader)
+    $script:Window = [System.Windows.Markup.XamlReader]::Parse($xamlText)
 } catch {
-    Write-Error "Failed to parse the WPF layout: $($_.Exception.Message)"
-    exit 1
+    try {
+        [xml]$xamlDoc = $xamlText
+        $reader = New-Object System.Xml.XmlNodeReader $xamlDoc
+        $script:Window = [System.Windows.Markup.XamlReader]::Load($reader)
+    } catch {
+        Show-FatalStartupError "Failed to parse the WPF layout:`n$($_.Exception.Message)"
+        exit 1
+    }
 }
 
 $named = @(
@@ -1832,22 +1861,48 @@ $named = @(
     'KpiTotal','KpiCandidates','KpiReview','KpiUnchanged','KpiGmsa','KpiFailed',
     'CmbStatusFilter','TxtGridFilter','DgResults','TxtInspector',
     'BtnCopyDn','BtnCopyRestore','BtnExportCsv','BtnExportHtml',
-    'MnuCopySam','MnuCopyDn','MnuCopyCmd',
     'TxtPlaybook','BtnCopyPlaybook','BtnSavePlaybook',
     'TxtLog','BtnExportLog','BtnClearLog',
     'LblStatus','PrgMain'
 )
+$missing = New-Object System.Collections.Generic.List[string]
 foreach ($n in $named) {
     $ctrl = $script:Window.FindName($n)
-    if ($null -eq $ctrl) { throw "UI element '$n' was not found in XAML." }
+    if ($null -eq $ctrl) {
+        $missing.Add($n)
+        continue
+    }
     $script:Ui[$n] = $ctrl
 }
+if ($missing.Count -gt 0) {
+    Show-FatalStartupError ("Required UI element(s) were not found:`n{0}" -f ($missing -join ', '))
+    exit 1
+}
 
-$script:BrushCandidate = Get-Brush '#E5F6EC'
-$script:BrushFailed    = Get-Brush '#FDECEA'
-$script:BrushReview    = Get-Brush '#FFF6E0'
-$script:BrushGmsa      = Get-Brush '#EEF2FF'
-$script:BrushUnchanged = Get-Brush '#F4F6F8'
+try {
+    $script:Window.add_DispatcherUnhandledException({
+        param($sender, $e)
+        $e.Handled = $true
+        $msg = $e.Exception.Message
+        Write-StudioLog "Unhandled UI exception: $msg" 'ERROR'
+        try { Show-StudioMessage $msg 'Unexpected error' Error } catch { }
+    })
+} catch { }
+
+try {
+    $script:BrushCandidate = Get-Brush '#E5F6EC'
+    $script:BrushFailed    = Get-Brush '#FDECEA'
+    $script:BrushReview    = Get-Brush '#FFF6E0'
+    $script:BrushGmsa      = Get-Brush '#EEF2FF'
+    $script:BrushUnchanged = Get-Brush '#F4F6F8'
+} catch {
+    $white = [System.Windows.Media.Brushes]::White
+    $script:BrushCandidate = $white
+    $script:BrushFailed    = $white
+    $script:BrushReview    = $white
+    $script:BrushGmsa      = $white
+    $script:BrushUnchanged = $white
+}
 
 # --- Header / DC bar
 $script:Ui['BtnDiscover'].Add_Click({ Invoke-DiscoverDomainControllers })
@@ -1859,10 +1914,10 @@ $script:Ui['BtnCancel'].Add_Click({ Invoke-CancelAssessment })
 $script:Ui['BtnSetLag'].Add_Click({ Invoke-SetSelectedAsLag })
 $script:Ui['BtnSetProd'].Add_Click({ Invoke-SetSelectedAsProd })
 
-$script:Ui['CmbLagDc'].Add_LostFocus({ Update-DcContextBar })
-$script:Ui['CmbProdDc'].Add_LostFocus({ Update-DcContextBar })
-$script:Ui['CmbLagDc'].Add_SelectionChanged({ Update-DcContextBar })
-$script:Ui['CmbProdDc'].Add_SelectionChanged({ Update-DcContextBar })
+$script:Ui['CmbLagDc'].Add_LostFocus({ try { Update-DcContextBar } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
+$script:Ui['CmbProdDc'].Add_LostFocus({ try { Update-DcContextBar } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
+$script:Ui['CmbLagDc'].Add_SelectionChanged({ try { Update-DcContextBar } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
+$script:Ui['CmbProdDc'].Add_SelectionChanged({ try { Update-DcContextBar } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
 $script:Ui['TxtDomain'].Add_KeyDown({
     param($s, $e)
     if ($e.Key -eq [System.Windows.Input.Key]::Enter) { Invoke-DiscoverDomainControllers }
@@ -1871,6 +1926,7 @@ $script:Ui['TxtDomain'].Add_KeyDown({
 $script:Ui['DgControllers'].Add_SelectionChanged({
     $row = $script:Ui['DgControllers'].SelectedItem
     if ($null -eq $row) { return }
+    try {
     $script:Ui['TxtDcDetails'].Text = @(
         "Host              : $($row.HostName)"
         "Site              : $($row.Site)"
@@ -1894,6 +1950,9 @@ $script:Ui['DgControllers'].Add_SelectionChanged({
             'Writable DC with live inbound replication. Freeze it before relying on old passwords.'
         })
     ) -join [Environment]::NewLine
+    } catch {
+        Write-StudioLog $_.Exception.Message 'ERROR'
+    }
 })
 
 $script:Ui['DgControllers'].Add_MouseDoubleClick({
@@ -1921,22 +1980,26 @@ $script:Ui['BtnRemoveQueue'].Add_Click({ Invoke-RemoveQueued })
 $script:Ui['BtnClearQueue'].Add_Click({ Invoke-ClearQueue })
 
 # --- Results
-$script:Ui['CmbStatusFilter'].Add_SelectionChanged({ Bind-ResultsGrid })
-$script:Ui['TxtGridFilter'].Add_TextChanged({ Bind-ResultsGrid })
+$script:Ui['CmbStatusFilter'].Add_SelectionChanged({ try { Bind-ResultsGrid -SkipPlaybook } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
+$script:Ui['TxtGridFilter'].Add_TextChanged({ try { Bind-ResultsGrid -SkipPlaybook } catch { Write-StudioLog $_.Exception.Message 'ERROR' } })
 $script:Ui['DgResults'].Add_SelectionChanged({
-    $script:Ui['TxtInspector'].Text = Format-Inspector (Get-SelectedResult)
+    try { $script:Ui['TxtInspector'].Text = Format-Inspector (Get-SelectedResult) } catch { }
 })
 $script:Ui['DgResults'].Add_LoadingRow({
     param($sender, $e)
-    $item = $e.Row.Item
-    if ($null -eq $item) { return }
-    switch ([string]$item.RecoveryStatus) {
-        'Potential Recovery Candidate'       { $e.Row.Background = $script:BrushCandidate }
-        'Assessment Failed'                  { $e.Row.Background = $script:BrushFailed }
-        'Manual Review Required'             { $e.Row.Background = $script:BrushReview }
-        'gMSA - Not Applicable'              { $e.Row.Background = $script:BrushGmsa }
-        'No Password Change Since Lag Point' { $e.Row.Background = $script:BrushUnchanged }
-    }
+    try {
+        $item = $e.Row.Item
+        if ($null -eq $item) { return }
+        $prop = $item.PSObject.Properties['RecoveryStatus']
+        if ($null -eq $prop) { return }
+        switch ([string]$prop.Value) {
+            'Potential Recovery Candidate'       { $e.Row.Background = $script:BrushCandidate }
+            'Assessment Failed'                  { $e.Row.Background = $script:BrushFailed }
+            'Manual Review Required'             { $e.Row.Background = $script:BrushReview }
+            'gMSA - Not Applicable'              { $e.Row.Background = $script:BrushGmsa }
+            'No Password Change Since Lag Point' { $e.Row.Background = $script:BrushUnchanged }
+        }
+    } catch { }
 })
 $script:Ui['BtnCopyDn'].Add_Click({
     $row = Get-SelectedResult
@@ -1955,18 +2018,22 @@ $script:Ui['BtnCopyRestore'].Add_Click({
         Set-StatusBar -Text 'Restore command copied.'
     }
 })
-$script:Ui['MnuCopySam'].Add_Click({
-    $row = Get-SelectedResult
-    if ($row) { Set-ClipboardText $row.SamAccountName | Out-Null }
-})
-$script:Ui['MnuCopyDn'].Add_Click({
-    $row = Get-SelectedResult
-    if ($row) { Set-ClipboardText $row.DelayedDistinguishedName | Out-Null }
-})
-$script:Ui['MnuCopyCmd'].Add_Click({
-    $row = Get-SelectedResult
-    if ($row) { Set-ClipboardText (New-RestoreCommand -DistinguishedName $row.DelayedDistinguishedName) | Out-Null }
-})
+# ContextMenu lives in its own namescope - Window.FindName cannot see these items.
+$resultsMenu = $script:Ui['DgResults'].ContextMenu
+if ($null -ne $resultsMenu -and $resultsMenu.Items.Count -ge 3) {
+    $resultsMenu.Items[0].Add_Click({
+        $row = Get-SelectedResult
+        if ($row) { Set-ClipboardText $row.SamAccountName | Out-Null }
+    })
+    $resultsMenu.Items[1].Add_Click({
+        $row = Get-SelectedResult
+        if ($row) { Set-ClipboardText $row.DelayedDistinguishedName | Out-Null }
+    })
+    $resultsMenu.Items[2].Add_Click({
+        $row = Get-SelectedResult
+        if ($row) { Set-ClipboardText (New-RestoreCommand -DistinguishedName $row.DelayedDistinguishedName) | Out-Null }
+    })
+}
 $script:Ui['BtnExportCsv'].Add_Click({ Invoke-ExportCsv })
 $script:Ui['BtnExportHtml'].Add_Click({ Invoke-ExportHtml })
 
@@ -1987,16 +2054,20 @@ $script:Ui['BtnClearLog'].Add_Click({
 
 $script:Window.Add_Loaded({
     try {
-        $current = (Get-ADDomain -ErrorAction SilentlyContinue).DNSRoot
-        if ($current) { $script:Ui['TxtDomain'].Text = $current }
+        $dom = Get-ADDomain -ErrorAction SilentlyContinue
+        if ($null -ne $dom -and $dom.DNSRoot) { $script:Ui['TxtDomain'].Text = $dom.DNSRoot }
     } catch { }
-    $script:Ui['LblOperator'].Text = "$(whoami)  •  v$script:AppVersion"
-    Write-StudioLog "$script:AppName v$script:AppVersion started" 'INFO'
-    Write-StudioLog "Operator: $(whoami)   Host: $env:COMPUTERNAME   PowerShell: $($PSVersionTable.PSVersion)" 'INFO'
-    Write-StudioLog 'This console is read-only. It never restores objects or changes passwords.' 'INFO'
-    Write-StudioLog '1) Discover DCs  2) Pick lag (source) + production  3) Queue accounts  4) Run assessment  5) Export / playbook' 'INFO'
-    Refresh-Playbook
-    Set-StatusBar -Text 'Ready — discover domain controllers, pick a lag DC and a production DC, then queue accounts.'
+    try {
+        $script:Ui['LblOperator'].Text = "$(whoami)  •  v$script:AppVersion"
+        Write-StudioLog "$script:AppName v$script:AppVersion started" 'INFO'
+        Write-StudioLog "Operator: $(whoami)   Host: $env:COMPUTERNAME   PowerShell: $($PSVersionTable.PSVersion)" 'INFO'
+        Write-StudioLog 'This console is read-only. It never restores objects or changes passwords.' 'INFO'
+        Write-StudioLog '1) Discover DCs  2) Pick lag (source) + production  3) Queue accounts  4) Run assessment  5) Export / playbook' 'INFO'
+        Refresh-Playbook
+        Set-StatusBar -Text 'Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts.'
+    } catch {
+        Write-StudioLog "Startup: $($_.Exception.Message)" 'ERROR'
+    }
 })
 
 $script:Window.Add_Closing({
@@ -2013,4 +2084,9 @@ $script:Window.Add_Closing({
 # ===========================================================================
 #  SHOW
 # ===========================================================================
-[void]$script:Window.ShowDialog()
+try {
+    [void]$script:Window.ShowDialog()
+} catch {
+    Show-FatalStartupError "The window closed unexpectedly:`n$($_.Exception.Message)"
+    exit 1
+}
