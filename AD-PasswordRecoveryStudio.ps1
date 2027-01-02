@@ -1,19 +1,18 @@
-﻿# AD Password Recovery Studio - lag-DC attribute restore and password-hash recovery.
-# Comment-based help is at the end of this file.
-# Do not use #Requires here: a UTF-8 BOM (needed so Windows PowerShell 5.1 reads
-# Unicode XAML correctly) makes #Requires fail with "term '# Requires' is not recognized".
-
+﻿Set-StrictMode -Off
+$ErrorActionPreference = 'Continue'
+# AD Password Recovery Studio - lag-DC attribute restore and password-hash recovery.
+# First line must be a statement, not a comment: a UTF-8 BOM (needed so Windows
+# PowerShell 5.1 reads Unicode XAML) makes a leading "#" run as a command.
+# Do not use #Requires: the same BOM makes it fail as "term '# Requires'".
 # StrictMode Latest + ErrorAction Stop will tear down the WPF dispatcher on any
 # missing property in an event handler (placeholder rows, empty ComboBox, etc.).
-Set-StrictMode -Off
-$ErrorActionPreference = 'Continue'
 
 if ($PSVersionTable.PSVersion -lt [version]'5.1') {
     Write-Host "This script requires PowerShell 5.1 or later. Current: $($PSVersionTable.PSVersion)" -ForegroundColor Red
     return
 }
 
-$script:AppVersion = '1.1.0'
+$script:AppVersion = '1.1.1'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -1008,6 +1007,43 @@ function Pump-Ui {
     } catch { }
 }
 
+function Apply-StudioWindowBounds {
+    if ($null -eq $script:Window) { return }
+    try {
+        $wa = [System.Windows.SystemParameters]::WorkArea
+        $pad = 24
+        $maxW = [double]$wa.Width - $pad
+        $maxH = [double]$wa.Height - $pad
+        if ($maxW -lt 640) { $maxW = 640 }
+        if ($maxH -lt 480) { $maxH = 480 }
+        $script:Window.MaxWidth  = $maxW
+        $script:Window.MaxHeight = $maxH
+        $minW = 880
+        $minH = 540
+        if ($minW -gt $maxW) { $minW = $maxW }
+        if ($minH -gt $maxH) { $minH = $maxH }
+        $script:Window.MinWidth  = $minW
+        $script:Window.MinHeight = $minH
+        if ([double]$script:Window.Width -gt $maxW) { $script:Window.Width = $maxW }
+        if ([double]$script:Window.Height -gt $maxH) { $script:Window.Height = $maxH }
+    } catch { }
+}
+
+function Update-StudioLayout {
+    if ($null -eq $script:Window) { return }
+    try {
+        $w = [double]$script:Window.ActualWidth
+        if ($w -le 0) { $w = [double]$script:Window.Width }
+        if (-not $script:Ui.ContainsKey('KpiHost')) { return }
+        $hostGrid = $script:Ui['KpiHost']
+        $cols = 6
+        if ($w -lt 920) { $cols = 2 }
+        elseif ($w -lt 1240) { $cols = 3 }
+        $hostGrid.Columns = $cols
+        $hostGrid.Rows = [int]((6 + $cols - 1) / $cols)
+    } catch { }
+}
+
 function Show-StudioMessage {
     param(
         [string]$Message,
@@ -1998,7 +2034,9 @@ $xamlText = @'
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="AD Password Recovery Studio"
         Width="1480" Height="940"
-        MinWidth="1200" MinHeight="760"
+        MinWidth="880" MinHeight="540"
+        ResizeMode="CanResize"
+        SizeToContent="Manual"
         WindowStartupLocation="CenterScreen"
         Background="#F3F5F8"
         FontFamily="Segoe UI"
@@ -2061,6 +2099,14 @@ $xamlText = @'
       <Setter Property="FontSize" Value="12.5"/>
       <Setter Property="RowHeight" Value="28"/>
       <Setter Property="EnableRowVirtualization" Value="True"/>
+      <Setter Property="HorizontalScrollBarVisibility" Value="Auto"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+      <Setter Property="MinHeight" Value="72"/>
+    </Style>
+    <Style TargetType="GridSplitter">
+      <Setter Property="Background" Value="#D0D7E0"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="VerticalAlignment" Value="Stretch"/>
     </Style>
     <Style TargetType="DataGridColumnHeader">
       <Setter Property="Background" Value="#152238"/>
@@ -2097,63 +2143,64 @@ $xamlText = @'
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Foreground" Value="#152238"/>
       <Setter Property="Margin" Value="0,0,0,8"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
     </Style>
   </Window.Resources>
 
   <Grid>
     <Grid.RowDefinitions>
-      <RowDefinition Height="64"/>
+      <RowDefinition Height="Auto" MinHeight="56"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*"/>
-      <RowDefinition Height="28"/>
+      <RowDefinition Height="*" MinHeight="200"/>
+      <RowDefinition Height="Auto" MinHeight="28"/>
     </Grid.RowDefinitions>
 
     <!-- Header -->
-    <Border Grid.Row="0" Background="#152238">
-      <Grid Margin="20,0">
+    <Border Grid.Row="0" Background="#152238" Padding="16,10">
+      <Grid>
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="*" MinWidth="160"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
-        <StackPanel VerticalAlignment="Center">
-          <TextBlock Text="AD Password Recovery Studio" FontSize="20" FontWeight="SemiBold" Foreground="White"/>
-          <TextBlock Text="Lag-DC attribute restore  •  unicodePwd hash recovery  •  authoritative restore" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0"/>
+        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+          <TextBlock Text="AD Password Recovery Studio" FontSize="20" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap"/>
+          <TextBlock Text="Lag-DC attribute restore  •  unicodePwd hash recovery  •  authoritative restore" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap"/>
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Domain" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="0,0,10,0"/>
-          <TextBox x:Name="TxtDomain" Width="240" Background="#0E1724" Foreground="#00D26A" CaretBrush="#00D26A" BorderBrush="#2A3F5F" FontFamily="Consolas" FontSize="14" VerticalContentAlignment="Center"/>
-          <Button x:Name="BtnDiscover" Content="Discover DCs" Background="#0078D4" Margin="10,0,0,0"/>
-          <TextBlock x:Name="LblOperator" Text="" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="16,0,0,0" FontSize="12"/>
-        </StackPanel>
+        <WrapPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
+          <TextBlock Text="Domain" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="0,0,10,4"/>
+          <TextBox x:Name="TxtDomain" MinWidth="140" Width="240" MaxWidth="360" Background="#0E1724" Foreground="#00D26A" CaretBrush="#00D26A" BorderBrush="#2A3F5F" FontFamily="Consolas" FontSize="14" VerticalContentAlignment="Center" Margin="0,0,0,4"/>
+          <Button x:Name="BtnDiscover" Content="Discover DCs" Background="#0078D4" Margin="10,0,0,4"/>
+          <TextBlock x:Name="LblOperator" Text="" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="16,0,0,4" FontSize="12" TextWrapping="Wrap"/>
+        </WrapPanel>
       </Grid>
     </Border>
 
     <!-- DC context bar — always visible -->
-    <Border Grid.Row="1" Background="#1C3148" Padding="20,12">
+    <Border Grid.Row="1" Background="#1C3148" Padding="16,10">
       <Grid>
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*"/>
-          <ColumnDefinition Width="16"/>
-          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="*" MinWidth="160"/>
+          <ColumnDefinition Width="12"/>
+          <ColumnDefinition Width="*" MinWidth="160"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <StackPanel>
-          <TextBlock Text="LAG / SOURCE DC  (recovery from)" Foreground="#9EB4CC" FontSize="11" FontWeight="SemiBold"/>
-          <ComboBox x:Name="CmbLagDc" IsEditable="True" Margin="0,4,0,4" StaysOpenOnEdit="True"/>
+          <TextBlock Text="LAG / SOURCE DC  (recovery from)" Foreground="#9EB4CC" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <ComboBox x:Name="CmbLagDc" IsEditable="True" Margin="0,4,0,4" StaysOpenOnEdit="True" HorizontalAlignment="Stretch"/>
           <TextBlock x:Name="LblLagMeta" Text="Select the delayed-replication DC that still holds the old password" Foreground="#C5D4E4" FontSize="11" TextWrapping="Wrap"/>
         </StackPanel>
         <StackPanel Grid.Column="2">
-          <TextBlock Text="PRODUCTION DC  (compare against)" Foreground="#9EB4CC" FontSize="11" FontWeight="SemiBold"/>
-          <ComboBox x:Name="CmbProdDc" IsEditable="True" Margin="0,4,0,4" StaysOpenOnEdit="True"/>
+          <TextBlock Text="PRODUCTION DC  (compare against)" Foreground="#9EB4CC" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <ComboBox x:Name="CmbProdDc" IsEditable="True" Margin="0,4,0,4" StaysOpenOnEdit="True" HorizontalAlignment="Stretch"/>
           <TextBlock x:Name="LblProdMeta" Text="Select the live production DC (PDC Emulator is suggested)" Foreground="#C5D4E4" FontSize="11" TextWrapping="Wrap"/>
         </StackPanel>
-        <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
-          <Button x:Name="BtnSwap" Content="Swap" Background="#3D5A73" Width="80"/>
-          <Button x:Name="BtnValidate" Content="Validate pair" Background="#0F7B3A"/>
-          <Button x:Name="BtnAssess" Content="Run assessment" Background="#0078D4"/>
-          <Button x:Name="BtnCancel" Content="Cancel" Background="#C42B1C" IsEnabled="False" Margin="0"/>
-        </StackPanel>
+        <WrapPanel Grid.Column="3" VerticalAlignment="Center" Margin="12,8,0,0">
+          <Button x:Name="BtnSwap" Content="Swap" Background="#3D5A73" MinWidth="72" Margin="0,0,8,6"/>
+          <Button x:Name="BtnValidate" Content="Validate pair" Background="#0F7B3A" Margin="0,0,8,6"/>
+          <Button x:Name="BtnAssess" Content="Run assessment" Background="#0078D4" Margin="0,0,8,6"/>
+          <Button x:Name="BtnCancel" Content="Cancel" Background="#C42B1C" IsEnabled="False" Margin="0,0,0,6"/>
+        </WrapPanel>
       </Grid>
     </Border>
 
@@ -2163,19 +2210,22 @@ $xamlText = @'
     </Border>
 
     <!-- Tabs -->
-    <TabControl x:Name="TabMain" Grid.Row="3" Margin="12,10,12,8" Background="Transparent" Padding="0">
+    <TabControl x:Name="TabMain" Grid.Row="3" Margin="8,8,8,6" Background="Transparent" Padding="0">
 
       <TabItem Header="  Domain Controllers  ">
         <Grid Margin="8">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="160"/>
+            <RowDefinition Height="*" MinHeight="100"/>
+            <RowDefinition Height="6"/>
+            <RowDefinition Height="*" MinHeight="72"/>
           </Grid.RowDefinitions>
-          <DockPanel Margin="0,0,0,8">
-            <Button x:Name="BtnSetLag" Content="Use selected as Lag DC" Background="#C47B00" DockPanel.Dock="Right" Margin="8,0,0,0"/>
-            <Button x:Name="BtnSetProd" Content="Use selected as Production DC" Background="#0F7B3A" DockPanel.Dock="Right"/>
-            <Button x:Name="BtnRefreshDcs" Content="Refresh inventory" Background="#3D5A73" DockPanel.Dock="Right" Margin="0,0,8,0"/>
+          <DockPanel Margin="0,0,0,8" LastChildFill="True">
+            <WrapPanel DockPanel.Dock="Right" Margin="8,0,0,0">
+              <Button x:Name="BtnRefreshDcs" Content="Refresh inventory" Background="#3D5A73" Margin="0,0,8,4"/>
+              <Button x:Name="BtnSetProd" Content="Use selected as Production DC" Background="#0F7B3A" Margin="0,0,8,4"/>
+              <Button x:Name="BtnSetLag" Content="Use selected as Lag DC" Background="#C47B00" Margin="0,0,0,4"/>
+            </WrapPanel>
             <TextBlock Style="{StaticResource SectionTitle}" Text="Inventory - DCs with inbound replication disabled are listed first and are the preferred recovery source" VerticalAlignment="Center"/>
           </DockPanel>
           <DataGrid x:Name="DgControllers" Grid.Row="1">
@@ -2191,8 +2241,9 @@ $xamlText = @'
               <DataGridTextColumn Header="FSMO roles" Binding="{Binding Roles}" Width="1.6*"/>
             </DataGrid.Columns>
           </DataGrid>
-          <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,10,0,0" Padding="12">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <GridSplitter Grid.Row="2" Height="6" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"/>
+          <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,4,0,0" Padding="12">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
               <TextBlock x:Name="TxtDcDetails" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12.5" Foreground="#1B2430"
                          Text="Select a domain controller to inspect site, roles, and replication freeze status. You can also type a hostname that is not in the inventory (isolated lag DC)."/>
             </ScrollViewer>
@@ -2203,17 +2254,18 @@ $xamlText = @'
       <TabItem Header="  Accounts  ">
         <Grid Margin="8">
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="1.15*"/>
-            <ColumnDefinition Width="12"/>
-            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="1.15*" MinWidth="240"/>
+            <ColumnDefinition Width="6"/>
+            <ColumnDefinition Width="*" MinWidth="200"/>
           </Grid.ColumnDefinitions>
 
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
-              <RowDefinition Height="*"/>
+              <RowDefinition Height="*" MinHeight="80"/>
               <RowDefinition Height="Auto"/>
-              <RowDefinition Height="160"/>
+              <RowDefinition Height="6"/>
+              <RowDefinition Height="*" MinHeight="80"/>
             </Grid.RowDefinitions>
             <TextBlock Style="{StaticResource SectionTitle}" Text="Search Active Directory  (users, MSAs, gMSAs)"/>
             <Grid Grid.Row="0" Margin="0,24,0,8">
@@ -2238,11 +2290,12 @@ $xamlText = @'
                 <DataGridTextColumn Header="Distinguished name" Binding="{Binding DistinguishedName}" Width="2*"/>
               </DataGrid.Columns>
             </DataGrid>
-            <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8">
+            <WrapPanel Grid.Row="2" Margin="0,8,0,4">
               <Button x:Name="BtnAddHits" Content="Add selected to queue" Background="#0F7B3A"/>
-              <TextBlock Text="Double-click a row to add it. With nothing selected, Add queues every hit." Foreground="#66758A" VerticalAlignment="Center"/>
-            </StackPanel>
-            <Grid Grid.Row="3">
+              <TextBlock Text="Double-click a row to add it. With nothing selected, Add queues every hit." Foreground="#66758A" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,4,0,0"/>
+            </WrapPanel>
+            <GridSplitter Grid.Row="3" Height="6" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"/>
+            <Grid Grid.Row="4">
               <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
@@ -2257,10 +2310,11 @@ $xamlText = @'
             </Grid>
           </Grid>
 
+          <GridSplitter Grid.Column="1" Width="6" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"/>
           <Grid Grid.Column="2">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
-              <RowDefinition Height="*"/>
+              <RowDefinition Height="*" MinHeight="80"/>
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <DockPanel Margin="0,0,0,8">
@@ -2288,11 +2342,12 @@ $xamlText = @'
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="190"/>
+            <RowDefinition Height="2*" MinHeight="120"/>
+            <RowDefinition Height="6"/>
+            <RowDefinition Height="*" MinHeight="80"/>
           </Grid.RowDefinitions>
 
-          <UniformGrid Rows="1" Columns="6" Margin="0,0,0,10">
+          <UniformGrid x:Name="KpiHost" Rows="1" Columns="6" Margin="0,0,0,10">
             <Border Style="{StaticResource Card}">
               <StackPanel>
                 <TextBlock x:Name="KpiTotal" Style="{StaticResource KpiValue}" Text="0"/>
@@ -2331,19 +2386,21 @@ $xamlText = @'
             </Border>
           </UniformGrid>
 
-          <DockPanel Grid.Row="1" Margin="0,0,0,8">
-            <Button x:Name="BtnExportHtml" Content="Export HTML" Background="#5B6B7C" DockPanel.Dock="Right" Margin="0"/>
-            <Button x:Name="BtnExportCsv" Content="Export CSV" Background="#5B6B7C" DockPanel.Dock="Right"/>
-            <TextBox x:Name="TxtGridFilter" Width="220" DockPanel.Dock="Right" Margin="0,0,8,0" ToolTip="Filter by account, DN, class, or status"/>
-            <ComboBox x:Name="CmbStatusFilter" Width="200" DockPanel.Dock="Right" Margin="0,0,8,0" SelectedIndex="0">
-              <ComboBoxItem>All statuses</ComboBoxItem>
-              <ComboBoxItem>Candidates</ComboBoxItem>
-              <ComboBoxItem>Review</ComboBoxItem>
-              <ComboBoxItem>Unchanged</ComboBoxItem>
-              <ComboBoxItem>gMSA N/A</ComboBoxItem>
-              <ComboBoxItem>Failed</ComboBoxItem>
-            </ComboBox>
-            <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="#66758A"/>
+          <DockPanel Grid.Row="1" Margin="0,0,0,8" LastChildFill="True">
+            <WrapPanel DockPanel.Dock="Right">
+              <ComboBox x:Name="CmbStatusFilter" MinWidth="140" Width="180" Margin="0,0,8,4" SelectedIndex="0">
+                <ComboBoxItem>All statuses</ComboBoxItem>
+                <ComboBoxItem>Candidates</ComboBoxItem>
+                <ComboBoxItem>Review</ComboBoxItem>
+                <ComboBoxItem>Unchanged</ComboBoxItem>
+                <ComboBoxItem>gMSA N/A</ComboBoxItem>
+                <ComboBoxItem>Failed</ComboBoxItem>
+              </ComboBox>
+              <TextBox x:Name="TxtGridFilter" MinWidth="120" Width="200" Margin="0,0,8,4" ToolTip="Filter by account, DN, class, or status"/>
+              <Button x:Name="BtnExportCsv" Content="Export CSV" Background="#5B6B7C" Margin="0,0,8,4"/>
+              <Button x:Name="BtnExportHtml" Content="Export HTML" Background="#5B6B7C" Margin="0,0,0,4"/>
+            </WrapPanel>
+            <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,8,4" Foreground="#66758A"/>
           </DockPanel>
 
           <DataGrid x:Name="DgResults" Grid.Row="2">
@@ -2369,18 +2426,19 @@ $xamlText = @'
             </DataGrid.Columns>
           </DataGrid>
 
-          <Grid Grid.Row="3" Margin="0,10,0,0">
+          <GridSplitter Grid.Row="3" Height="6" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"/>
+          <Grid Grid.Row="4" Margin="0,4,0,0">
             <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="*" MinWidth="160"/>
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <Border Style="{StaticResource Card}" Margin="0" Padding="12">
-              <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <TextBox x:Name="TxtInspector" IsReadOnly="True" BorderThickness="0" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap"
                          Text="Select a result row to inspect password metadata and the restore command."/>
               </ScrollViewer>
             </Border>
-            <StackPanel Grid.Column="1" Margin="10,0,0,0" Width="180">
+            <StackPanel Grid.Column="1" Margin="10,0,0,0" MinWidth="140" Width="180">
               <Button x:Name="BtnCopyDn" Content="Copy lag DN" Background="#3D5A73" Margin="0,0,0,8" HorizontalAlignment="Stretch"/>
               <Button x:Name="BtnCopyRestore" Content="Copy ntdsutil cmd" Background="#3D5A73" Margin="0,0,0,8" HorizontalAlignment="Stretch"/>
               <Button x:Name="BtnOpenRestore" Content="Restore account" Background="#0F7B3A" Margin="0" HorizontalAlignment="Stretch"/>
@@ -2394,23 +2452,26 @@ $xamlText = @'
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="2*" MinHeight="120"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="160"/>
+            <RowDefinition Height="6"/>
+            <RowDefinition Height="*" MinHeight="72"/>
           </Grid.RowDefinitions>
-          <DockPanel Margin="0,0,0,8">
-            <Button x:Name="BtnLoadAttrs" Content="Load attributes" Background="#0078D4" DockPanel.Dock="Right" Margin="0"/>
-            <ComboBox x:Name="CmbRestoreAccount" Width="240" DockPanel.Dock="Right" Margin="0,0,8,0" IsEditable="True"/>
+          <DockPanel Margin="0,0,0,8" LastChildFill="True">
+            <WrapPanel DockPanel.Dock="Right">
+              <ComboBox x:Name="CmbRestoreAccount" MinWidth="140" Width="220" Margin="0,0,8,4" IsEditable="True"/>
+              <Button x:Name="BtnLoadAttrs" Content="Load attributes" Background="#0078D4" Margin="0,0,0,4"/>
+            </WrapPanel>
             <TextBlock Style="{StaticResource SectionTitle}" Text="Compare lag vs production. LDAP copy restores readable attributes. Password hashes require DSRM authoritative restore of the whole object." VerticalAlignment="Center"/>
           </DockPanel>
-          <DockPanel Grid.Row="1" Margin="0,0,0,8">
-            <TextBlock x:Name="LblRestoreSummary" Text="Assess an account, then load attributes." Foreground="#66758A" VerticalAlignment="Center"/>
-            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
-              <Button x:Name="BtnSelDiffer" Content="Select differing" Background="#3D5A73"/>
-              <Button x:Name="BtnSelLdap" Content="Select LDAP only" Background="#3D5A73"/>
-              <Button x:Name="BtnSelSecret" Content="Select secrets" Background="#C47B00"/>
-              <Button x:Name="BtnSelNone" Content="Select none" Background="#5B6B7C" Margin="0"/>
-            </StackPanel>
+          <DockPanel Grid.Row="1" Margin="0,0,0,8" LastChildFill="True">
+            <WrapPanel DockPanel.Dock="Right" HorizontalAlignment="Right">
+              <Button x:Name="BtnSelDiffer" Content="Select differing" Background="#3D5A73" Margin="0,0,8,4"/>
+              <Button x:Name="BtnSelLdap" Content="Select LDAP only" Background="#3D5A73" Margin="0,0,8,4"/>
+              <Button x:Name="BtnSelSecret" Content="Select secrets" Background="#C47B00" Margin="0,0,8,4"/>
+              <Button x:Name="BtnSelNone" Content="Select none" Background="#5B6B7C" Margin="0,0,0,4"/>
+            </WrapPanel>
+            <TextBlock x:Name="LblRestoreSummary" Text="Assess an account, then load attributes." Foreground="#66758A" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,8,4"/>
           </DockPanel>
           <DataGrid x:Name="DgRestoreAttrs" Grid.Row="2" IsReadOnly="False">
             <DataGrid.Columns>
@@ -2424,16 +2485,17 @@ $xamlText = @'
               <DataGridTextColumn Header="Prod value" Binding="{Binding ProdValue}" IsReadOnly="True" Width="*"/>
             </DataGrid.Columns>
           </DataGrid>
-          <WrapPanel Grid.Row="3" Margin="0,10,0,8">
-            <Button x:Name="BtnRestoreLdap" Content="Restore selected LDAP attributes" Background="#0F7B3A"/>
-            <Button x:Name="BtnAuthPackage" Content="Password hash: build DSRM package" Background="#C47B00"/>
-            <Button x:Name="BtnFreezeInbound" Content="Freeze inbound repl" Background="#3D5A73"/>
-            <Button x:Name="BtnPushOutbound" Content="Push outbound repl" Background="#0078D4"/>
-            <Button x:Name="BtnUnfreezeInbound" Content="Unfreeze inbound" Background="#5B6B7C"/>
-            <Button x:Name="BtnReapplyProd" Content="Re-apply kept production attributes" Background="#009688" Margin="0"/>
+          <WrapPanel Grid.Row="3" Margin="0,10,0,4">
+            <Button x:Name="BtnRestoreLdap" Content="Restore selected LDAP attributes" Background="#0F7B3A" Margin="0,0,8,6"/>
+            <Button x:Name="BtnAuthPackage" Content="Password hash: build DSRM package" Background="#C47B00" Margin="0,0,8,6"/>
+            <Button x:Name="BtnFreezeInbound" Content="Freeze inbound repl" Background="#3D5A73" Margin="0,0,8,6"/>
+            <Button x:Name="BtnPushOutbound" Content="Push outbound repl" Background="#0078D4" Margin="0,0,8,6"/>
+            <Button x:Name="BtnUnfreezeInbound" Content="Unfreeze inbound" Background="#5B6B7C" Margin="0,0,8,6"/>
+            <Button x:Name="BtnReapplyProd" Content="Re-apply kept production attributes" Background="#009688" Margin="0,0,0,6"/>
           </WrapPanel>
-          <TextBox x:Name="TxtAuthRestore" Grid.Row="4" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12.5"
-                   Background="#0E1724" Foreground="#D5E4F5" BorderBrush="#152238" TextWrapping="Wrap"
+          <GridSplitter Grid.Row="4" Height="6" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"/>
+          <TextBox x:Name="TxtAuthRestore" Grid.Row="5" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12.5"
+                   Background="#0E1724" Foreground="#D5E4F5" BorderBrush="#152238" TextWrapping="Wrap" MinHeight="72"
                    Text="Password hashes (unicodePwd) are never returned by LDAP. To restore the lag hash, freeze inbound replication, reboot the lag DC into DSRM, run the generated ntdsutil package, reboot normally, then push outbound replication."/>
         </Grid>
       </TabItem>
@@ -2472,13 +2534,13 @@ $xamlText = @'
     </TabControl>
 
     <!-- Status bar -->
-    <Border Grid.Row="4" Background="#152238">
-      <Grid Margin="16,0">
+    <Border Grid.Row="4" Background="#152238" Padding="12,6">
+      <Grid>
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*"/>
-          <ColumnDefinition Width="260"/>
+          <ColumnDefinition Width="*" MinWidth="120"/>
+          <ColumnDefinition Width="*" MaxWidth="280" MinWidth="80"/>
         </Grid.ColumnDefinitions>
-        <TextBlock x:Name="LblStatus" Text="Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts." Foreground="White" VerticalAlignment="Center" FontSize="12"/>
+        <TextBlock x:Name="LblStatus" Text="Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts." Foreground="White" VerticalAlignment="Center" FontSize="12" TextWrapping="Wrap" Margin="0,0,12,0"/>
         <ProgressBar x:Name="PrgMain" Grid.Column="1" Height="10" VerticalAlignment="Center" Minimum="0" Maximum="1" Value="0" Foreground="#0078D4" Background="#2A3F5F"/>
       </Grid>
     </Border>
@@ -2511,7 +2573,7 @@ $named = @(
     'TxtSearch','CmbSearchTarget','BtnSearch','DgSearchHits','BtnAddHits',
     'TxtPaste','BtnAddPaste','BtnImportCsv',
     'DgQueue','BtnRemoveQueue','BtnClearQueue','LblQueueCount',
-    'KpiTotal','KpiCandidates','KpiReview','KpiUnchanged','KpiGmsa','KpiFailed',
+    'KpiHost','KpiTotal','KpiCandidates','KpiReview','KpiUnchanged','KpiGmsa','KpiFailed',
     'CmbStatusFilter','TxtGridFilter','DgResults','TxtInspector',
     'BtnCopyDn','BtnCopyRestore','BtnOpenRestore','BtnExportCsv','BtnExportHtml',
     'BtnLoadAttrs','CmbRestoreAccount','LblRestoreSummary',
@@ -2761,9 +2823,15 @@ $script:Window.Add_Loaded({
         Write-StudioLog '1) Discover DCs  2) Pick lag + production  3) Queue accounts  4) Assess  5) Restore attributes / password hash' 'INFO'
         Refresh-Playbook
         Set-StatusBar -Text 'Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts.'
+        Apply-StudioWindowBounds
+        Update-StudioLayout
     } catch {
         Write-StudioLog "Startup: $($_.Exception.Message)" 'ERROR'
     }
+})
+
+$script:Window.Add_SizeChanged({
+    try { Update-StudioLayout } catch { }
 })
 
 $script:Window.Add_Closing({
@@ -2781,6 +2849,7 @@ $script:Window.Add_Closing({
 #  SHOW
 # ===========================================================================
 try {
+    Apply-StudioWindowBounds
     [void]$script:Window.ShowDialog()
 } catch {
     Show-FatalStartupError "The window closed unexpectedly:`n$($_.Exception.Message)"
@@ -2803,7 +2872,7 @@ try {
     ntdsutil authoritative restore in DSRM, then outbound replication.
 
 .NOTES
-    Version     : 1.1.0
+    Version     : 1.1.1
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
