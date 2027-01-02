@@ -11,7 +11,7 @@ if ($PSVersionTable.PSVersion -lt [version]'5.1') {
     return
 }
 
-$script:AppVersion = '1.1.3'
+$script:AppVersion = '1.1.4'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -90,11 +90,11 @@ function Get-RecoveryAccount {
         [Parameter(Mandatory)][string]$Server
     )
     $filter = $script:AccountLdapFilterTemplate -f (ConvertTo-LdapFilterValue $SamAccountName)
-    $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
+    $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties sAMAccountName, displayName, userPrincipalName, objectClass, pwdLastSet, userAccountControl, objectGUID, whenChanged, distinguishedName -ErrorAction Stop)
 
     if ($found.Count -eq 0 -and -not $SamAccountName.EndsWith('$')) {
         $filter = $script:AccountLdapFilterTemplate -f (ConvertTo-LdapFilterValue "$SamAccountName`$")
-        $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
+        $found  = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties sAMAccountName, displayName, userPrincipalName, objectClass, pwdLastSet, userAccountControl, objectGUID, whenChanged, distinguishedName -ErrorAction Stop)
     }
 
     if ($found.Count -eq 0) { throw "Account '$SamAccountName' not found on $Server." }
@@ -114,7 +114,7 @@ function Get-PasswordMetadata {
         [Parameter(Mandatory)][string]$Server
     )
     $meta = Get-ADReplicationAttributeMetadata -Object $ObjectGuid.ToString() -Server $Server `
-        -Properties ([string[]]$script:PasswordAttributes) -ErrorAction Stop
+        -Properties unicodePwd, ntPwdHistory, supplementalCredentials, pwdLastSet -ErrorAction Stop
 
     $table = @{}
     foreach ($m in $meta) { $table[$m.AttributeName] = $m }
@@ -143,7 +143,7 @@ function Invoke-AccountAssessment {
 
     try {
         $Old     = Get-RecoveryAccount -SamAccountName $SamAccountName -Server $DelayedDC
-        $Current = Get-ADObject -Identity $Old.ObjectGUID.ToString() -Server $ProductionDC -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop
+        $Current = Get-ADObject -Identity $Old.ObjectGUID.ToString() -Server $ProductionDC -Properties sAMAccountName, displayName, userPrincipalName, objectClass, pwdLastSet, userAccountControl, objectGUID, whenChanged, distinguishedName -ErrorAction Stop
 
         $OldMeta     = Get-PasswordMetadata -ObjectGuid $Old.ObjectGUID -Server $DelayedDC
         $CurrentMeta = Get-PasswordMetadata -ObjectGuid $Old.ObjectGUID -Server $ProductionDC
@@ -354,7 +354,7 @@ function Get-DomainControllerInventory {
         }
     } catch { }
 
-    $rows = New-Object System.Collections.Generic.List[object]
+    $rows = New-Object System.Collections.ArrayList
     foreach ($ntds in $ntdsList) {
         $ntdsDn = [string]$ntds.DistinguishedName
         $dcDomainNc = $ntds.'msDS-HasDomainNCs'
@@ -494,6 +494,17 @@ function Parse-AccountList {
     @($clean | Sort-Object -Unique)
 }
 
+function Get-AdsiPropertyFirst {
+    param($Properties, [string]$Name)
+    if ($null -eq $Properties) { return $null }
+    try {
+        if (-not $Properties.Contains($Name)) { return $null }
+        $vals = $Properties[$Name]
+        if ($null -eq $vals -or $vals.Count -eq 0) { return $null }
+        return $vals[0]
+    } catch { return $null }
+}
+
 function Search-RecoveryAccounts {
     param(
         [Parameter(Mandatory)][string]$Query,
@@ -507,25 +518,55 @@ function Search-RecoveryAccounts {
     $classClause = '(|(objectClass=user)(objectClass=msDS-ManagedServiceAccount)(objectClass=msDS-GroupManagedServiceAccount))'
     $filter = "(&$classClause$nameClause)"
 
-    $hits = @(Get-ADObject -LDAPFilter $filter -Server $Server -Properties ([string[]]$script:AccountProperties) -ErrorAction Stop)
-    if ($Limit -gt 0 -and $hits.Count -gt $Limit) {
-        $hits = @($hits | Select-Object -First $Limit)
-    }
-    foreach ($h in $hits) {
-        $cls = @($h.objectClass) | Select-Object -Last 1
-        $enabled = $true
-        if ($null -ne $h.userAccountControl) {
-            $enabled = -not (([int]$h.userAccountControl) -band 0x2)
+    # ADSI DirectorySearcher avoids Get-ADObject -Properties binder failures on PS 5.1.
+    $entry = $null
+    $searcher = $null
+    $results = $null
+    $out = New-Object System.Collections.ArrayList
+    try {
+        $entry = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$Server")
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher($entry)
+        $searcher.Filter = $filter
+        $searcher.PageSize = 100
+        $searcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+        if ($Limit -gt 0) { $searcher.SizeLimit = $Limit }
+        foreach ($p in @('sAMAccountName', 'displayName', 'userPrincipalName', 'objectClass', 'userAccountControl', 'distinguishedName')) {
+            [void]$searcher.PropertiesToLoad.Add($p)
         }
-        [PSCustomObject]@{
-            SamAccountName     = $h.sAMAccountName
-            DisplayName        = $h.displayName
-            UserPrincipalName  = $h.userPrincipalName
-            ObjectClass        = $cls
-            Enabled            = $enabled
-            DistinguishedName  = $h.DistinguishedName
+        $results = $searcher.FindAll()
+        $count = 0
+        foreach ($r in $results) {
+            if ($Limit -gt 0 -and $count -ge $Limit) { break }
+            $props = $r.Properties
+            $sam = Get-AdsiPropertyFirst $props 'samaccountname'
+            if ([string]::IsNullOrWhiteSpace([string]$sam)) { continue }
+            $uac = 0
+            try {
+                $raw = Get-AdsiPropertyFirst $props 'useraccountcontrol'
+                if ($null -ne $raw) { $uac = [int64]$raw }
+            } catch { $uac = 0 }
+            $oc = $null
+            try {
+                if ($props.Contains('objectclass')) { $oc = @($props['objectclass']) }
+            } catch { }
+            $cls = 'user'
+            if ($oc -and $oc.Count -gt 0) { $cls = [string]$oc[$oc.Count - 1] }
+            [void]$out.Add([PSCustomObject]@{
+                SamAccountName    = [string]$sam
+                DisplayName       = [string](Get-AdsiPropertyFirst $props 'displayname')
+                UserPrincipalName = [string](Get-AdsiPropertyFirst $props 'userprincipalname')
+                ObjectClass       = $cls
+                Enabled           = -not (($uac -band 2) -eq 2)
+                DistinguishedName = [string](Get-AdsiPropertyFirst $props 'distinguishedname')
+            })
+            $count++
         }
+    } finally {
+        if ($results) { try { $results.Dispose() } catch { } }
+        if ($searcher) { try { $searcher.Dispose() } catch { } }
+        if ($entry) { try { $entry.Dispose() } catch { } }
     }
+    foreach ($item in $out) { $item }
 }
 
 function Resolve-CsvSamColumn {
@@ -1070,11 +1111,13 @@ function Invoke-LdapAttributeRestore {
 $script:Window            = $null
 $script:Ui                = @{}
 $script:LogEntries        = New-Object System.Collections.Generic.List[string]
-$script:DcInventory       = New-Object System.Collections.Generic.List[object]
-$script:AccountQueue      = New-Object System.Collections.Generic.List[object]
-$script:SearchHits        = New-Object System.Collections.Generic.List[object]
-$script:ResultRows        = New-Object System.Collections.Generic.List[object]
-$script:AttributeRows     = New-Object System.Collections.Generic.List[object]
+# ArrayList.Add(object) binds on Windows PowerShell 5.1. Generic.List[object].Add(PSCustomObject)
+# and WPF ItemCollection.Add(string) throw "Argument types do not match".
+$script:DcInventory       = New-Object System.Collections.ArrayList
+$script:AccountQueue      = New-Object System.Collections.ArrayList
+$script:SearchHits        = New-Object System.Collections.ArrayList
+$script:ResultRows        = New-Object System.Collections.ArrayList
+$script:AttributeRows     = New-Object System.Collections.ArrayList
 $script:RestoreAccount    = $null
 $script:ProdSnapshot      = $null
 $script:TargetDomain      = $null
@@ -1232,6 +1275,23 @@ function Get-Brush {
     return [System.Windows.Media.BrushConverter]::new().ConvertFromString($Hex)
 }
 
+function Add-StudioObject {
+    param($List, $Item)
+    if ($null -eq $List -or $null -eq $Item) { return }
+    [void]$List.Add($Item)
+}
+
+function Set-ControlItemsSource {
+    param($Control, $Items)
+    if ($null -eq $Control) { return }
+    $Control.ItemsSource = $null
+    $list = New-Object System.Collections.ArrayList
+    foreach ($item in @($Items)) {
+        if ($null -ne $item) { [void]$list.Add($item) }
+    }
+    if ($list.Count -gt 0) { $Control.ItemsSource = $list }
+}
+
 function Find-DcRecord {
     param([string]$HostName)
     if ([string]::IsNullOrWhiteSpace($HostName)) { return $null }
@@ -1272,15 +1332,15 @@ function Update-DcContextBar {
     $banner = $script:Ui['BannerRepl']
     $txt    = $script:Ui['TxtBannerRepl']
 
-    $warnings = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.ArrayList
     if ($lagRec -and $lagRec.IsReadOnly) {
-        $warnings.Add("Lag DC '$lag' is a Read-Only Domain Controller. RODC password secrets are incomplete; do not use an RODC as the recovery source.")
+        [void]$warnings.Add("Lag DC '$lag' is a Read-Only Domain Controller. RODC password secrets are incomplete; do not use an RODC as the recovery source.")
     }
     if ($lagRec -and $lagRec.InboundDisabled -eq $false) {
-        $warnings.Add("Inbound replication is NOT disabled on $lag. Run  repadmin /options $lag +DISABLE_INBOUND_REPL  immediately to freeze old passwords.")
+        [void]$warnings.Add("Inbound replication is NOT disabled on $lag. Run  repadmin /options $lag +DISABLE_INBOUND_REPL  immediately to freeze old passwords.")
     }
     if ($lagRec -and $null -eq $lagRec.InboundDisabled -and $lagRec.ReplicationFlagsError) {
-        $warnings.Add("Could not read NTDS replication options on ${lag}: $($lagRec.ReplicationFlagsError)")
+        [void]$warnings.Add("Could not read NTDS replication options on ${lag}: $($lagRec.ReplicationFlagsError)")
     }
     if ($warnings.Count -gt 0) {
         $banner.Visibility = [System.Windows.Visibility]::Visible
@@ -1302,36 +1362,28 @@ function Update-DcContextBar {
 }
 
 function Bind-ComboHostNames {
-    $names = @($script:DcInventory | ForEach-Object { $_.HostName })
+    $names = New-Object System.Collections.ArrayList
+    foreach ($row in @($script:DcInventory)) {
+        $n = [string]$row.HostName
+        if (-not [string]::IsNullOrWhiteSpace($n)) { [void]$names.Add($n) }
+    }
     foreach ($cmb in @($script:Ui['CmbLagDc'], $script:Ui['CmbProdDc'])) {
         $current = Get-ComboHostName $cmb
-        $cmb.Items.Clear()
-        foreach ($n in $names) {
-            if ([string]::IsNullOrWhiteSpace([string]$n)) { continue }
-            [void]$cmb.Items.Add([string]$n)
-        }
-        $match = $names | Where-Object { $_ -ieq $current } | Select-Object -First 1
-        if ($match) {
-            $cmb.SelectedItem = $match
-        } elseif ($current) {
-            $cmb.Text = $current
-        }
+        Set-ControlItemsSource -Control $cmb -Items $names
+        if ($current) { $cmb.Text = $current }
     }
 }
 
 function Bind-ControllerGrid {
-    $script:Ui['DgControllers'].ItemsSource = $null
-    $script:Ui['DgControllers'].ItemsSource = @($script:DcInventory)
+    Set-ControlItemsSource -Control $script:Ui['DgControllers'] -Items $script:DcInventory
 }
 
 function Bind-SearchGrid {
-    $script:Ui['DgSearchHits'].ItemsSource = $null
-    $script:Ui['DgSearchHits'].ItemsSource = @($script:SearchHits)
+    Set-ControlItemsSource -Control $script:Ui['DgSearchHits'] -Items $script:SearchHits
 }
 
 function Bind-QueueGrid {
-    $script:Ui['DgQueue'].ItemsSource = $null
-    $script:Ui['DgQueue'].ItemsSource = @($script:AccountQueue)
+    Set-ControlItemsSource -Control $script:Ui['DgQueue'] -Items $script:AccountQueue
     $script:Ui['LblQueueCount'].Text = '{0} account(s) queued' -f $script:AccountQueue.Count
 }
 
@@ -1377,8 +1429,7 @@ function Update-KpiCards {
 function Bind-ResultsGrid {
     param([switch]$SkipPlaybook)
     Update-KpiCards
-    $script:Ui['DgResults'].ItemsSource = $null
-    $script:Ui['DgResults'].ItemsSource = @(Get-FilteredResults)
+    Set-ControlItemsSource -Control $script:Ui['DgResults'] -Items (Get-FilteredResults)
     if (-not $SkipPlaybook) { Refresh-Playbook }
 }
 
@@ -1394,13 +1445,13 @@ function Add-AccountToQueue {
     if ([string]::IsNullOrWhiteSpace($sam)) { return $false }
     $exists = $script:AccountQueue | Where-Object { $_.SamAccountName -ieq $sam }
     if ($exists) { return $false }
-    $script:AccountQueue.Add([PSCustomObject]@{
+    Add-StudioObject -List $script:AccountQueue -Item ([PSCustomObject]@{
         SamAccountName    = $sam
         DisplayName       = $DisplayName
         ObjectClass       = $ObjectClass
         DistinguishedName = $DistinguishedName
         Source            = $Source
-    }) | Out-Null
+    })
     return $true
 }
 
@@ -1473,6 +1524,7 @@ function Invoke-DiscoverDomainControllers {
     Set-StatusBar -Text 'Discovering domain and domain controllers...' -Progress 0 -Maximum 1
     $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
     Pump-Ui
+    $step = 'domain-lookup'
     try {
         Write-StudioLog "Discovering domain controllers (input: '$(if ($domainInput) { $domainInput } else { '<auto>' })')" 'INFO'
 
@@ -1489,40 +1541,43 @@ function Invoke-DiscoverDomainControllers {
         Set-StatusBar -Text ("Reading DC inventory from {0}..." -f $server)
         Pump-Ui
 
+        $step = 'read-inventory'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $inventory = @(Get-DomainControllerInventory -DomainOrServer $server -Domain $dom)
         $sw.Stop()
         Write-StudioLog ("Read {0} DC(s) from {1} in {2:n1}s (single-source LDAP, no per-DC connect)." -f $inventory.Count, $server, $sw.Elapsed.TotalSeconds) 'INFO'
+        $step = 'store-inventory'
         $script:DcInventory.Clear()
-        foreach ($row in $inventory) { $script:DcInventory.Add($row) }
+        foreach ($row in $inventory) { Add-StudioObject -List $script:DcInventory -Item $row }
 
+        $step = 'bind-combos'
         Bind-ComboHostNames
+        $step = 'bind-grid'
         Bind-ControllerGrid
 
+        $step = 'select-pdc'
         $pdcMatch = $inventory | Where-Object { $_.IsPDC } | Select-Object -First 1
         $pdcName  = $null
-        if ($null -ne $pdcMatch) { $pdcName = $pdcMatch.HostName }
+        if ($null -ne $pdcMatch) { $pdcName = [string]$pdcMatch.HostName }
         $frozen   = @($inventory | Where-Object { $_.InboundDisabled -eq $true })
         $writable = @($inventory | Where-Object { -not $_.IsReadOnly })
 
-        if ($pdcName) {
-            $script:Ui['CmbProdDc'].SelectedItem = $pdcName
-            if (-not $script:Ui['CmbProdDc'].SelectedItem) { $script:Ui['CmbProdDc'].Text = $pdcName }
-        }
+        if ($pdcName) { $script:Ui['CmbProdDc'].Text = $pdcName }
 
+        $step = 'select-lag'
         if ($frozen.Count -gt 0) {
             $pick = $frozen[0]
-            $script:Ui['CmbLagDc'].SelectedItem = $pick.HostName
-            if (-not $script:Ui['CmbLagDc'].SelectedItem) { $script:Ui['CmbLagDc'].Text = $pick.HostName }
+            $script:Ui['CmbLagDc'].Text = [string]$pick.HostName
             Write-StudioLog "Suggested lag DC (inbound replication disabled): $($pick.HostName)" 'SUCCESS'
         } else {
             $lagGuess = $writable | Where-Object { $_.HostName -ne $pdcName } | Select-Object -First 1
             if ($null -ne $lagGuess) {
-                $script:Ui['CmbLagDc'].Text = $lagGuess.HostName
+                $script:Ui['CmbLagDc'].Text = [string]$lagGuess.HostName
             }
             Write-StudioLog 'No DC currently has inbound replication disabled. Select the lag DC manually and freeze it before assessing.' 'WARN'
         }
 
+        $step = 'status-bar'
         $script:Ui['LblOperator'].Text = "$(whoami)  *  $($script:TargetDomain)  *  $($inventory.Count) DC(s)"
         Update-DcContextBar
         $script:PairValidated = $false
@@ -1531,7 +1586,8 @@ function Invoke-DiscoverDomainControllers {
         Write-StudioLog ("Inventory complete: {0} DC(s), {1} with inbound replication disabled." -f $inventory.Count, $frozenCount) 'INFO'
         Set-StatusBar -Text ("Connected to {0} - {1} domain controller(s) discovered." -f $script:TargetDomain, $inventory.Count) -Progress 1 -Maximum 1
     } catch {
-        Write-StudioLog "Discovery failed: $($_.Exception.Message)" 'ERROR'
+        $where = if ($step) { $step } else { 'domain-lookup' }
+        Write-StudioLog "Discovery failed ($where): $($_.Exception.Message)" 'ERROR'
         Set-StatusBar -Text 'Discovery failed'
         Show-StudioMessage -Message "Could not discover the domain or its domain controllers.`n`n$($_.Exception.Message)`n`nEnter a domain FQDN and try again, or type DC host names directly in the Lag / Production boxes." `
             -Title 'Discovery failed' -Icon Error
@@ -1656,7 +1712,7 @@ function Invoke-SearchAccounts {
         Write-StudioLog "Account search '$($query.Trim())' against $server" 'INFO'
         $hits = @(Search-RecoveryAccounts -Query $query.Trim() -Server $server -Limit 75)
         $script:SearchHits.Clear()
-        foreach ($h in $hits) { $script:SearchHits.Add($h) }
+        foreach ($h in $hits) { Add-StudioObject -List $script:SearchHits -Item $h }
         Bind-SearchGrid
         Write-StudioLog ("Search returned {0} account(s) from {1}" -f $hits.Count, $server) 'INFO'
         Set-StatusBar -Text ("{0} account(s) found on {1}" -f $hits.Count, $server)
@@ -1794,7 +1850,7 @@ function Invoke-RunAssessment {
             Pump-Ui
 
             $row = Invoke-AccountAssessment -SamAccountName $sam -DelayedDC $lag -ProductionDC $prod
-            $script:ResultRows.Add($row)
+            Add-StudioObject -List $script:ResultRows -Item $row
             Bind-ResultsGrid -SkipPlaybook
             Pump-Ui
 
@@ -1835,22 +1891,23 @@ function Bind-RestoreAccountCombo {
     if (-not $script:Ui.ContainsKey('CmbRestoreAccount')) { return }
     $cmb = $script:Ui['CmbRestoreAccount']
     $current = [string]$cmb.Text
-    $cmb.Items.Clear()
+    $names = New-Object System.Collections.ArrayList
     foreach ($row in @($script:ResultRows)) {
-        if ($row.ObjectGUID) { [void]$cmb.Items.Add([string]$row.SamAccountName) }
+        if ($row.ObjectGUID) { [void]$names.Add([string]$row.SamAccountName) }
     }
-    if ($current -and ($cmb.Items -contains $current)) { $cmb.SelectedItem = $current }
-    elseif ($cmb.Items.Count -gt 0 -and -not $cmb.SelectedItem) {
+    Set-ControlItemsSource -Control $cmb -Items $names
+    if ($current) {
+        $cmb.Text = $current
+    } elseif ($names.Count -gt 0) {
         $cand = @($script:ResultRows | Where-Object { $_.RecoveryStatus -eq 'Potential Recovery Candidate' } | Select-Object -First 1)
-        if ($cand) { $cmb.SelectedItem = [string]$cand.SamAccountName }
-        else { $cmb.SelectedIndex = 0 }
+        if ($cand) { $cmb.Text = [string]$cand.SamAccountName }
+        else { $cmb.Text = [string]$names[0] }
     }
 }
 
 function Bind-RestoreGrid {
     if (-not $script:Ui.ContainsKey('DgRestoreAttrs')) { return }
-    $script:Ui['DgRestoreAttrs'].ItemsSource = $null
-    $script:Ui['DgRestoreAttrs'].ItemsSource = @($script:AttributeRows)
+    Set-ControlItemsSource -Control $script:Ui['DgRestoreAttrs'] -Items $script:AttributeRows
     $diff = @($script:AttributeRows | Where-Object { $_.Differs }).Count
     $sec  = @($script:AttributeRows | Where-Object { $_.IsSecret -and $_.Differs }).Count
     $sel  = @($script:AttributeRows | Where-Object { $_.Restore }).Count
@@ -1894,7 +1951,7 @@ function Invoke-LoadAttributeComparison {
         Write-StudioLog ("Attribute compare {0}  lag={1}  prod={2}" -f $account.SamAccountName, $lag, $prod) 'INFO'
         $rows = @(Get-AccountAttributeComparison -ObjectGuid $account.ObjectGUID -DelayedDC $lag -ProductionDC $prod)
         $script:AttributeRows.Clear()
-        foreach ($r in $rows) { $script:AttributeRows.Add($r) }
+        foreach ($r in $rows) { Add-StudioObject -List $script:AttributeRows -Item $r }
         $script:RestoreAccount = $account
         try {
             $script:ProdSnapshot = Get-ADObject -Identity $account.ObjectGUID.ToString() -Server $prod -Properties '*' -ErrorAction Stop
@@ -3023,7 +3080,7 @@ try {
     ntdsutil authoritative restore in DSRM, then outbound replication.
 
 .NOTES
-    Version     : 1.1.3
+    Version     : 1.1.4
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
