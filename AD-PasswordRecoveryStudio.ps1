@@ -1,14 +1,19 @@
-﻿#Requires -Version 5.1
-# AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
-# Comment-based help is at the end of this file (avoids a Windows PowerShell 5.1
-# parse error: Unexpected attribute 'CmdletBinding' when help sits above param).
+﻿# AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
+# Comment-based help is at the end of this file.
+# Do not use #Requires here: a UTF-8 BOM (needed so Windows PowerShell 5.1 reads
+# Unicode XAML correctly) makes #Requires fail with "term '# Requires' is not recognized".
 
 # StrictMode Latest + ErrorAction Stop will tear down the WPF dispatcher on any
 # missing property in an event handler (placeholder rows, empty ComboBox, etc.).
 Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
 
-$script:AppVersion = '1.0.2'
+if ($PSVersionTable.PSVersion -lt [version]'5.1') {
+    Write-Host "This script requires PowerShell 5.1 or later. Current: $($PSVersionTable.PSVersion)" -ForegroundColor Red
+    return
+}
+
+$script:AppVersion = '1.0.3'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -438,11 +443,15 @@ function New-RestoreCommand {
 
 function New-RecoveryPlaybook {
     param(
-        [object[]]$Results,
-        [string]$DelayedDC,
-        [string]$ProductionDC,
-        [string]$Domain
+        $Results,
+        $DelayedDC = '',
+        $ProductionDC = '',
+        $Domain = ''
     )
+    $Results      = @($Results)
+    $DelayedDC    = [string]$DelayedDC
+    $ProductionDC = [string]$ProductionDC
+    $Domain       = [string]$Domain
     $candidates = @($Results | Where-Object { $_.RecoveryStatus -eq 'Potential Recovery Candidate' })
     $nl = [Environment]::NewLine
     $sb = New-Object System.Text.StringBuilder
@@ -499,11 +508,15 @@ function New-RecoveryPlaybook {
 
 function New-HtmlReport {
     param(
-        [object[]]$Results,
-        [string]$DelayedDC,
-        [string]$ProductionDC,
-        [string]$Domain
+        $Results,
+        $DelayedDC = '',
+        $ProductionDC = '',
+        $Domain = ''
     )
+    $Results      = @($Results)
+    $DelayedDC    = [string]$DelayedDC
+    $ProductionDC = [string]$ProductionDC
+    $Domain       = [string]$Domain
     $esc = { param($v) ConvertTo-HtmlEncoded $v }
     $rowsHtml = New-Object System.Text.StringBuilder
     foreach ($r in $Results) {
@@ -643,27 +656,44 @@ function Write-StudioLog {
                 $txt.AppendText($line + [Environment]::NewLine)
                 $txt.ScrollToEnd()
             }
-            if ($txt.Dispatcher.CheckAccess()) { & $update } else { $txt.Dispatcher.Invoke($update) }
+            if ($txt.Dispatcher.CheckAccess()) { & $update } else { [void]$txt.Dispatcher.Invoke([System.Action]$update) }
         }
     } catch { }
 }
 
 function Set-StatusBar {
-    param([string]$Text, [int]$Progress = -1, [int]$Maximum = -1)
-    if ($script:Ui.ContainsKey('LblStatus') -and $null -ne $script:Ui['LblStatus']) {
-        $script:Ui['LblStatus'].Text = $Text
-    }
-    if ($script:Ui.ContainsKey('PrgMain') -and $null -ne $script:Ui['PrgMain']) {
-        $bar = $script:Ui['PrgMain']
-        if ($Maximum -ge 0) { $bar.Maximum = $Maximum }
-        if ($Progress -ge 0) { $bar.Value = [Math]::Min($Progress, $bar.Maximum) }
-    }
+    param(
+        $Text,
+        $Progress,
+        $Maximum
+    )
+    try {
+        if ($script:Ui.ContainsKey('LblStatus') -and $null -ne $script:Ui['LblStatus'] -and $null -ne $Text) {
+            $script:Ui['LblStatus'].Text = [string]$Text
+        }
+        if ($script:Ui.ContainsKey('PrgMain') -and $null -ne $script:Ui['PrgMain']) {
+            $bar = $script:Ui['PrgMain']
+            if ($null -ne $Maximum -and ([double]$Maximum -ge 0)) {
+                $bar.Maximum = [double]$Maximum
+            }
+            if ($null -ne $Progress -and ([double]$Progress -ge 0)) {
+                $val = [double]$Progress
+                $max = [double]$bar.Maximum
+                if ($val -gt $max) { $val = $max }
+                $bar.Value = $val
+            }
+        }
+    } catch { }
 }
 
 function Pump-Ui {
-    if ($null -ne $script:Window) {
-        [void]$script:Window.Dispatcher.Invoke([System.Windows.Threading.DispatcherPriority]::Background, [action]{})
-    }
+    if ($null -eq $script:Window) { return }
+    try {
+        [void]$script:Window.Dispatcher.Invoke(
+            [System.Action]{ },
+            [System.Windows.Threading.DispatcherPriority]::Background
+        )
+    } catch { }
 }
 
 function Show-StudioMessage {
@@ -842,12 +872,12 @@ function Get-FilteredResults {
 
 function Update-KpiCards {
     $all = @($script:ResultRows)
-    $script:Ui['KpiTotal'].Text      = @($all).Count
-    $script:Ui['KpiCandidates'].Text = @($all | Where-Object RecoveryStatus -eq 'Potential Recovery Candidate').Count
-    $script:Ui['KpiReview'].Text     = @($all | Where-Object RecoveryStatus -eq 'Manual Review Required').Count
-    $script:Ui['KpiUnchanged'].Text  = @($all | Where-Object RecoveryStatus -eq 'No Password Change Since Lag Point').Count
-    $script:Ui['KpiGmsa'].Text       = @($all | Where-Object RecoveryStatus -eq 'gMSA - Not Applicable').Count
-    $script:Ui['KpiFailed'].Text     = @($all | Where-Object RecoveryStatus -eq 'Assessment Failed').Count
+    $script:Ui['KpiTotal'].Text      = [string]@($all).Count
+    $script:Ui['KpiCandidates'].Text = [string]@($all | Where-Object RecoveryStatus -eq 'Potential Recovery Candidate').Count
+    $script:Ui['KpiReview'].Text     = [string]@($all | Where-Object RecoveryStatus -eq 'Manual Review Required').Count
+    $script:Ui['KpiUnchanged'].Text  = [string]@($all | Where-Object RecoveryStatus -eq 'No Password Change Since Lag Point').Count
+    $script:Ui['KpiGmsa'].Text       = [string]@($all | Where-Object RecoveryStatus -eq 'gMSA - Not Applicable').Count
+    $script:Ui['KpiFailed'].Text     = [string]@($all | Where-Object RecoveryStatus -eq 'Assessment Failed').Count
 }
 
 function Bind-ResultsGrid {
@@ -881,11 +911,26 @@ function Add-AccountToQueue {
 }
 
 function Refresh-Playbook {
-    $playbook = New-RecoveryPlaybook -Results @($script:ResultRows) `
-        -DelayedDC (Get-ComboHostName $script:Ui['CmbLagDc']) `
-        -ProductionDC (Get-ComboHostName $script:Ui['CmbProdDc']) `
-        -Domain $script:TargetDomain
-    $script:Ui['TxtPlaybook'].Text = $playbook
+    try {
+        $lag  = ''
+        $prod = ''
+        $dom  = ''
+        try { $lag  = [string](Get-ComboHostName $script:Ui['CmbLagDc']) } catch { }
+        try { $prod = [string](Get-ComboHostName $script:Ui['CmbProdDc']) } catch { }
+        if ($script:TargetDomain) { $dom = [string]$script:TargetDomain }
+
+        $rows = @()
+        if ($null -ne $script:ResultRows -and $script:ResultRows.Count -gt 0) {
+            foreach ($r in $script:ResultRows) { $rows += ,$r }
+        }
+
+        $playbook = New-RecoveryPlaybook -Results $rows -DelayedDC $lag -ProductionDC $prod -Domain $dom
+        if ($script:Ui.ContainsKey('TxtPlaybook') -and $null -ne $script:Ui['TxtPlaybook']) {
+            $script:Ui['TxtPlaybook'].Text = [string]$playbook
+        }
+    } catch {
+        Write-StudioLog "Playbook: $($_.Exception.Message)" 'ERROR'
+    }
 }
 
 function Format-Inspector {
@@ -2081,7 +2126,7 @@ try {
     identifies candidates and produces supported recovery commands.
 
 .NOTES
-    Version     : 1.0.2
+    Version     : 1.0.3
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
