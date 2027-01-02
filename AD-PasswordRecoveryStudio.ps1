@@ -1,4 +1,4 @@
-﻿# AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
+﻿# AD Password Recovery Studio - lag-DC attribute restore and password-hash recovery.
 # Comment-based help is at the end of this file.
 # Do not use #Requires here: a UTF-8 BOM (needed so Windows PowerShell 5.1 reads
 # Unicode XAML correctly) makes #Requires fail with "term '# Requires' is not recognized".
@@ -13,7 +13,7 @@ if ($PSVersionTable.PSVersion -lt [version]'5.1') {
     return
 }
 
-$script:AppVersion = '1.0.3'
+$script:AppVersion = '1.1.0'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -70,7 +70,7 @@ try {
 
 Write-Host ""
 Write-Host "  $script:AppName  v$script:AppVersion" -ForegroundColor Cyan
-Write-Host "  Read-only lag-DC password assessment  |  $(whoami)" -ForegroundColor DarkCyan
+Write-Host "  Lag-DC attribute restore and password-hash recovery  |  $(whoami)" -ForegroundColor DarkCyan
 Write-Host ""
 
 # ===========================================================================
@@ -457,7 +457,7 @@ function New-RecoveryPlaybook {
     $sb = New-Object System.Text.StringBuilder
 
     [void]$sb.AppendLine("$script:AppName  v$script:AppVersion")
-    [void]$sb.AppendLine('Read-only assessment playbook — this studio does not execute restores.')
+    [void]$sb.AppendLine('Lag-DC restore playbook — LDAP copy for readable attributes; DSRM ntdsutil for password hashes.')
     [void]$sb.AppendLine(('Generated : {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
     [void]$sb.AppendLine(('Operator  : {0}' -f $(whoami)))
     [void]$sb.AppendLine(('Domain    : {0}' -f $Domain))
@@ -467,8 +467,12 @@ function New-RecoveryPlaybook {
     [void]$sb.AppendLine(('Candidates: {0}' -f $candidates.Count))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('IMPORTANT')
-    [void]$sb.AppendLine('  • An authoritative restore reverts the WHOLE object, not only the password.')
+    [void]$sb.AppendLine('  • LDAP-readable attributes (displayName, member, manager, userAccountControl, etc.)')
+    [void]$sb.AppendLine('    can be copied from the lag DC onto production from the Restore tab.')
+    [void]$sb.AppendLine('  • Password hashes (unicodePwd) cannot be read or written over LDAP.')
+    [void]$sb.AppendLine('  • An authoritative restore reverts the WHOLE object, including the password hash.')
     [void]$sb.AppendLine('  • Freeze inbound replication on the lag DC before the old password is overwritten.')
+    [void]$sb.AppendLine('  • After the hash restore, re-apply kept production attributes from the Restore tab.')
     [void]$sb.AppendLine('  • gMSA passwords are KDS-derived and cannot be recovered this way.')
     [void]$sb.AppendLine('  • Perform DSRM work only during an approved change window.')
     [void]$sb.AppendLine('')
@@ -479,7 +483,7 @@ function New-RecoveryPlaybook {
         return $sb.ToString()
     }
 
-    [void]$sb.AppendLine('SUPPORTED RECOVERY SEQUENCE')
+    [void]$sb.AppendLine('SUPPORTED PASSWORD-HASH RECOVERY SEQUENCE (DSRM)')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('1. Freeze inbound replication on the lag DC (skip if already disabled):')
     [void]$sb.AppendLine(("   repadmin /options {0} +DISABLE_INBOUND_REPL" -f $DelayedDC))
@@ -581,7 +585,7 @@ function New-HtmlReport {
 <body>
 <header>
   <h1>$script:AppName</h1>
-  <p>Read-only lag-DC password assessment &bull; v$script:AppVersion &bull; $(ConvertTo-HtmlEncoded (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) &bull; $(ConvertTo-HtmlEncoded $(whoami))</p>
+  <p>Lag-DC attribute restore and password-hash recovery &bull; v$script:AppVersion &bull; $(ConvertTo-HtmlEncoded (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) &bull; $(ConvertTo-HtmlEncoded $(whoami))</p>
 </header>
 <div class="wrap">
   <p class="meta">Domain: $(ConvertTo-HtmlEncoded $Domain) &nbsp;|&nbsp; Lag DC: $(ConvertTo-HtmlEncoded $DelayedDC) &nbsp;|&nbsp; Production DC: $(ConvertTo-HtmlEncoded $ProductionDC)</p>
@@ -614,6 +618,311 @@ function New-HtmlReport {
 }
 
 # ===========================================================================
+#  RESTORE ENGINE
+#  LDAP-readable attributes are copied lag -> production with Set-ADObject.
+#  Password hashes (unicodePwd / ntPwdHistory / supplementalCredentials / ...)
+#  cannot be read or written over LDAP. Those use ntdsutil authoritative
+#  restore on the lag DC (DSRM), then outbound replication to production.
+# ===========================================================================
+$script:SecretAttributeNames = @(
+    'unicodePwd', 'ntPwdHistory', 'dBCSPwd', 'lmPwdHistory', 'supplementalCredentials',
+    'msDS-ManagedPassword', 'msDS-ManagedPasswordId', 'msDS-ManagedPasswordPreviousId',
+    'currentValue', 'priorValue', 'trustAuthIncoming', 'trustAuthOutgoing',
+    'initialAuthIncoming', 'initialAuthOutgoing'
+)
+$script:SystemAttributeNames = @(
+    'objectGUID', 'objectSid', 'distinguishedName', 'uSNChanged', 'uSNCreated',
+    'whenCreated', 'whenChanged', 'instanceType', 'replPropertyMetaData',
+    'dSCorePropagationData', 'lastLogon', 'lastLogonTimestamp', 'badPasswordTime',
+    'badPwdCount', 'logonCount', 'objectCategory', 'objectClass', 'name', 'cn',
+    'canonicalName', 'isDeleted', 'isRecycled', 'parentGUID', 'sAMAccountType',
+    'primaryGroupID', 'rid', 'createTimeStamp', 'modifyTimeStamp',
+    'allowedAttributes', 'allowedAttributesEffective', 'allowedChildClasses',
+    'allowedChildClassesEffective', 'fromEntry', 'sDRightsEffective',
+    'tokenGroups', 'tokenGroupsGlobalAndUniversal', 'tokenGroupsNoGCAcceptable',
+    'msDS-ReplAttributeMetaData', 'msDS-ReplValueMetaData',
+    'msDS-User-Account-Control-Computed', 'msDS-UserPasswordExpiryTimeComputed',
+    'msDS-ResultantPSO', 'msDS-AuthenticatedAtDC', 'msDS-Approx-Immed-Subordinates',
+    'msDS-KeyVersionNumber', 'memberOf', 'directReports', 'isCriticalSystemObject'
+)
+
+function Test-SecretAttribute {
+    param($Name)
+    return ($script:SecretAttributeNames -contains $Name)
+}
+
+function Test-SystemAttribute {
+    param($Name)
+    return ($script:SystemAttributeNames -contains $Name)
+}
+
+function Format-AttributeDisplayValue {
+    param($Value, [switch]$Secret)
+    if ($Secret) { return '(secret - not readable via LDAP)' }
+    if ($null -eq $Value) { return '(not set)' }
+    if ($Value -is [byte[]]) { return ('[binary {0} bytes]' -f $Value.Length) }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm:ss') }
+    if ($Value -is [bool]) { return $Value.ToString() }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
+        $parts = @()
+        foreach ($item in $Value) {
+            if ($item -is [byte[]]) { $parts += ('[binary {0} bytes]' -f $item.Length) }
+            else { $parts += [string]$item }
+        }
+        $joined = $parts -join '; '
+        if ($joined.Length -gt 180) { return $joined.Substring(0, 177) + '...' }
+        if ([string]::IsNullOrWhiteSpace($joined)) { return '(not set)' }
+        return $joined
+    }
+    $text = [string]$Value
+    if ($text.Length -gt 180) { return $text.Substring(0, 177) + '...' }
+    return $text
+}
+
+function Get-AdPropertyRaw {
+    param($AdObject, [string]$Name)
+    if ($null -eq $AdObject) { return $null }
+    $prop = $AdObject.PSObject.Properties | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+function ConvertTo-ReplaceValue {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string] -or $Value -is [byte[]] -or $Value -is [bool] -or $Value -is [datetime] -or $Value -is [valuetype]) {
+        return $Value
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $arr = @($Value)
+        if ($arr.Count -eq 0) { return $null }
+        return $arr
+    }
+    return $Value
+}
+
+function Get-AccountAttributeComparison {
+    param(
+        [Parameter(Mandatory)][Guid]$ObjectGuid,
+        [Parameter(Mandatory)][string]$DelayedDC,
+        [Parameter(Mandatory)][string]$ProductionDC
+    )
+
+    $lagMeta  = @(Get-ADReplicationAttributeMetadata -Object $ObjectGuid.ToString() -Server $DelayedDC -ShowAllLinkedValues -ErrorAction Stop)
+    $prodMeta = @(Get-ADReplicationAttributeMetadata -Object $ObjectGuid.ToString() -Server $ProductionDC -ShowAllLinkedValues -ErrorAction Stop)
+
+    $lagTable  = @{}
+    $prodTable = @{}
+    foreach ($m in $lagMeta)  { if ($m.AttributeName) { $lagTable[$m.AttributeName]  = $m } }
+    foreach ($m in $prodMeta) { if ($m.AttributeName) { $prodTable[$m.AttributeName] = $m } }
+
+    $lagObj  = Get-ADObject -Identity $ObjectGuid -Server $DelayedDC    -Properties * -ErrorAction Stop
+    $prodObj = Get-ADObject -Identity $ObjectGuid -Server $ProductionDC -Properties * -ErrorAction Stop
+
+    $names = @($lagTable.Keys + $prodTable.Keys) | Sort-Object -Unique
+    $rows = foreach ($name in $names) {
+        $lm = $lagTable[$name]
+        $pm = $prodTable[$name]
+        $isSecret = Test-SecretAttribute $name
+        $isSystem = Test-SystemAttribute $name
+        $lagVal   = $null
+        $prodVal  = $null
+        if (-not $isSecret) {
+            $lagVal  = Get-AdPropertyRaw -AdObject $lagObj  -Name $name
+            $prodVal = Get-AdPropertyRaw -AdObject $prodObj -Name $name
+        }
+
+        $lagVer  = $null; $prodVer = $null
+        $lagTime = $null; $prodTime = $null
+        $lagOrig = $null; $prodOrig = $null
+        if ($lm) {
+            $lagVer  = $lm.Version
+            $lagTime = $lm.LastOriginatingChangeTime
+            $lagOrig = $lm.LastOriginatingChangeDirectoryServerIdentity
+        }
+        if ($pm) {
+            $prodVer  = $pm.Version
+            $prodTime = $pm.LastOriginatingChangeTime
+            $prodOrig = $pm.LastOriginatingChangeDirectoryServerIdentity
+        }
+
+        $lagText  = Format-AttributeDisplayValue -Value $lagVal  -Secret:$isSecret
+        $prodText = Format-AttributeDisplayValue -Value $prodVal -Secret:$isSecret
+
+        $differ = $false
+        if ($isSecret) {
+            if ($lagVer -ne $prodVer) { $differ = $true }
+            elseif ($lagTime -and $prodTime -and $lagTime -ne $prodTime) { $differ = $true }
+        } else {
+            if ($lagText -ne $prodText) { $differ = $true }
+            elseif ($lagVer -ne $prodVer) { $differ = $true }
+        }
+
+        $method = 'Skip'
+        if ($isSecret) { $method = 'Authoritative restore (DSRM)' }
+        elseif ($isSystem) { $method = 'System - do not write' }
+        else { $method = 'LDAP copy lag -> production' }
+
+        $state = 'Equal'
+        if ($differ -and $isSecret) { $state = 'Secret differs' }
+        elseif ($differ -and $isSystem) { $state = 'System differs' }
+        elseif ($differ) { $state = 'Differs' }
+
+        $restore = [bool]($differ -and -not $isSystem)
+
+        [PSCustomObject]@{
+            Restore          = $restore
+            Attribute        = $name
+            State            = $state
+            Method           = $method
+            IsSecret         = $isSecret
+            IsSystem         = $isSystem
+            Differs          = $differ
+            LagVersion       = $lagVer
+            ProdVersion      = $prodVer
+            LagTime          = $lagTime
+            ProdTime         = $prodTime
+            LagOriginatingDC = $lagOrig
+            ProdOriginatingDC= $prodOrig
+            LagValue         = $lagText
+            ProdValue        = $prodText
+            LagRaw           = $lagVal
+            ProdRaw          = $prodVal
+        }
+    }
+    @($rows)
+}
+
+function Invoke-RepadminCommand {
+    param([string[]]$RepadminArgs)
+    $cmd = Get-Command repadmin.exe -ErrorAction SilentlyContinue
+    $exe = $null
+    if ($cmd) { $exe = $cmd.Source }
+    if (-not $exe) {
+        foreach ($p in @(
+            (Join-Path $env:SystemRoot 'System32\repadmin.exe'),
+            (Join-Path $env:SystemRoot 'SysWOW64\repadmin.exe')
+        )) {
+            if (Test-Path -LiteralPath $p) { $exe = $p; break }
+        }
+    }
+    if (-not $exe) { throw 'repadmin.exe was not found. Install RSAT AD DS Tools or run this on a domain controller.' }
+    Write-StudioLog ("repadmin {0}" -f ($RepadminArgs -join ' ')) 'INFO'
+    $output = & $exe @RepadminArgs 2>&1 | ForEach-Object { [string]$_ }
+    $text = ($output | Where-Object { $_ } ) -join [Environment]::NewLine
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "repadmin exited $LASTEXITCODE`n$text"
+    }
+    return $text
+}
+
+function New-NtdsutilRestoreCommand {
+    param([string]$DistinguishedName)
+    if ([string]::IsNullOrWhiteSpace($DistinguishedName)) { return '' }
+    'ntdsutil "activate instance ntds" "authoritative restore" "restore object {0}" quit quit' -f $DistinguishedName
+}
+
+function New-AuthRestorePackage {
+    param(
+        $AccountRow,
+        [string]$DelayedDC,
+        [string]$ProductionDC,
+        [string]$NamingContext
+    )
+    $dn = [string]$AccountRow.DelayedDistinguishedName
+    $sam = [string]$AccountRow.SamAccountName
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $dir = Get-DefaultOutputDirectory
+    $cmdPath = Join-Path $dir ("Restore-{0}-{1}.cmd" -f $sam, $stamp)
+    $txtPath = Join-Path $dir ("Restore-{0}-{1}.txt" -f $sam, $stamp)
+
+    $lines = @(
+        '@echo off'
+        'rem AD Password Recovery Studio - run this ONLY in Directory Services Restore Mode'
+        ('rem on {0}. Authoritative restore reverts the WHOLE object, including unicodePwd.' -f $DelayedDC)
+        'echo.'
+        ('echo Authoritative restore of {0}' -f $sam)
+        ('echo DN: {0}' -f $dn)
+        'echo.'
+        'echo If this is not DSRM on the lag DC, press Ctrl+C now.'
+        'pause'
+        New-NtdsutilRestoreCommand -DistinguishedName $dn
+        'echo.'
+        'echo Restore command finished. Restart this DC into normal mode, then use the Studio'
+        'echo Push outbound replication button.'
+        'pause'
+    )
+    [System.IO.File]::WriteAllLines($cmdPath, $lines)
+
+    $guide = New-Object System.Text.StringBuilder
+    [void]$guide.AppendLine("Authoritative restore package for $sam")
+    [void]$guide.AppendLine("Lag DC        : $DelayedDC")
+    [void]$guide.AppendLine("Production DC : $ProductionDC")
+    [void]$guide.AppendLine("Object DN     : $dn")
+    [void]$guide.AppendLine("GUID          : $($AccountRow.ObjectGUID)")
+    [void]$guide.AppendLine('')
+    [void]$guide.AppendLine('Password hashes (unicodePwd, ntPwdHistory, supplementalCredentials) cannot be')
+    [void]$guide.AppendLine('copied with LDAP. This package marks the lag DCs copy of the WHOLE object')
+    [void]$guide.AppendLine('authoritative so the stored hash replicates to production.')
+    [void]$guide.AppendLine('')
+    [void]$guide.AppendLine('1. Freeze inbound replication (Studio button, or):')
+    [void]$guide.AppendLine("   repadmin /options $DelayedDC +DISABLE_INBOUND_REPL")
+    [void]$guide.AppendLine("2. Restart $DelayedDC into Directory Services Restore Mode (DSRM).")
+    [void]$guide.AppendLine("3. Log on as the DSRM administrator and run:")
+    [void]$guide.AppendLine("   $cmdPath")
+    [void]$guide.AppendLine('   or:')
+    [void]$guide.AppendLine('   ' + (New-NtdsutilRestoreCommand -DistinguishedName $dn))
+    [void]$guide.AppendLine("4. Restart $DelayedDC into normal Directory Services mode.")
+    [void]$guide.AppendLine('5. Push outbound (Studio button, or):')
+    [void]$guide.AppendLine("   repadmin /replicate $ProductionDC $DelayedDC `"$NamingContext`" /force")
+    [void]$guide.AppendLine("   repadmin /syncall $DelayedDC /APeP")
+    [void]$guide.AppendLine('6. Unfreeze inbound replication:')
+    [void]$guide.AppendLine("   repadmin /options $DelayedDC -DISABLE_INBOUND_REPL")
+    [void]$guide.AppendLine('7. Re-assess the account. unicodePwd version on production should match the lag DC.')
+    [void]$guide.AppendLine('')
+    [void]$guide.AppendLine('WARNING: The whole object reverts to the lag copy. After the hash is restored,')
+    [void]$guide.AppendLine('use "Re-apply kept production attributes" for attributes you did not want reverted.')
+    [System.IO.File]::WriteAllText($txtPath, $guide.ToString())
+
+    [PSCustomObject]@{ CmdPath = $cmdPath; GuidePath = $txtPath; Command = (New-NtdsutilRestoreCommand -DistinguishedName $dn) }
+}
+
+function Invoke-LdapAttributeRestore {
+    param(
+        [Parameter(Mandatory)][Guid]$ObjectGuid,
+        [Parameter(Mandatory)][string]$ProductionDC,
+        [Parameter(Mandatory)]$AttributeRows
+    )
+    $restored = 0
+    $failed   = 0
+    $skipped  = 0
+    foreach ($row in @($AttributeRows)) {
+        if (-not $row.Restore) { $skipped++; continue }
+        if ($row.IsSecret) { $skipped++; continue }
+        if ($row.IsSystem) { $skipped++; continue }
+
+        $name = [string]$row.Attribute
+        try {
+            $raw = ConvertTo-ReplaceValue $row.LagRaw
+            if ($null -eq $raw) {
+                Set-ADObject -Identity $ObjectGuid -Server $ProductionDC -Clear $name -ErrorAction Stop
+                Write-StudioLog "Cleared $name on production ($ProductionDC)" 'SUCCESS'
+            } else {
+                Set-ADObject -Identity $ObjectGuid -Server $ProductionDC -Replace @{ $name = $raw } -ErrorAction Stop
+                Write-StudioLog "Restored $name from lag copy onto $ProductionDC" 'SUCCESS'
+            }
+            $row.State = 'Restored'
+            $restored++
+        } catch {
+            $row.State = 'Restore failed'
+            $failed++
+            Write-StudioLog ("FAILED $name : {0}" -f $_.Exception.Message) 'ERROR'
+        }
+    }
+    [PSCustomObject]@{ Restored = $restored; Failed = $failed; Skipped = $skipped }
+}
+
+# ===========================================================================
 #  UI STATE + HELPERS
 # ===========================================================================
 $script:Window            = $null
@@ -623,6 +932,9 @@ $script:DcInventory       = New-Object System.Collections.Generic.List[object]
 $script:AccountQueue      = New-Object System.Collections.Generic.List[object]
 $script:SearchHits        = New-Object System.Collections.Generic.List[object]
 $script:ResultRows        = New-Object System.Collections.Generic.List[object]
+$script:AttributeRows     = New-Object System.Collections.Generic.List[object]
+$script:RestoreAccount    = $null
+$script:ProdSnapshot      = $null
 $script:TargetDomain      = $null
 $script:NamingContext     = $null
 $script:PairValidated     = $false
@@ -1320,6 +1632,7 @@ function Invoke-RunAssessment {
     Write-StudioLog ("ASSESSMENT COMPLETE  total={0}  candidates={1}  failed={2}" -f $script:ResultRows.Count, $candidates, $failed) 'SUCCESS'
     Set-StatusBar -Text ("Complete. {0} assessed, {1} candidate(s), {2} failed." -f $script:ResultRows.Count, $candidates, $failed) -Progress $i -Maximum $accounts.Count
     Refresh-Playbook
+    Bind-RestoreAccountCombo
 
     if ($candidates -gt 0) {
         $script:Ui['TabMain'].SelectedIndex = 3
@@ -1329,6 +1642,274 @@ function Invoke-RunAssessment {
 function Invoke-CancelAssessment {
     $script:CancelRequested = $true
     Write-StudioLog 'Cancel requested — assessment will stop after the current account.' 'WARN'
+}
+
+function Bind-RestoreAccountCombo {
+    if (-not $script:Ui.ContainsKey('CmbRestoreAccount')) { return }
+    $cmb = $script:Ui['CmbRestoreAccount']
+    $current = [string]$cmb.Text
+    $cmb.Items.Clear()
+    foreach ($row in @($script:ResultRows)) {
+        if ($row.ObjectGUID) { [void]$cmb.Items.Add([string]$row.SamAccountName) }
+    }
+    if ($current -and ($cmb.Items -contains $current)) { $cmb.SelectedItem = $current }
+    elseif ($cmb.Items.Count -gt 0 -and -not $cmb.SelectedItem) {
+        $cand = @($script:ResultRows | Where-Object { $_.RecoveryStatus -eq 'Potential Recovery Candidate' } | Select-Object -First 1)
+        if ($cand) { $cmb.SelectedItem = [string]$cand.SamAccountName }
+        else { $cmb.SelectedIndex = 0 }
+    }
+}
+
+function Bind-RestoreGrid {
+    if (-not $script:Ui.ContainsKey('DgRestoreAttrs')) { return }
+    $script:Ui['DgRestoreAttrs'].ItemsSource = $null
+    $script:Ui['DgRestoreAttrs'].ItemsSource = @($script:AttributeRows)
+    $diff = @($script:AttributeRows | Where-Object { $_.Differs }).Count
+    $sec  = @($script:AttributeRows | Where-Object { $_.IsSecret -and $_.Differs }).Count
+    $sel  = @($script:AttributeRows | Where-Object { $_.Restore }).Count
+    if ($script:Ui.ContainsKey('LblRestoreSummary')) {
+        $script:Ui['LblRestoreSummary'].Text = ('{0} attributes  |  {1} differ  |  {2} secret  |  {3} selected' -f $script:AttributeRows.Count, $diff, $sec, $sel)
+    }
+}
+
+function Get-RestoreAccountRow {
+    $sam = ''
+    if ($script:Ui.ContainsKey('CmbRestoreAccount')) { $sam = [string]$script:Ui['CmbRestoreAccount'].Text }
+    if ([string]::IsNullOrWhiteSpace($sam)) {
+        $sel = Get-SelectedResult
+        if ($sel) { $sam = [string]$sel.SamAccountName }
+    }
+    if ([string]::IsNullOrWhiteSpace($sam)) { return $null }
+    $script:ResultRows | Where-Object { $_.SamAccountName -eq $sam } | Select-Object -First 1
+}
+
+function Invoke-LoadAttributeComparison {
+    $account = Get-RestoreAccountRow
+    if ($null -eq $account -or -not $account.ObjectGUID) {
+        Show-StudioMessage 'Assess an account first, then select it here or on the Results tab.' 'No account' Warning
+        return
+    }
+    $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
+    $prod = Get-ComboHostName $script:Ui['CmbProdDc']
+    if ([string]::IsNullOrWhiteSpace($lag) -or [string]::IsNullOrWhiteSpace($prod)) {
+        Show-StudioMessage 'Select lag and production domain controllers.' 'Domain controllers required' Warning
+        return
+    }
+    if ($lag -eq $prod) {
+        Show-StudioMessage 'Lag and production domain controllers must be different.' 'Same DC' Warning
+        return
+    }
+
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    Set-StatusBar -Text ("Reading attribute metadata for {0}..." -f $account.SamAccountName)
+    Pump-Ui
+    try {
+        Write-StudioLog ("Attribute compare {0}  lag={1}  prod={2}" -f $account.SamAccountName, $lag, $prod) 'INFO'
+        $rows = @(Get-AccountAttributeComparison -ObjectGuid $account.ObjectGUID -DelayedDC $lag -ProductionDC $prod)
+        $script:AttributeRows.Clear()
+        foreach ($r in $rows) { $script:AttributeRows.Add($r) }
+        $script:RestoreAccount = $account
+        try {
+            $script:ProdSnapshot = Get-ADObject -Identity $account.ObjectGUID -Server $prod -Properties * -ErrorAction Stop
+        } catch { $script:ProdSnapshot = $null }
+        Bind-RestoreGrid
+        if ($script:Ui.ContainsKey('CmbRestoreAccount')) {
+            $script:Ui['CmbRestoreAccount'].Text = [string]$account.SamAccountName
+        }
+        $diff = @($rows | Where-Object { $_.Differs }).Count
+        $sec  = @($rows | Where-Object { $_.IsSecret -and $_.Differs }).Count
+        Write-StudioLog ("Compared {0} attributes ({1} differ, {2} secret)." -f $rows.Count, $diff, $sec) 'SUCCESS'
+        Set-StatusBar -Text ("{0}: {1} attributes, {2} differ." -f $account.SamAccountName, $rows.Count, $diff)
+        $script:Ui['TabMain'].SelectedIndex = 3
+    } catch {
+        Write-StudioLog "Attribute compare failed: $($_.Exception.Message)" 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'Attribute compare failed' Error
+    } finally {
+        $script:Window.Cursor = [System.Windows.Input.Cursors]::Arrow
+    }
+}
+
+function Invoke-SelectDifferingAttributes {
+    param([switch]$SecretsOnly, [switch]$LdapOnly, [switch]$None)
+    foreach ($row in @($script:AttributeRows)) {
+        if ($None) { $row.Restore = $false; continue }
+        if ($row.IsSystem) { $row.Restore = $false; continue }
+        if ($SecretsOnly) { $row.Restore = [bool]($row.IsSecret -and $row.Differs); continue }
+        if ($LdapOnly) { $row.Restore = [bool]($row.Differs -and -not $row.IsSecret); continue }
+        $row.Restore = [bool]$row.Differs
+    }
+    Bind-RestoreGrid
+}
+
+function Invoke-RestoreLdapAttributes {
+    if ($null -eq $script:RestoreAccount) {
+        Show-StudioMessage 'Load an assessed account on the Restore tab first.' 'No account loaded' Warning
+        return
+    }
+    $selected = @($script:AttributeRows | Where-Object { $_.Restore -and -not $_.IsSecret -and -not $_.IsSystem })
+    if ($selected.Count -eq 0) {
+        Show-StudioMessage 'Select one or more LDAP-readable attributes to copy from the lag DC onto production.`n`nPassword hashes cannot go this path — use Authoritative restore for unicodePwd.' 'Nothing selected' Warning
+        return
+    }
+    $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
+    $prod = Get-ComboHostName $script:Ui['CmbProdDc']
+    if ([string]::IsNullOrWhiteSpace($prod) -or $lag -eq $prod) {
+        Show-StudioMessage 'Lag and production domain controllers must be different.' 'Same DC' Warning
+        return
+    }
+    $msg = "Copy {0} attribute(s) from the lag DC onto production DC {1} for {2}?`n`nThis writes originating changes on production. It does NOT restore password hashes." -f $selected.Count, $prod, $script:RestoreAccount.SamAccountName
+    if (-not (Confirm-Studio -Message $msg -Title 'Restore LDAP attributes')) { return }
+
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $result = Invoke-LdapAttributeRestore -ObjectGuid $script:RestoreAccount.ObjectGUID -ProductionDC $prod -AttributeRows $script:AttributeRows
+        Bind-RestoreGrid
+        Show-StudioMessage ("LDAP restore finished.`n`nRestored: {0}`nFailed: {1}`nSkipped (secret/system/unselected): {2}" -f $result.Restored, $result.Failed, $result.Skipped) 'LDAP restore' Information
+        Set-StatusBar -Text ("LDAP restore {0}: {1} written, {2} failed." -f $script:RestoreAccount.SamAccountName, $result.Restored, $result.Failed)
+    } catch {
+        Write-StudioLog "LDAP restore failed: $($_.Exception.Message)" 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'LDAP restore failed' Error
+    } finally {
+        $script:Window.Cursor = [System.Windows.Input.Cursors]::Arrow
+    }
+}
+
+function Invoke-FreezeLagInbound {
+    $lag = Get-ComboHostName $script:Ui['CmbLagDc']
+    if (-not $lag) { Show-StudioMessage 'Select a lag DC.' 'Lag DC required' Warning; return }
+    if (-not (Confirm-Studio -Message "Disable inbound replication on ${lag}?`n`nrepadmin /options $lag +DISABLE_INBOUND_REPL" -Title 'Freeze lag DC')) { return }
+    try {
+        $out = Invoke-RepadminCommand -RepadminArgs @('/options', $lag, '+DISABLE_INBOUND_REPL')
+        Write-StudioLog $out 'INFO'
+        Show-StudioMessage "Inbound replication freeze requested on ${lag}.`n`n$out" 'Inbound replication' Information
+        Invoke-DiscoverDomainControllers
+    } catch {
+        Write-StudioLog $_.Exception.Message 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'repadmin failed' Error
+    }
+}
+
+function Invoke-UnfreezeLagInbound {
+    $lag = Get-ComboHostName $script:Ui['CmbLagDc']
+    if (-not $lag) { Show-StudioMessage 'Select a lag DC.' 'Lag DC required' Warning; return }
+    if (-not (Confirm-Studio -Message "Re-enable inbound replication on ${lag}?`n`nrepadmin /options $lag -DISABLE_INBOUND_REPL" -Title 'Unfreeze lag DC')) { return }
+    try {
+        $out = Invoke-RepadminCommand -RepadminArgs @('/options', $lag, '-DISABLE_INBOUND_REPL')
+        Write-StudioLog $out 'INFO'
+        Show-StudioMessage "Inbound replication re-enable requested on ${lag}.`n`n$out" 'Inbound replication' Information
+        Invoke-DiscoverDomainControllers
+    } catch {
+        Write-StudioLog $_.Exception.Message 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'repadmin failed' Error
+    }
+}
+
+function Invoke-PushLagOutbound {
+    $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
+    $prod = Get-ComboHostName $script:Ui['CmbProdDc']
+    if (-not $lag -or -not $prod) { Show-StudioMessage 'Select lag and production DCs.' 'Domain controllers required' Warning; return }
+    $nc = $script:NamingContext
+    if ([string]::IsNullOrWhiteSpace($nc)) {
+        try { $nc = (Get-ADRootDSE -Server $lag).defaultNamingContext } catch { }
+    }
+    if ([string]::IsNullOrWhiteSpace($nc)) { Show-StudioMessage 'Could not determine the domain naming context. Validate the DC pair first.' 'Naming context' Warning; return }
+    if (-not (Confirm-Studio -Message "Push replication from $lag to ${prod}?`n`nrepadmin /replicate $prod $lag $nc /force" -Title 'Push outbound')) { return }
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $out = Invoke-RepadminCommand -RepadminArgs @('/replicate', $prod, $lag, $nc, '/force')
+        Write-StudioLog $out 'INFO'
+        Show-StudioMessage "Outbound replicate requested.`n`n$out" 'Replication' Information
+        Set-StatusBar -Text "Pushed $lag -> $prod"
+    } catch {
+        Write-StudioLog $_.Exception.Message 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'repadmin failed' Error
+    } finally {
+        $script:Window.Cursor = [System.Windows.Input.Cursors]::Arrow
+    }
+}
+
+function Invoke-BuildAuthRestorePackage {
+    $account = $script:RestoreAccount
+    if ($null -eq $account) { $account = Get-RestoreAccountRow }
+    if ($null -eq $account -or [string]::IsNullOrWhiteSpace($account.DelayedDistinguishedName)) {
+        Show-StudioMessage 'Load an assessed account with a lag distinguished name first.' 'No account loaded' Warning
+        return
+    }
+    $lag  = Get-ComboHostName $script:Ui['CmbLagDc']
+    $prod = Get-ComboHostName $script:Ui['CmbProdDc']
+    $warn = @"
+Authoritative restore of $($account.SamAccountName) from $lag.
+
+Password hashes cannot be copied with LDAP. ntdsutil will mark the WHOLE object on the lag DC as authoritative, including unicodePwd, ntPwdHistory, and supplementalCredentials. Other attributes on the object also revert to the lag copy.
+
+This Studio cannot enter DSRM for you. It will:
+  1. Save a .cmd you run in DSRM on $lag
+  2. Save a step-by-step guide
+
+After DSRM, use Push outbound replication, then Re-apply kept production attributes if you only wanted the hash.
+
+Continue?
+"@
+    if (-not (Confirm-Studio -Message $warn -Title 'Authoritative restore (password hash)')) { return }
+    try {
+        $nc = $script:NamingContext
+        $pkg = New-AuthRestorePackage -AccountRow $account -DelayedDC $lag -ProductionDC $prod -NamingContext $nc
+        if ($script:Ui.ContainsKey('TxtAuthRestore')) {
+            $script:Ui['TxtAuthRestore'].Text = (Get-Content -LiteralPath $pkg.GuidePath -Raw)
+        }
+        Write-StudioLog "Auth restore package: $($pkg.CmdPath)" 'SUCCESS'
+        Show-StudioMessage "Saved:`n$($pkg.CmdPath)`n$($pkg.GuidePath)`n`nCommand:`n$($pkg.Command)" 'Authoritative restore package' Information
+        Set-ClipboardText $pkg.Command | Out-Null
+        Set-StatusBar -Text 'ntdsutil command copied. Run the .cmd in DSRM on the lag DC.'
+    } catch {
+        Write-StudioLog $_.Exception.Message 'ERROR'
+        Show-StudioMessage $_.Exception.Message 'Package failed' Error
+    }
+}
+
+function Invoke-ReapplyKeptProductionAttributes {
+    if ($null -eq $script:RestoreAccount -or $null -eq $script:ProdSnapshot) {
+        Show-StudioMessage 'Load attributes before the authoritative restore so production values can be snapshotted.' 'No production snapshot' Warning
+        return
+    }
+    $keep = @($script:AttributeRows | Where-Object { -not $_.Restore -and -not $_.IsSecret -and -not $_.IsSystem })
+    if ($keep.Count -eq 0) {
+        Show-StudioMessage 'No non-secret attributes are unchecked. Uncheck attributes you want to keep from production, reload is not required — snapshot was taken at Load.' 'Nothing to re-apply' Information
+        return
+    }
+    $prod = Get-ComboHostName $script:Ui['CmbProdDc']
+    if (-not (Confirm-Studio -Message ("Write back {0} production attribute(s) that were NOT selected for restore onto {1} after the hash restore?" -f $keep.Count, $script:RestoreAccount.SamAccountName) -Title 'Re-apply production attributes')) { return }
+
+    $ok = 0; $fail = 0
+    foreach ($row in $keep) {
+        $name = [string]$row.Attribute
+        try {
+            $raw = ConvertTo-ReplaceValue (Get-AdPropertyRaw -AdObject $script:ProdSnapshot -Name $name)
+            if ($null -eq $raw) {
+                Set-ADObject -Identity $script:RestoreAccount.ObjectGUID -Server $prod -Clear $name -ErrorAction Stop
+            } else {
+                Set-ADObject -Identity $script:RestoreAccount.ObjectGUID -Server $prod -Replace @{ $name = $raw } -ErrorAction Stop
+            }
+            Write-StudioLog "Re-applied production $name" 'SUCCESS'
+            $ok++
+        } catch {
+            Write-StudioLog ("FAILED re-apply $name : {0}" -f $_.Exception.Message) 'ERROR'
+            $fail++
+        }
+    }
+    Show-StudioMessage "Re-applied $ok attribute(s), $fail failed." 'Production write-back' Information
+}
+
+function Invoke-OpenRestoreFromResults {
+    $row = Get-SelectedResult
+    if ($null -eq $row) {
+        Show-StudioMessage 'Select an assessed account in Results first.' 'No selection' Warning
+        return
+    }
+    Bind-RestoreAccountCombo
+    if ($script:Ui.ContainsKey('CmbRestoreAccount')) { $script:Ui['CmbRestoreAccount'].Text = [string]$row.SamAccountName }
+    $script:Ui['TabMain'].SelectedIndex = 3
+    Invoke-LoadAttributeComparison
 }
 
 function Invoke-ExportCsv {
@@ -1537,7 +2118,7 @@ $xamlText = @'
         </Grid.ColumnDefinitions>
         <StackPanel VerticalAlignment="Center">
           <TextBlock Text="AD Password Recovery Studio" FontSize="20" FontWeight="SemiBold" Foreground="White"/>
-          <TextBlock Text="Read-only lag-DC password assessment  •  unicodePwd metadata  •  authoritative-restore playbook" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0"/>
+          <TextBlock Text="Lag-DC attribute restore  •  unicodePwd hash recovery  •  authoritative restore" Foreground="#9EB4CC" FontSize="12" Margin="0,2,0,0"/>
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock Text="Domain" Foreground="#9EB4CC" VerticalAlignment="Center" Margin="0,0,10,0"/>
@@ -1770,7 +2351,8 @@ $xamlText = @'
               <ContextMenu>
                 <MenuItem x:Name="MnuCopySam" Header="Copy sAMAccountName"/>
                 <MenuItem x:Name="MnuCopyDn" Header="Copy lag distinguished name"/>
-                <MenuItem x:Name="MnuCopyCmd" Header="Copy restore command"/>
+                <MenuItem x:Name="MnuCopyCmd" Header="Copy ntdsutil command"/>
+                <MenuItem Header="Restore this account..."/>
               </ContextMenu>
             </DataGrid.ContextMenu>
             <DataGrid.Columns>
@@ -1800,9 +2382,59 @@ $xamlText = @'
             </Border>
             <StackPanel Grid.Column="1" Margin="10,0,0,0" Width="180">
               <Button x:Name="BtnCopyDn" Content="Copy lag DN" Background="#3D5A73" Margin="0,0,0,8" HorizontalAlignment="Stretch"/>
-              <Button x:Name="BtnCopyRestore" Content="Copy restore cmd" Background="#0F7B3A" Margin="0" HorizontalAlignment="Stretch"/>
+              <Button x:Name="BtnCopyRestore" Content="Copy ntdsutil cmd" Background="#3D5A73" Margin="0,0,0,8" HorizontalAlignment="Stretch"/>
+              <Button x:Name="BtnOpenRestore" Content="Restore account" Background="#0F7B3A" Margin="0" HorizontalAlignment="Stretch"/>
             </StackPanel>
           </Grid>
+        </Grid>
+      </TabItem>
+
+      <TabItem Header="  Restore  ">
+        <Grid Margin="8">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="160"/>
+          </Grid.RowDefinitions>
+          <DockPanel Margin="0,0,0,8">
+            <Button x:Name="BtnLoadAttrs" Content="Load attributes" Background="#0078D4" DockPanel.Dock="Right" Margin="0"/>
+            <ComboBox x:Name="CmbRestoreAccount" Width="240" DockPanel.Dock="Right" Margin="0,0,8,0" IsEditable="True"/>
+            <TextBlock Style="{StaticResource SectionTitle}" Text="Compare lag vs production. LDAP copy restores readable attributes. Password hashes require DSRM authoritative restore of the whole object." VerticalAlignment="Center"/>
+          </DockPanel>
+          <DockPanel Grid.Row="1" Margin="0,0,0,8">
+            <TextBlock x:Name="LblRestoreSummary" Text="Assess an account, then load attributes." Foreground="#66758A" VerticalAlignment="Center"/>
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+              <Button x:Name="BtnSelDiffer" Content="Select differing" Background="#3D5A73"/>
+              <Button x:Name="BtnSelLdap" Content="Select LDAP only" Background="#3D5A73"/>
+              <Button x:Name="BtnSelSecret" Content="Select secrets" Background="#C47B00"/>
+              <Button x:Name="BtnSelNone" Content="Select none" Background="#5B6B7C" Margin="0"/>
+            </StackPanel>
+          </DockPanel>
+          <DataGrid x:Name="DgRestoreAttrs" Grid.Row="2" IsReadOnly="False">
+            <DataGrid.Columns>
+              <DataGridCheckBoxColumn Header="Restore" Binding="{Binding Restore, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" IsReadOnly="False" Width="70"/>
+              <DataGridTextColumn Header="Attribute" Binding="{Binding Attribute}" IsReadOnly="True" Width="170"/>
+              <DataGridTextColumn Header="State" Binding="{Binding State}" IsReadOnly="True" Width="120"/>
+              <DataGridTextColumn Header="Method" Binding="{Binding Method}" IsReadOnly="True" Width="200"/>
+              <DataGridTextColumn Header="Lag ver" Binding="{Binding LagVersion}" IsReadOnly="True" Width="70"/>
+              <DataGridTextColumn Header="Prod ver" Binding="{Binding ProdVersion}" IsReadOnly="True" Width="80"/>
+              <DataGridTextColumn Header="Lag value" Binding="{Binding LagValue}" IsReadOnly="True" Width="*"/>
+              <DataGridTextColumn Header="Prod value" Binding="{Binding ProdValue}" IsReadOnly="True" Width="*"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <WrapPanel Grid.Row="3" Margin="0,10,0,8">
+            <Button x:Name="BtnRestoreLdap" Content="Restore selected LDAP attributes" Background="#0F7B3A"/>
+            <Button x:Name="BtnAuthPackage" Content="Password hash: build DSRM package" Background="#C47B00"/>
+            <Button x:Name="BtnFreezeInbound" Content="Freeze inbound repl" Background="#3D5A73"/>
+            <Button x:Name="BtnPushOutbound" Content="Push outbound repl" Background="#0078D4"/>
+            <Button x:Name="BtnUnfreezeInbound" Content="Unfreeze inbound" Background="#5B6B7C"/>
+            <Button x:Name="BtnReapplyProd" Content="Re-apply kept production attributes" Background="#009688" Margin="0"/>
+          </WrapPanel>
+          <TextBox x:Name="TxtAuthRestore" Grid.Row="4" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12.5"
+                   Background="#0E1724" Foreground="#D5E4F5" BorderBrush="#152238" TextWrapping="Wrap"
+                   Text="Password hashes (unicodePwd) are never returned by LDAP. To restore the lag hash, freeze inbound replication, reboot the lag DC into DSRM, run the generated ntdsutil package, reboot normally, then push outbound replication."/>
         </Grid>
       </TabItem>
 
@@ -1815,7 +2447,7 @@ $xamlText = @'
           <DockPanel Margin="0,0,0,8">
             <Button x:Name="BtnSavePlaybook" Content="Save playbook" Background="#5B6B7C" DockPanel.Dock="Right" Margin="0"/>
             <Button x:Name="BtnCopyPlaybook" Content="Copy playbook" Background="#0078D4" DockPanel.Dock="Right"/>
-            <TextBlock Style="{StaticResource SectionTitle}" Text="Supported recovery sequence - this studio never executes restores. Authoritative restore reverts the whole object."/>
+            <TextBlock Style="{StaticResource SectionTitle}" Text="DSRM command reference. LDAP attribute restore is on the Restore tab. Authoritative restore reverts the whole object, including the password hash."/>
           </DockPanel>
           <TextBox x:Name="TxtPlaybook" Grid.Row="1" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                    FontFamily="Consolas" FontSize="13" Background="#0E1724" Foreground="#D5E4F5" CaretBrush="White" BorderBrush="#152238"/>
@@ -1881,7 +2513,11 @@ $named = @(
     'DgQueue','BtnRemoveQueue','BtnClearQueue','LblQueueCount',
     'KpiTotal','KpiCandidates','KpiReview','KpiUnchanged','KpiGmsa','KpiFailed',
     'CmbStatusFilter','TxtGridFilter','DgResults','TxtInspector',
-    'BtnCopyDn','BtnCopyRestore','BtnExportCsv','BtnExportHtml',
+    'BtnCopyDn','BtnCopyRestore','BtnOpenRestore','BtnExportCsv','BtnExportHtml',
+    'BtnLoadAttrs','CmbRestoreAccount','LblRestoreSummary',
+    'BtnSelDiffer','BtnSelLdap','BtnSelSecret','BtnSelNone','DgRestoreAttrs',
+    'BtnRestoreLdap','BtnAuthPackage','BtnFreezeInbound','BtnPushOutbound',
+    'BtnUnfreezeInbound','BtnReapplyProd','TxtAuthRestore',
     'TxtPlaybook','BtnCopyPlaybook','BtnSavePlaybook',
     'TxtLog','BtnExportLog','BtnClearLog',
     'LblStatus','PrgMain'
@@ -2039,6 +2675,9 @@ $script:Ui['BtnCopyRestore'].Add_Click({
         Set-StatusBar -Text 'Restore command copied.'
     }
 })
+$script:Ui['DgResults'].Add_MouseDoubleClick({
+    if ($null -ne (Get-SelectedResult)) { Invoke-OpenRestoreFromResults }
+})
 # ContextMenu lives in its own namescope - Window.FindName cannot see these items.
 $resultsMenu = $script:Ui['DgResults'].ContextMenu
 if ($null -ne $resultsMenu -and $resultsMenu.Items.Count -ge 3) {
@@ -2054,9 +2693,45 @@ if ($null -ne $resultsMenu -and $resultsMenu.Items.Count -ge 3) {
         $row = Get-SelectedResult
         if ($row) { Set-ClipboardText (New-RestoreCommand -DistinguishedName $row.DelayedDistinguishedName) | Out-Null }
     })
+    if ($resultsMenu.Items.Count -ge 4) {
+        $resultsMenu.Items[3].Add_Click({ Invoke-OpenRestoreFromResults })
+    }
 }
+$script:Ui['CmbRestoreAccount'].Add_KeyDown({
+    param($s, $e)
+    if ($e.Key -eq [System.Windows.Input.Key]::Enter) { Invoke-LoadAttributeComparison }
+})
 $script:Ui['BtnExportCsv'].Add_Click({ Invoke-ExportCsv })
 $script:Ui['BtnExportHtml'].Add_Click({ Invoke-ExportHtml })
+$script:Ui['BtnOpenRestore'].Add_Click({ Invoke-OpenRestoreFromResults })
+
+# --- Restore
+$script:Ui['BtnLoadAttrs'].Add_Click({ Invoke-LoadAttributeComparison })
+$script:Ui['BtnSelDiffer'].Add_Click({ Invoke-SelectDifferingAttributes })
+$script:Ui['BtnSelLdap'].Add_Click({ Invoke-SelectDifferingAttributes -LdapOnly })
+$script:Ui['BtnSelSecret'].Add_Click({ Invoke-SelectDifferingAttributes -SecretsOnly })
+$script:Ui['BtnSelNone'].Add_Click({ Invoke-SelectDifferingAttributes -None })
+$script:Ui['BtnRestoreLdap'].Add_Click({ Invoke-RestoreLdapAttributes })
+$script:Ui['BtnAuthPackage'].Add_Click({ Invoke-BuildAuthRestorePackage })
+$script:Ui['BtnFreezeInbound'].Add_Click({ Invoke-FreezeLagInbound })
+$script:Ui['BtnPushOutbound'].Add_Click({ Invoke-PushLagOutbound })
+$script:Ui['BtnUnfreezeInbound'].Add_Click({ Invoke-UnfreezeLagInbound })
+$script:Ui['BtnReapplyProd'].Add_Click({ Invoke-ReapplyKeptProductionAttributes })
+$script:Ui['DgRestoreAttrs'].Add_LoadingRow({
+    param($sender, $e)
+    try {
+        $item = $e.Row.Item
+        if ($null -eq $item) { return }
+        $prop = $item.PSObject.Properties['State']
+        if ($null -eq $prop) { return }
+        switch ([string]$prop.Value) {
+            'Differs'        { $e.Row.Background = $script:BrushReview }
+            'Secret differs' { $e.Row.Background = $script:BrushCandidate }
+            'Restore failed' { $e.Row.Background = $script:BrushFailed }
+            'Restored'       { $e.Row.Background = $script:BrushCandidate }
+        }
+    } catch { }
+})
 
 # --- Playbook / log
 $script:Ui['BtnCopyPlaybook'].Add_Click({
@@ -2082,8 +2757,8 @@ $script:Window.Add_Loaded({
         $script:Ui['LblOperator'].Text = "$(whoami)  •  v$script:AppVersion"
         Write-StudioLog "$script:AppName v$script:AppVersion started" 'INFO'
         Write-StudioLog "Operator: $(whoami)   Host: $env:COMPUTERNAME   PowerShell: $($PSVersionTable.PSVersion)" 'INFO'
-        Write-StudioLog 'This console is read-only. It never restores objects or changes passwords.' 'INFO'
-        Write-StudioLog '1) Discover DCs  2) Pick lag (source) + production  3) Queue accounts  4) Run assessment  5) Export / playbook' 'INFO'
+        Write-StudioLog 'LDAP restore copies readable attributes. Password hashes use DSRM authoritative restore of the whole object.' 'INFO'
+        Write-StudioLog '1) Discover DCs  2) Pick lag + production  3) Queue accounts  4) Assess  5) Restore attributes / password hash' 'INFO'
         Refresh-Playbook
         Set-StatusBar -Text 'Ready - discover domain controllers, pick a lag DC and a production DC, then queue accounts.'
     } catch {
@@ -2114,19 +2789,21 @@ try {
 
 <#
 .SYNOPSIS
-    AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
+    AD Password Recovery Studio - lag-DC attribute restore and password-hash recovery.
 
 .DESCRIPTION
-    Modern WPF console that wraps the read-only AD password recovery assessment
-    engine. Discover domain controllers, pick the lag (source) DC and the
-    production DC, search or import accounts, compare unicodePwd replication
-    metadata, and generate an authoritative-restore playbook.
+    Modern WPF console for lag-DC disaster recovery. Discover domain controllers,
+    pick the lag (source) DC and the production DC, search or import accounts,
+    compare every replicated attribute (including unicodePwd metadata), copy
+    LDAP-readable attributes onto production, and generate a DSRM ntdsutil
+    package that authoritatively restores the object including the password hash.
 
-    This tool does NOT restore passwords or modify directory objects. It
-    identifies candidates and produces supported recovery commands.
+    LDAP-readable attributes can be copied from the lag DC onto production.
+    Password hashes cannot be read via LDAP; unicodePwd is restored with
+    ntdsutil authoritative restore in DSRM, then outbound replication.
 
 .NOTES
-    Version     : 1.0.3
+    Version     : 1.1.0
     Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
     Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
     Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
