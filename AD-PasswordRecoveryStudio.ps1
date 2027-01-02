@@ -1,38 +1,14 @@
 ﻿#Requires -Version 5.1
-<#
-.SYNOPSIS
-    AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
-
-.DESCRIPTION
-    Modern WPF console that wraps the read-only AD password recovery assessment
-    engine. Discover domain controllers, pick the lag (source) DC and the
-    production DC, search or import accounts, compare unicodePwd replication
-    metadata, and generate an authoritative-restore playbook.
-
-    This tool does NOT restore passwords or modify directory objects. It
-    identifies candidates and produces supported recovery commands.
-
-.NOTES
-    Version     : 1.0.1
-    Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
-    Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
-    Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
-                  (unicodePwd version + originating change time, GUID lookup,
-                   MSA/gMSA support, inbound-replication freeze warning).
-
-.EXAMPLE
-    .\AD-PasswordRecoveryStudio.ps1
-#>
-
-[CmdletBinding()]
-param()
+# AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
+# Comment-based help is at the end of this file (avoids a Windows PowerShell 5.1
+# parse error: Unexpected attribute 'CmdletBinding' when help sits above param).
 
 # StrictMode Latest + ErrorAction Stop will tear down the WPF dispatcher on any
 # missing property in an event handler (placeholder rows, empty ComboBox, etc.).
 Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
 
-$script:AppVersion = '1.0.1'
+$script:AppVersion = '1.0.2'
 $script:AppName    = 'AD Password Recovery Studio'
 
 function Show-FatalStartupError {
@@ -59,7 +35,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $hostPath = (Get-Process -Id $PID).Path
     if ([string]::IsNullOrWhiteSpace($hostPath)) { $hostPath = Join-Path $PSHOME 'powershell.exe' }
     $argList  = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
-    if ($PSBoundParameters.ContainsKey('Verbose')) { $argList += '-Verbose' }
+    if ($VerbosePreference -eq 'Continue') { $argList += '-Verbose' }
     Start-Process -FilePath $hostPath -ArgumentList $argList -WorkingDirectory (Split-Path -Parent $PSCommandPath) | Out-Null
     return
 }
@@ -2090,3 +2066,29 @@ try {
     Show-FatalStartupError "The window closed unexpectedly:`n$($_.Exception.Message)"
     exit 1
 }
+
+<#
+.SYNOPSIS
+    AD Password Recovery Studio - commercial GUI for lag-DC password assessment.
+
+.DESCRIPTION
+    Modern WPF console that wraps the read-only AD password recovery assessment
+    engine. Discover domain controllers, pick the lag (source) DC and the
+    production DC, search or import accounts, compare unicodePwd replication
+    metadata, and generate an authoritative-restore playbook.
+
+    This tool does NOT restore passwords or modify directory objects. It
+    identifies candidates and produces supported recovery commands.
+
+.NOTES
+    Version     : 1.0.2
+    Requires    : PowerShell 5.1+ on Windows, RSAT ActiveDirectory module
+    Compatible  : Windows PowerShell 5.1 and PowerShell 7+ (Windows)
+    Engine      : Same assessment rules as Invoke-ADPasswordRecoveryAssessment.ps1
+                  (unicodePwd version + originating change time, GUID lookup,
+                   MSA/gMSA support, inbound-replication freeze warning).
+
+.EXAMPLE
+    .\AD-PasswordRecoveryStudio.ps1
+#>
+
